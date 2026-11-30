@@ -1,6 +1,6 @@
 ---
 name: xf-product-case-registry
-description: 采集真实初查日期不早于 2026-01-01 的消防产品监督案卷（先不合格后其他；范围按初查日期而非项目编号年份），维护项目编号唯一总账；来源只读可见页面，多入口候选经详情确认，手动交件、清点、识别、拆分、文书属性与本地引用、字段校验、本地核验与归档全部在本地完成，不上传服务器或飞牛；飞书承载案卷/文书元数据、属性与快速检索，原件、扫描正文、详情原图和本地路径不上云。复用原任务与未变材料。也用于消防产品网上案卷检查、交叉评审、核对原卷和撰写问题描述。
+description: 采集真实初查日期不早于 2026-01-01 的消防产品监督案卷（先不合格后其他；范围按初查日期而非项目编号年份），维护项目编号唯一总账；来源只读可见页面，多入口候选经详情确认，手动交件、清点、识别、拆分、文书属性与本地引用、字段校验、本地核验与归档全部在本地完成，不上传服务器或飞牛；飞书承载案卷/文书元数据、属性与快速检索，原件、扫描正文、详情原图和本地路径不上云。复用原任务与未变材料。也用于历月报送与专题登记、飞书九队统计、夜间和主动运行续办、消防产品网上案卷检查和交叉评审。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -9,6 +9,8 @@ metadata:
 # 消防产品案卷采集、本地整理与统一水位
 
 执行平台为 Windows（源码与测试也可在 WSL 运行，平台声明以 platforms.json 为准）。先核对实际主机、原生依赖和本机配置。来源网页使用用户已登录的受控浏览器；Skill 负责来源证据、本地整理、字段校验、本地核验与归档。**常态采集的案卷文件只保存在本地业务根，不上传服务器或飞牛；旧登记系统和飞牛已废除，统计数据在飞书维护。** 浏览器证据、OCR 原文和本地采集账本不外传。
+
+<a id="case-review"></a>
 
 ## 网上案卷检查
 
@@ -29,7 +31,16 @@ metadata:
 
 ## 按任务读取
 
-| 阶段 | 入口 |
+| 入口 | 先读 |
+| --- | --- |
+| 采集、接件与归档 | [统一水位](references/unified-waterline.md)、[手动交件与来源缺件](references/manual-intake.md#来源缺件与处理完成分别表达) |
+| 专题登记与飞书统计 | [历月报送与专题登记](references/modules.md#历月报送与专题登记)、[九队填报与统计](references/modules.md#九队填报与统计) |
+| 夜间执行与续办 | [夜间运行](references/nightly-run.md)，按项目 `夜间工具/README.md` 的阶段执行 |
+| 评审与月报 | [网上案卷检查](#case-review)、[问题写法与日期证据](references/case-review-wording.md)，人工确认底册交 `xf-report-filler` |
+
+### 采集、接件与归档
+
+| 场景 | 说明与工具 |
 | --- | --- |
 | 总账、来源年度、子集、指定批次、未完成断点 | [统一水位](references/unified-waterline.md)，ledger status、source coverage、source scan-plan |
 | 年度完整任务清单、身份缺口、来源不可用 | [年度基线](references/annual-baseline.md)，annual_browser.py |
@@ -41,25 +52,36 @@ metadata:
 | 本地核验与归档 | `local-verify`（见下），凭证格式见本地格式的 LocalVerificationV1 |
 | 已归档案卷字段/分类修订（同一 ZIP） | [本地扩展入口](references/manual-intake.md#本地扩展入口)，source amend-archived、source abandon-amendment |
 | 按真实初查日期对账范围、剔除范围外案卷、恢复 | `ledger scope-reconcile --listing`（只读）；`ledger scope-exclude --plan`（默认只校验，`--apply` 才把案卷字节原样移到 `范围外保留/<planId>/` 并出总账）；`ledger scope-restore` 原样恢复；`ledger lifecycle --from-date` 按初查日期而非号段；云端同步剔除用 `feishu-scope-retire --plan`（绑定全字段快照，先子后主，落账读回，缺省只核对不删） |
-| 用户交来的单位清单要登记某个业务标签（如维修后灭火器）并出 Excel | [功能/业务模块](references/modules.md)，`feishu-register labels`、`register-report` |
-| 整理前要知道原包里电子监督检查记录的初查日期、或确认有没有这份记录（飞书创建/补空用） | `record_dates.py scan --business-root … --out …`（受管文档环境，只读原包）→ `feishu-source-build --record-dates … --record-dates-sha …`；四种状态与后备规则见 [来源字段同步](references/source-sync.md) “电子记录日期”节 |
-| 云端初查日期与本案核验清单日不同、需有据更正 | `feishu-date-correct-build`（计划逐项带旧值门禁，只读云）→ `feishu-source-sync --execute`；详见 [来源字段同步](references/source-sync.md) 末节 |
-| 自动来源字段需按证据批量维护(如统计归类)、UNKNOWN 更新意图需严格技术恢复 | `feishu-field-plan-build`(证据摘要+旧值门禁，只读云)；`feishu-source-sync --reconcile` 的 `technicalRecovery`(无 humanRelease)；详见 [来源字段同步](references/source-sync.md) 末节 |
 | 来源列有但不在 ZIP 的文书（真实可见预览补采） | source attach-supplement，随后 split 引用 `补采材料/<文件>` |
 | 已归档案卷的复查产品→初查产品对应(旧式归档/不产生新代际) | [本地扩展入口](references/manual-intake.md#已归档案卷的复查产品对应复核productlinkreviewv1)，source link-products |
 | 一案已有多段详情截图（含覆盖索引）要成为永久 D 引用 | [浏览器采集](references/browser-acquisition.md)，source attach-detail-segments（首段须为已登记截图，同案/顺序/重叠/末端全证明才绑定，同索引重入 0 写） |
-| 已存详情要生成飞书基础字段（项目号、单位、地址、管辖→八队路由、有证据的初查日）说明 | [来源字段同步](references/source-sync.md)，feishu-source-build（只读云）→ feishu-source-sync；退出码 4 表示有被挡实体(PARTIAL)，不是整体完成 |
-| 现行合同八项业务标签（七项专题标签与是否刑事案件）的初值、证据确定标签、用户授权代录（含维修企业库）、写入账根迁移 | [来源字段同步](references/source-sync.md) 末节“字段归属与四种写入依据”：`feishu-label-initial-build`、`feishu-label-evidence-build`、`feishu-delegated-build`、`feishu-ledger-migrate` |
-| 大队维护字段读回本地、月度统计独立对账、企业/网售清单主动登记、产品数量补空 | [来源字段同步](references/source-sync.md) 末节：`feishu-mirror`、`feishu-recount`（15 项指标逐队逐月对账，有差异退出 4）、`feishu-period`（月度统计行与年度行）、`feishu-chain-plan`（同产品链补空）、`feishu-register enterprises|online-sales`、`record_quantities.py scan` → `feishu-quantity-plan` |
-| 按单位名称找案卷而系统原文带空格或全角括号 | `feishu-case-find --name <名称或项目编号>`（只读云）：忽略空格和全半角比较，结果给系统原文；规范化后同名的并列列出不合并。名称只用于定位，身份仍核项目编号、RWID、单位、大队四项。见 [来源字段同步](references/source-sync.md) 末节 |
-| 每夜定时或人工触发的整轮运行、断点续办、未检查任务观察队列 | [夜间运行](references/nightly-run.md)，`nightly begin/bind/checkpoint/coverage/finish/status/observe/due/executions/timeline/delay-cause`；每晚两类入口发现、每 7 天全范围核对、执行绑定、触发与接管视图、回执读不出的分层记账；当天常规运行已结束后要同日再跑一轮用 `nightly begin --manual-run <编号>`（独立记录与证据目录，不改常规运行，见该文“同日手工运行”） |
-| 来源包混放、材料缺项等异常与受影响的关键事实（唯一异常表） | [夜间运行](references/nightly-run.md) “异常登记”节：`feishu-exception-register`（案卷 Base 现有“数据核对”表，稳定键 `X-项目编号-类型`，写前拒绝路径/证件号等内容） |
 | PNG/JPEG 原图需要进入规范成果 | `normalize-images --work-dir <工作区> --relative-path <图片>` |
 | Word(.docx/.doc) 原件需要进入规范成果 | 操作者先用本机 Office 引擎转 PDF 并逐页目视核对，再 `normalize-office --work-dir <工作区> --relative-path <Word 原件> --converted-pdf <工作区外的 PDF> --converter-name <名称> --converter-version <版本> --rendering-check <核对说明>` |
 | 来源 PDF 无法结构解析（inventory 标记 `unparseablePdf`，如重复 /Info） | 用 PDFium 等引擎能打开且逐页目视核对后，同样走 `normalize-office`（来源格式 PDF_UNPARSEABLE）；未绑定的此类成员 compose 拒绝，仍可解析的 PDF 不得走该路径 |
 | JPEG 在结束标记后另有不小于主图的第二幅图（normalize-images 拒绝） | 两幅图都目视核对后，用外部渲染的多页 PDF 走 `normalize-office`（来源格式 JPEG_APPENDED_IMAGE）；能被 normalize-images 忠实转换的 JPEG 不得走该路径 |
 | 分类证据文件丢失 | source rebind-evidence（用本案真实手动交件新绑定，不改旧摘要） |
 | 分类证据文件被后续采集追加改写（摘要变） | source rebind-retained-observation（凭保留的早期观察与变更轨迹新绑定，不改旧摘要） |
+
+### 专题登记与飞书统计
+
+| 场景 | 说明与工具 |
+| --- | --- |
+| 用户交来的单位清单要登记某个业务标签（如维修后灭火器）并出 Excel | [历月报送与专题登记](references/modules.md#历月报送与专题登记)、[业务标签清单](references/modules.md#业务标签清单feishu-register-labels)，`feishu-register labels`、`register-report` |
+| 整理前要知道原包里电子监督检查记录的初查日期、或确认有没有这份记录（飞书创建/补空用） | `record_dates.py scan --business-root … --out …`（受管文档环境，只读原包）→ `feishu-source-build --record-dates … --record-dates-sha …`；四种状态与后备规则见 [来源字段同步](references/source-sync.md) “电子记录日期”节 |
+| 云端初查日期与本案核验清单日不同、需有据更正 | `feishu-date-correct-build`（计划逐项带旧值门禁，只读云）→ `feishu-source-sync --execute`；详见 [来源字段同步](references/source-sync.md) 末节 |
+| 自动来源字段需按证据批量维护(如统计归类)、UNKNOWN 更新意图需严格技术恢复 | `feishu-field-plan-build`(证据摘要+旧值门禁，只读云)；`feishu-source-sync --reconcile` 的 `technicalRecovery`(无 humanRelease)；详见 [来源字段同步](references/source-sync.md) 末节 |
+| 已存详情要生成飞书基础字段（项目号、单位、地址、管辖→九队精确路由、有证据的初查日）说明 | [来源字段同步](references/source-sync.md)，feishu-source-build（只读云）→ feishu-source-sync；退出码 4 表示有被挡实体(PARTIAL)，不是整体完成 |
+| 现行合同八项业务标签（七项专题标签与是否刑事案件）的初值、证据确定标签、用户授权代录（含维修企业库）、写入账根迁移 | [来源字段同步](references/source-sync.md) 末节“字段归属与四种写入依据”：`feishu-label-initial-build`、`feishu-label-evidence-build`、`feishu-delegated-build`、`feishu-ledger-migrate` |
+| 大队维护字段读回本地、月度统计独立对账、企业/网售清单主动登记、产品数量补空 | [来源字段同步](references/source-sync.md) 末节：`feishu-mirror`、`feishu-recount`（15 项指标逐队逐月对账，有差异退出 4）、`feishu-period`（月度统计行与年度行）、`feishu-chain-plan`（同产品链补空）、`feishu-register enterprises` 或 `feishu-register online-sales`、`record_quantities.py scan` → `feishu-quantity-plan` |
+| 按单位名称找案卷而系统原文带空格或全角括号 | `feishu-case-find --name <名称或项目编号>`（只读云）：忽略空格和全半角比较，结果给系统原文；规范化后同名的并列列出不合并。名称只用于定位，身份仍核项目编号、RWID、单位、大队四项。见 [来源字段同步](references/source-sync.md) 末节 |
+| 大队填报、维修企业和年度面板 | [九队填报与统计](references/modules.md#九队填报与统计)，使用实际业务字段合同；飞书通用能力用 `feishu-bitable` |
+
+### 夜间执行与续办
+
+| 场景 | 说明与工具 |
+| --- | --- |
+| 每夜定时或人工触发的整轮运行、断点续办、未检查任务观察队列 | [夜间运行](references/nightly-run.md)，`nightly begin/bind/checkpoint/coverage/finish/status/observe/due/executions/timeline/delay-cause`；每晚两类入口发现、每 7 天全范围核对、执行绑定、触发与接管视图、回执读不出的分层记账；当天常规运行已结束后要同日再跑一轮用 `nightly begin --manual-run <编号>`（独立记录与证据目录，不改常规运行，见该文“同日手工运行”） |
+| 来源包混放、材料缺项等异常与受影响的关键事实（唯一异常表） | [夜间运行](references/nightly-run.md) “异常登记”节：`feishu-exception-register`（案卷 Base 现有“数据核对”表，稳定键 `X-项目编号-类型`，写前拒绝路径/证件号等内容） |
 
 ## 每轮执行
 
@@ -69,10 +91,14 @@ metadata:
 4. 仅新案、文书变化或未完成案进入详情。按“清单可见三元组 → RWID → 详情项目编号及单位”闭合身份；页码、行号、文件名和 staging 不能决定归属。初查任一产品有效结果不合格即入子集；抽样复检用最终结果；整改复查只决定案卷类型，统计年份用初查日期。合格案只登记最小索引，分类未知时补必要证据，不能以全文关键词或通知书存在替代判定。
 5. 需要完整材料的案卷逐案下载。详情身份连续两次一致，只选择当前案卷的可下载叶子，须先通过上节的身份四项、根边界和完整叶证明，并核对选中集合与完整本案叶精确相等，建立本案基线，再点击一次打包；“全选”仅在页面实测证明其范围等于本案叶集合后使用。以 source await-download --attach 的唯一完整稳定 ZIP 回执确认收件（来源页面在原包之后新增真实文书、需要新一代包时，加 `--refresh-reason SPECIAL_ISSUE|USER_REQUEST|…`：新包作为新一代接入，旧代原件与登记保留，须有当前已验证原包）；每案最多两次打包，重试及 Edge 流恢复严格按浏览器分支。原始包不可覆盖，工作根副本哈希通过后才清理同一下载临时副本。
 6. inventory → ocr/split（图片先 `normalize-images`，外加补采先 `source attach-supplement`）→ 文书属性与本地引用（见 [文书分类](references/document-classification.md)）→ 字段整理 → compose → validate。先复用原文件摘要、电子文本和确认过的 OCR；仅处理新增或变化内容。默认逐文件 OCR，ocr --batch 仍需显式选择且关键语义一致。识别路由：有文字层的 PDF 先用本地 PDF 解析；扫描件先评估 `wps-office` 的实际命令、权益和数据去向，本次对该材料有明确云处理授权时可用已验 WPS 桌面入口，其在线 OCR 产物须独立核对；WPS 不可用或能力不足（命令不覆盖、权益不够、产物为空或不可用）、材料限本地处理、无该授权或需复杂表格时，直接用本地路径（registry `ocr` 子命令即本机 MinerU 4，官方任务接口、standard、自动、全部页，沿原任务保存和恢复断点，不启动替代容器），无需先上云试失败。`ocr` 子命令只调用 MinerU，不会自动调用 WPS；WPS 产物如何接入见本地格式的识别规则。Zerox 仅限本次已明确云端授权的专用解析，不再默认首选。字段裁决留在 field-resolution.json，保留全部原件。抽取结果先用 `fields validate <extractions.json> [--image-dir]` 只读校验（稳定键＝项目编号＋初查/复查，缺值留空并列为未知，复查日期必须有自身来源，人工裁决字段受保护，不改输入、不写表、不改名或删除图片），规则见[字段规则](references/field-rules.md)。
-7. `local-verify --project <项目编号> --check-only` 先在内存中核验（不写任何文件）；通过后 `local-verify --project <项目编号>` 重新核对清单、每份 PDF 摘要与页数、拆分链、字段裁决、原始 ZIP/材料摘要和来源映射，写 LocalVerificationV1 并归档；`--no-archive` 只写凭证。已完成案每次都深度复核归档 PDF、原始 ZIP、清单、凭证、回执和 changePending：全部有效才返回 ALREADY_COMPLETED（不产生新代际、不改任何字节）；任一损坏、缺失或变化返回 NEEDS_REVIEW（退出码 2），保留全部证据并在总账视图显示 LOCAL_COMPLETION_UNTRUSTED，来源跳过也不再认定完成。来源材料缺口默认阻止归档，用户明确按现有材料收口时按手动交件说明确认后再归档。
+7. `local-verify --project <项目编号> --check-only` 先在内存中核验（不写任何文件）；通过后 `local-verify --project <项目编号>` 重新核对清单、每份 PDF 摘要与页数、拆分链、字段裁决、原始 ZIP/材料摘要和来源映射，写 LocalVerificationV1 并归档；`--no-archive` 只写凭证。已完成案每次都深度复核归档 PDF、原始 ZIP、清单、凭证、回执和 changePending：全部有效才返回 ALREADY_COMPLETED（不产生新代际、不改任何字节）；任一损坏、缺失或变化返回 NEEDS_REVIEW（退出码 2），保留全部证据并在总账视图显示 LOCAL_COMPLETION_UNTRUSTED，来源跳过也不再认定完成。来源错传、缺件及关键事实待核统一按[来源缺件与处理完成](references/manual-intake.md#来源缺件与处理完成分别表达)。
 8. 归档后核对实际路径、凭证与回执摘要、唯一水位和另一端同步。再次执行窗口扫描，已完成且无来源变化的案卷应零重复下载、识别、整理。日常只报变化、待办和异常；全量总账通过只读查询取得。
 
+<a id="case-reporting"></a>
+
 ## 汇报口径：数量与编号分开（2026-11-19 用户裁决）
+
+夜间运行、主动运行和专题登记共用本口径。专题清单或核对表的显示序号按本次列表编排，项目号另列完整值。
 
 - 数量位只写数量，写“N 案”；项目编号、单位、大队只作定位，放在数量之后。例：“发现 1 案需更正。”后逐项写“第 1 案 新吴大队｜某某公司（项目编号 32002205C202600117）”；不写“117 号案有问题”，也不写“第 117 案”，否则读者会把编号当成案数。
 - 逐条列出时一案也编号，用本次汇报内的顺序号（第 1 案、第 2 案……；这是列表位置，不是项目编号），每条都写“大队｜单位（项目编号 完整编号）”，同一单位有多案时仍按项目编号各列一条；待核案（有未走完的到期事项或保留问题）也同样列出，单独计数，不计入新建或更新案数。汇报正文只用受控的业务原因，不引用检查点原文、原材料名、本地路径和个人信息。
@@ -89,6 +115,6 @@ metadata:
 - 已归档案卷在同一 ZIP 内的字段或分类需要修正时，只用 `source amend-archived --project <编号> --reason <原因>`：父代原件、历史工作区、清单、凭证和回执保持原字节，旧完成在总账标为 SUPERSEDED_BY_AMENDMENT，新代际重新核验后才推进唯一水位；父代变化、清单无实质差异、缺少含 amendmentId 的字段裁决均拒绝归档。未完成修订用 `source abandon-amendment` 恢复父代完成，副本移入保留目录而不删除。
 - 补采文件（如 VISIBLE_SOURCE_PREVIEW）是独立来源类型，不属于 ZIP 成员：用 `source attach-supplement` 绑定文件与其 `SourceDocumentRecoveryV1` 回执，缺失、篡改、串案、来源记录标识不符、路径越界或与 ZIP 成员重复均拒绝；绑定不改变原始包摘要，也不降低缺件检查。
 - 本地业务实体可以包含水上大队（`SHUISHANG`，须同时填 `brigadeName: 水上大队` 且本案真实来源证据的“消防管辖”记载一致）；它在飞书侧是第九个常规大队（2026-11-16 起，大队映射含 `SHUISHANG`，与其他大队同一统计归属和权限逻辑）；其他值仍拒绝。
-- 来源明确缺件时保留 materialGaps，材料采集不能标为齐全；默认不归档。当前用户明确要求按已有有效材料收口时，按手动交件说明绑定来源问题口径，本地核验通过后归档现有材料，缺件事实与来源责任继续保留。
+- 手动接件、夜间和主动运行采用同一[来源缺件与处理完成口径](references/manual-intake.md#来源缺件与处理完成分别表达)。
 - 来源原地修改旧文书且没有近期文书活动，窗口扫描不能保证发现；收到明确线索时按项目定点核对。来源变化未处理完时保留 changePending，不能用本地处理时间或一次列表刷新消除此标记。
 - Skill 修改只在受管源仓库完成，经测试、独立提交推送、cc-switch 同步预检与发布、安装副本及新进程发现核验。隔离测试通过、真实发布完成、真实采集验收完成分别报告，不互相冒充。
