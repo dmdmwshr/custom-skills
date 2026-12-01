@@ -1,4 +1,4 @@
 interface:
   display_name: "视频收存与笔记"
-  short_description: "调用本机 VideoIntake.exe 收存视频、生成笔记和查询任务"
-  default_prompt: "使用 $video-intake 调用本机视频收存应用，下载这条公开链接并核对成果。需要笔记时，同时生成正文和附件。"
+  short_description: "用本机视频收存应用下载视频、核对文件和生成笔记"
+  default_prompt: "使用 $video-intake 下载这条公开视频。请核对任务和文件，并给出本机文件路径。"
