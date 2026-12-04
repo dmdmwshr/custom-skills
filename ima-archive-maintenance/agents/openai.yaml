@@ -1,0 +1,4 @@
+interface:
+  display_name: "ima 档案维护"
+  short_description: "把授权本地主档归入 ima 主库、补次库真缺并做每周增量"
+  default_prompt: "使用 $ima-archive-maintenance 按项目范围表做本周增量归档，并给出逐件状态和数字闭合。"

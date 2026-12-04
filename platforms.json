@@ -743,6 +743,19 @@
         "windows": "runtime_unverified_this_change"
       },
       "dependencies": "Local ComfyUI with ComfyUI-Breeze-TTS-2 node (pinned commit) and breezetts2 weights under the ComfyUI models root; comfyui-on-demand and media-center audio ingest. Weights are research/non-commercial only. Windows runtime acceptance is recorded in the project smoke-test report, not by this declaration."
+    },
+    "ima-archive-maintenance": {
+      "category": "business_specific",
+      "execution_platforms": [
+        "windows"
+      ],
+      "managed_wsl": false,
+      "validation": {
+        "wsl": "not_supported_by_current_workflow",
+        "linux": "not_supported_by_current_workflow",
+        "windows": "source_checked_runtime_unverified_this_change"
+      },
+      "dependencies": "Official ima-skill (OpenAPI credentials in the local user config, ima desktop client), and a business project that supplies the authorized scope table, library identities and real execution entry. No business file lists, personal data, library IDs or credentials are stored in this repository."
     }
   }
 }
