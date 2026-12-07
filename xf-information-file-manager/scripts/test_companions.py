@@ -107,7 +107,8 @@ class CompanionTests(unittest.TestCase):
         return ranked[0]
 
     def candidate(self, manifest=None, templates=None, sheet_cells=None, sheet_links=None, word_files=None,
-                  coverage=None, manual=None, rows=None, merged=None, sources=None, retired_sources=None):
+                  coverage=None, manual=None, rows=None, merged=None, sources=None, retired_sources=None,
+                  index_cells_extra=None):
         """Write a full candidate set into a fresh folder outside the business root."""
         self.round += 1
         folder = self.base / f'候选{self.round}'
@@ -137,6 +138,7 @@ class CompanionTests(unittest.TestCase):
         index_links = {}
         for i, (code, (filename, _, _)) in enumerate(templates.items(), 2):
             index_cells[f'A{i}'] = code; index_links[f'A{i}'] = '文件模板/' + filename
+        index_cells.update(index_cells_extra or {})
         sheets = [('立项验收流程', cells, links, merged or []), ('模板索引', index_cells, index_links, [])]
         if sources is not None:
             # 标题和说明行也会提到F号（含未定义的F014），只有数据行定义记录。
@@ -629,6 +631,68 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(['T002'], effect['stale'])
         self.assertNotIn('T001', effect['stale'] + effect['review'])
         self.assertEqual(1, effect['stale'].count('T002'))
+
+    def legacy_v1(self):
+        """Register, then strip the fields added after v1 so the ledger looks like a v1 whole-workbook record."""
+        self.register(sources={'F001': 'D1', 'F002': 'D2'}, sheet_cells=self.FREFS)
+        saved = self.ledger(); record = saved['compilation_companions']
+        record['sheet'].pop('managed_sheets'); record['word'].pop('sheets', None)
+        fm.save(self.root / fm.RECORDS[0], saved)
+        return saved
+
+    def scoped(self, **kwargs):
+        spec = self.candidate(sources={'F001': 'D1', 'F002': 'D2'}, sheet_cells=self.FREFS, **kwargs)
+        spec['word']['sheets'] = ['立项验收流程', '文件清单']
+        spec['word']['sections'] = [dict(name='软件开发流程', anchor='flow_tables')]
+        return spec
+
+    def test_v1_whole_workbook_record_verifies_and_migrates_to_word_sheet_scope(self):
+        saved = self.legacy_v1()
+        self.assertTrue(fm.check(self.root, saved, saved['protected_files'])['companions_verified'])
+        # v1 rule kept: any managed sheet change still forces a new Word until the scope is declared.
+        spec = self.candidate(sources={'F001': 'D1', 'F002': 'D2'}, sheet_cells=self.FREFS,
+                              index_cells_extra={'C1': '说明列'})
+        spec['word'] = dict(source=None)
+        with self.assertRaisesRegex(ValueError, '重新制作'):
+            self.prepare(spec)
+        with self.assertRaisesRegex(ValueError, '新Word候选'):
+            self.prepare(dict(spec, word=dict(source=None, sheets=['文件清单'])))
+        bad = self.scoped(); bad['word']['sheets'] = ['软件开发']
+        with self.assertRaisesRegex(ValueError, '不存在的工作表'):
+            self.prepare(bad)
+        result, candidate = self.prepare(self.scoped())
+        self.assertEqual('update', result['actions']['word'])
+        self.assertEqual(['立项验收流程', '文件清单'], result['word_scope']['sheets'])
+        self.assertTrue(fm.apply(self.root, candidate)['companions_verified'])
+        record = self.ledger()['compilation_companions']
+        self.assertEqual(['立项验收流程', '文件清单'], record['word']['sheets'])
+        self.assertEqual(['文件清单', '模板索引', '立项验收流程'], sorted(record['sheet']['managed_sheets']))
+        self.assertEqual(['立项验收流程', '文件清单'], cp.impact(fm.layout(self.root, self.ledger())[0], record)['word']['sheets'])
+
+    def test_word_scope_reuses_word_for_unconsumed_sheets_and_catches_consumed_changes(self):
+        self.legacy_v1()
+        _, candidate = self.prepare(self.scoped())
+        fm.apply(self.root, candidate)
+        word_sha = fm.digest(self.live(cp.WORD_NAME))
+        # Only the template index (not reproduced in the Word) changes: the Word is reviewed and kept.
+        spec = self.scoped(index_cells_extra={'C1': '模板说明列'}); spec['word'] = dict(source=None)
+        result, candidate = self.prepare(spec)
+        self.assertEqual({'word': 'review', 'sheet': 'update', 'templates': 'reuse'}, result['actions'])
+        self.assertEqual(['模板索引'], result['word_scope']['outside_sheet_changes'])
+        applied = fm.apply(self.root, candidate)
+        self.assertIn('完整Word经复核沿用', (self.root / applied['report']).read_text(encoding='utf-8-sig'))
+        self.assertEqual(word_sha, fm.digest(self.live(cp.WORD_NAME)))
+        self.assertTrue(fm.check(self.root, self.ledger(), self.ledger()['protected_files'])['companions_verified'])
+        # A consumed sheet (process rows or the F list) changing must be found.
+        laid = fm.layout(self.root, self.ledger())[0]
+        form = quote(self.rel_live(self.member(laid, 'D1', 'attachment')['compilation_path']), safe='/')
+        for kwargs, where in ((dict(sources={'F001': 'D1', 'F002': 'D2'}, sheet_cells=dict(self.FREFS, I1='新增列')),
+                               '立项验收流程'),
+                              (dict(sources={'F001': 'D1', 'F002': 'D2', 'F003': form}, sheet_cells=self.FREFS),
+                               '文件清单')):
+            spec = self.candidate(index_cells_extra={'C1': '模板说明列'}, **kwargs); spec['word'] = dict(source=None)
+            with self.subTest(where), self.assertRaisesRegex(ValueError, '重新制作：.*' + where):
+                self.prepare(spec)
 
     def test_old_ledger_without_companions_stays_compatible(self):
         saved = self.ledger()

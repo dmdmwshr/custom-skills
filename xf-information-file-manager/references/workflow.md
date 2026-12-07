@@ -76,18 +76,18 @@ Office编辑占用检查覆盖源成员及受管目录中的 `~$` 文档锁文�
 代码`scripts/companions.py`只用标准库解析docx/xlsx，由file_manager调用；WSL与Windows受管解释器均可运行。正式台账仍为schema_version=1，新增：
 
 - `compilation_companions_required`：启用后候选不得取消；旧台账无此字段时全部旧行为不变。
-- `compilation_companions`：apply写入的正式登记，含`documents_basis`（入编文书顺序、序号、显示名、文号日期、状态及每个实时成员SHA/角色/名称/实时路径的指纹）、逐件`documents_basis_detail`和不含序号路径的`documents_content_detail`；`word`（路径、SHA、basis、所依据流程表受管指纹、coverage、sections、文件链接）；`sheet`（路径、SHA、受管内容指纹、config、template_refs、source_links、base_sha256、保留手工值数）；`templates`（items及retired）；`review`；`accepted_drift`。
+- `compilation_companions`：apply写入的正式登记，含`documents_basis`（入编文书顺序、序号、显示名、文号日期、状态及每个实时成员SHA/角色/名称/实时路径的指纹）、逐件`documents_basis_detail`和不含序号路径的`documents_content_detail`；`word`（路径、SHA、basis、所依据流程表受管指纹、coverage、sections、文件链接，登记`sheets`时受管指纹只计这些工作表）；`sheet`（路径、SHA、受管内容指纹、逐表受管指纹`managed_sheets`、config、template_refs、source_links、base_sha256、保留手工值数）；`templates`（items及retired）；`review`；`accepted_drift`。
 - `compilation_companions_candidate`：`prepare-companions`写入候选台账的record、sources（目标相对路径→候选绝对路径）、live_before、actions、impact；apply后移除。
 
 命令（均显式`--root`）：
 
-- `impact --manifest <候选台账>`：只读，输出documents增删改，word.rebuild，sheet.stale_links/stale_refs/review_docs/regenerate，templates.stale/review。
-- `prepare-companions --manifest <候选台账> --spec <spec.json>`：只读业务根，校验候选并写候选台账。候选文件须为业务根之外的绝对路径。
+- `impact --manifest <候选台账>`：只读，输出documents增删改，word.rebuild与word.sheets（null为旧整本规则），sheet.stale_links/stale_refs/review_docs/regenerate，templates.stale/review。
+- `prepare-companions --manifest <候选台账> --spec <spec.json>`：只读业务根，校验候选并写候选台账。候选文件须为业务根之外的绝对路径。输出另含`word_scope`{sheets, outside_sheet_changes}；仅未收录工作表变化而沿用Word时word动作为review。
 - `preview`增加companions段（create/update/review/reuse、写入及替换文件；未准备时给出blocked与impact）；`apply`同一事务提交；`verify`逐文件核对并重新校验链接与引用；`recover`一并恢复。
 
 spec.json：
 
-- `word`：`source`（null沿用）、`built_from_sheet_sha256`（须等于最终流程表文件SHA）、`coverage`（每件入编文书一条：id、anchor、members[{sha256, form, locator}]、excluded[{sha256, reason}]，成员须恰好覆盖该文书全部实时成员）、可选`sections`[{name, anchor}]。锚点须为书签且被内部超链接指向。
+- `word`：`source`（null沿用）、`built_from_sheet_sha256`（须等于最终流程表文件SHA）、可选`sheets`（完整Word附录收录的流程表工作表名列表，如`["软件开发","文件清单"]`；须存在且不重复，只能随新Word候选设置或更改，沿用时省略或与登记相同）、`coverage`（每件入编文书一条：id、anchor、members[{sha256, form, locator}]、excluded[{sha256, reason}]，成员须恰好覆盖该文书全部实时成员）、可选`sections`[{name, anchor}]。锚点须为书签且被内部超链接指向。
 - `sheet`：`source`（null沿用）、`base_sha256`（已有正式表时必填其当前SHA）、`business_sheets`、`index_sheet`、可选`reference_columns`、`row_rules`{表: {key_column, material_column, first_row}}、`manual_columns`、`row_key_columns`（合并单元格按左上值展开）、`manual_overrides`[{sheet, column, row_key, reason}]。
 - `sheet.source_index`（可选）：`{"sheet": 清单工作表, "code_column": "A", "link_column": "F", "first_row": 数据起始行, "reference_columns": {流程表: ["G","H"] 或 {"columns": [...], "first_row": n}}}`。清单中数据起始行以后、编号列整格为`F`+三位数字的行才算记录；每条须有指向本次布局真实成员的相对链接，编号与成员均唯一，所指文书不得已作废/替代；引用区内出现的F号必须已定义。`sheet.retired_source_codes`[{code, reason}]用于停用已登记F号。输出写入`compilation_companions.sheet.source_index`：`codes`{F号: doc_id, member_sha256, kind, target, row, history[]}、`references`{F号: [单元格]}、`unreferenced`、`retired`。复核时已登记F号只能指向同一文书（成员换版记history）或按replaced_by指向替代新版。未配置时旧记录与行为不变。impact的sheet段增加`affected_source_codes`。
 - `inventory`：已启用或实时根已有配套对象时增加`companions`段（enabled、registered、word、sheet、template_dir、template_files、numbered_templates、locks；已登记时另有registered_templates、missing_templates、extra_template_files、missing_outputs、source_codes），否则输出与旧版一致。

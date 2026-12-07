@@ -148,7 +148,8 @@ def impact(manifest, previous):
                             if item['doc_id'] in set(affected) | stale_refs)
     return {
         'documents': {'added': added, 'removed': removed, 'changed': changed},
-        'word': {'rebuild': total != previous['documents_basis'], 'documents': affected},
+        'word': {'rebuild': total != previous['documents_basis'], 'documents': affected,
+                 'sheets': previous['word'].get('sheets')},
         'sheet': {'stale_links': stale_links, 'stale_refs': sorted(stale_refs),
                   'review_docs': sheet_review, 'linked_review_docs': sorted(set(sheet_review) & linked),
                   'regenerate': bool(stale_links or stale_refs), 'affected_source_codes': affected_codes},
@@ -494,9 +495,12 @@ def validate_source_index(book, config, layout, manifest, previous=None, retire=
             'unreferenced': sorted(set(codes) - set(references)), 'retired': retired}
 
 
-def managed_digest(book, manual_columns):
+def managed_digest(book, manual_columns, only=None):
+    """Fingerprint of managed (non-manual) content; ``only`` restricts it to the named sheets."""
     data = []
     for name in book['order']:
+        if only is not None and name not in only:
+            continue
         sheet = book['sheets'][name]; manual = set((manual_columns or {}).get(name, []))
         keep = lambda ref: _column(ref) not in manual
         data.append([name, sorted((r, v) for r, v in sheet['cells'].items() if keep(r) and v.strip()),
@@ -523,6 +527,23 @@ def manual_values(book, manual_columns, key_columns):
                         raise ValueError('手工值行键不唯一，请调整row_key_columns：' + name + '!' + c + str(r))
                     result[k] = value
     return result
+
+
+def sheet_digests(book, manual_columns):
+    """Per-sheet managed fingerprints, used to name sheets changed outside the Word's scope."""
+    return {name: managed_digest(book, manual_columns, [name]) for name in book['order']}
+
+
+def word_sheets(book, names):
+    """Sheets the complete Word reproduces; None keeps the v1 whole-workbook rule."""
+    if names is None:
+        return None
+    if not isinstance(names, list) or not names or len(set(names)) != len(names):
+        raise ValueError('word.sheets须为不重复的工作表名列表')
+    missing = [n for n in names if n not in book['sheets']]
+    if missing:
+        raise ValueError('word.sheets指向流程表中不存在的工作表：' + '、'.join(missing))
+    return list(names)
 
 
 def check_manual_preserved(live_book, candidate_book, config, overrides):
@@ -854,6 +875,7 @@ def prepare_record(root, manifest, old, spec):
         book, config.get('source_index'), layout, manifest, (previous or {}).get('sheet', {}).get('source_index'),
         s.get('retired_source_codes'), revision.isoformat(timespec='seconds'))
     managed = managed_digest(book, config.get('manual_columns'))
+    per_sheet = sheet_digests(book, config.get('manual_columns'))
     sheet_sha = fm.digest(sheet_path)
     manual_count, manual_edits = 0, False
     rel = sheet_rel()
@@ -890,23 +912,39 @@ def prepare_record(root, manifest, old, spec):
         sheet_sha = previous['sheet']['sha256'] if not manual_edits else live[rel]
 
     w = spec.get('word') or {}
+    outside = []
     if w.get('source'):
         word_path = _source_file(root, w['source'], '完整Word')
         if w.get('built_from_sheet_sha256') != fm.digest(sheet_path):
             raise ValueError('完整Word须基于最终流程表制作（built_from_sheet_sha256不一致）')
         coverage, sections = w.get('coverage') or [], w.get('sections') or []
+        consumed = word_sheets(book, w.get('sheets'))
     else:
         if not previous:
             raise ValueError('首次登记必须提供完整Word候选')
-        if previous['word']['basis'] != total or previous['word']['sheet_managed_sha256'] != managed:
-            raise ValueError('入编文书、成员、排序或流程表受管内容变化，完整Word须重新制作：'
-                             + '、'.join(effect.get('word', {}).get('documents', [])[:8]))
+        consumed = previous['word'].get('sheets')
+        if 'sheets' in w and w['sheets'] != consumed:
+            raise ValueError('改变完整Word收录的工作表须提供新Word候选')
+        consumed = word_sheets(book, consumed) if consumed is not None else None
+        word_managed = managed_digest(book, config.get('manual_columns'), consumed)
+        if previous['word']['basis'] != total or previous['word']['sheet_managed_sha256'] != word_managed:
+            old_sheets = previous['sheet'].get('managed_sheets') or {}
+            changed_sheets = [n for n, d in per_sheet.items()
+                              if old_sheets and old_sheets.get(n) != d and (consumed is None or n in consumed)]
+            raise ValueError('入编文书、成员、排序或完整Word收录的流程表工作表受管内容变化，完整Word须重新制作：'
+                             + '、'.join((effect.get('word', {}).get('documents', []) + changed_sheets)[:8]))
         word_path = fm.safe(root, previous['word']['path'])
         coverage, sections = previous['word']['coverage'], previous['word'].get('sections', [])
+        if consumed is not None and previous['sheet'].get('managed_sheets'):
+            outside = sorted(n for n, d in per_sheet.items()
+                             if n not in consumed and previous['sheet']['managed_sheets'].get(n) != d)
+    word_managed = managed_digest(book, config.get('manual_columns'), consumed)
     info = read_docx(word_path)
     coverage, file_links, web = validate_word(info, coverage, sections, manifest, layout)
     word_sha = fm.digest(word_path)
     word_action = 'create' if not previous else ('reuse' if previous['word']['sha256'] == word_sha else 'update')
+    if word_action == 'reuse' and outside:
+        word_action = 'review'  # sheets the Word does not reproduce changed; Word kept after scope check
     if word_action != 'reuse' and w.get('source'):
         sources[word_rel()] = str(word_path)
 
@@ -914,11 +952,12 @@ def prepare_record(root, manifest, old, spec):
         'schema_version': 1, 'profile': PROFILE, 'revision': revision.isoformat(timespec='seconds'),
         'revision_date': revision.date().isoformat(), 'documents_basis': total, 'documents_basis_detail': detail,
         'documents_content_detail': {d['id']: doc_content(d) for d in manifest['documents']},
-        'word': {'path': word_rel(), 'sha256': word_sha, 'basis': total, 'sheet_managed_sha256': managed,
+        'word': {'path': word_rel(), 'sha256': word_sha, 'basis': total, 'sheet_managed_sha256': word_managed,
                  'coverage': coverage, 'sections': copy.deepcopy(sections), 'bookmarks': len(info['bookmarks']),
                  'internal_links': len(info['anchors']), 'file_links': file_links, 'web_links': web,
                  'embeddings': info['embeddings'], 'media': info['media']},
-        'sheet': {'path': rel, 'sha256': sheet_sha, 'managed_sha256': managed, 'config': config,
+        'sheet': {'path': rel, 'sha256': sheet_sha, 'managed_sha256': managed, 'managed_sheets': per_sheet,
+                  'config': config,
                   'template_refs': sheet_info['template_refs'], 'source_links': sheet_info['source_links'],
                   'web_links': sheet_info['web_links'], 'reviewed_basis': total,
                   'base_sha256': s.get('base_sha256') if s.get('source') else (previous or {}).get('sheet', {}).get('base_sha256'),
@@ -927,13 +966,16 @@ def prepare_record(root, manifest, old, spec):
                       'retired': retired},
         'review': review, 'accepted_drift': accepted_drift,
     }
+    if consumed is not None:
+        record['word']['sheets'] = consumed
     if source_index is not None:
         record['sheet']['source_index'] = source_index
     actions = {'word': word_action, 'sheet': sheet_action, 'templates': template_action}
     if previous and _same(record, previous):
         record = copy.deepcopy(previous)
     return {'record': record, 'sources': sources, 'live_before': live, 'actions': actions, 'impact': effect,
-            'manual_edits': manual_edits}
+            'manual_edits': manual_edits,
+            'word_scope': {'sheets': consumed, 'outside_sheet_changes': outside}}
 
 
 def _same(a, b):
@@ -957,7 +999,7 @@ def prepare(root, manifest_path, spec_path):
             'sheet_template_refs': sum(len(v) for v in record['sheet']['template_refs'].values()),
             'sheet_source_links': len(record['sheet']['source_links']),
             'preserved_manual_values': record['sheet'].get('preserved_manual_values', 0),
-            'new_files': sorted(candidate['sources'])}
+            'word_scope': candidate['word_scope'], 'new_files': sorted(candidate['sources'])}
 
 
 # ---------------------------------------------------------------- transaction hooks
