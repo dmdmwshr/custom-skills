@@ -1,4 +1,8 @@
-"""Lossless archive manager; optional reviewed PDF books use the bundled PDF runtime."""
+"""Lossless archive manager; optional reviewed PDF books use the bundled PDF runtime.
+
+Live companion outputs (complete Word, process sheet, numbered templates) are
+validated by companions.py (standard library) and committed in the same transaction.
+"""
 from __future__ import annotations
 import argparse
 import copy
@@ -465,16 +469,20 @@ def check(root, manifest, frozen=None):
     if frozen is not None and protected(root) != frozen:
         raise ValueError('固定专项或流程目录变化')
     import compilation_pdf as book
+    import companions
     pdf_result = book.verify(root, manifest)
+    companion_result = companions.verify(root, manifest)
     return {'documents': len(manifest['documents']), 'included': sum(d['included'] for d in manifest['documents']),
             'archive_files': sum(p.split('/')[0] in ARCHIVES for p in actual),
-            'compilation_files': sum(p.startswith(LIVE + '/') for p in actual), 'verified': True, **pdf_result}
+            'compilation_files': sum(p.startswith(LIVE + '/') for p in actual), 'verified': True, **pdf_result,
+            **companion_result}
 
 
 def semantic(manifest):
     value = copy.deepcopy(manifest)
     for k in ('version', 'previous_version', 'transaction', 'protected_files', 'snapshot_relocations',
-              'compilation_pdf_candidate', 'compilation_pdf'): value.pop(k, None)
+              'compilation_pdf_candidate', 'compilation_pdf', 'compilation_companions_candidate',
+              'compilation_companions'): value.pop(k, None)
     value.pop('changes', None)
     for d in value['documents']:
         for m in d['members']:
@@ -495,8 +503,11 @@ def apply(root, manifest):
         old = load(root / RECORDS[0]) if (root / RECORDS[0]).exists() else None
         import compilation_pdf as book
         book_plan = book.transition(root, out, old)
+        import companions
+        companion_plan = companions.transition(root, out, old)
         if (not plan['added'] and not plan['removed'] and old and semantic(out) == semantic(old)
-                and (not book_plan or book_plan['action'] == 'reuse')):
+                and (not book_plan or book_plan['action'] == 'reuse')
+                and (not companion_plan or companion_plan['action'] == 'reuse')):
             return {'changed': False, **check(root, old, old.get('protected_files'))}
         frozen = protected(root)
         if old:
@@ -512,6 +523,8 @@ def apply(root, manifest):
         previous_book = (old or {}).get('compilation_pdf')
         record['book_before'] = {previous_book['path']: previous_book['sha256']} if previous_book else {}
         record['book_after'] = {book_plan['record']['path']: book_plan['record']['sha256']} if book_plan else {}
+        record['companions_before'] = companion_plan['before'] if companion_plan else {}
+        record['companions_after'] = companion_plan['after'] if companion_plan else {}
         save(transaction / 'transaction.json', record)
         try:
             stage = transaction / 'stage'; backup = transaction / 'before'
@@ -528,7 +541,13 @@ def apply(root, manifest):
                     if digest(target) != book_plan['record']['sha256']:
                         raise ValueError('候选PDF暂存校验失败')
             out.pop('compilation_pdf_candidate', None)
+            if companion_plan:
+                companions.stage(companion_plan, stage)
+                out['compilation_companions'] = companion_plan['record']
+            out.pop('compilation_companions_candidate', None)
             copy_snapshot(root, backup, record['snapshot_relocations'])
+            if companion_plan:
+                companions.backup(root, companion_plan, backup)
             for rel, sha in record['book_before'].items():
                 original = safe(root, rel)
                 if not original.is_file() or digest(original) != sha:
@@ -544,6 +563,10 @@ def apply(root, manifest):
             for rel, sha in record['book_before'].items():
                 if not safe(root, rel).is_file() or digest(safe(root, rel)) != sha:
                     raise ValueError('执行前PDF被其他进程修改')
+            if companion_plan:
+                companions.check_locks(root)
+                if companions.scan_live(root) != record['companions_before']:
+                    raise ValueError('执行前完整Word、流程表或模板被其他进程修改')
             record['phase'] = 'applying'; save(transaction / 'transaction.json', record)
             for prefix in MANAGED:
                 target = safe(root, prefix); retained = transaction / 'replaced' / prefix
@@ -561,6 +584,8 @@ def apply(root, manifest):
                 target = safe(root, book_plan['record']['path'])
                 if target.exists(): raise ValueError('PDF提交目标出现新文件，拒绝覆盖')
                 (stage / book_plan['record']['path']).rename(target)
+            if companion_plan and companion_plan['action'] != 'reuse':
+                companions.commit(root, transaction, companion_plan)
             for d in out['documents']:
                 for m in d['members']:
                     m['sources'] = sorted(set(m.get('sources', []) + [m['source']]))
@@ -577,6 +602,9 @@ def apply(root, manifest):
             if book_plan:
                 action = {'create': '新增', 'update': '更新', 'reuse': '正文未变，沿用'}[book_plan['action']]
                 line = f"实时PDF——{action}——{Path(book_plan['record']['path']).name}（{book_plan['record']['document_count']}件文书；保留制度正文及主体标准表格，排除配套附件）。\n\n"
+                note = note.replace('最新文件目录', line + '最新文件目录', 1)
+            if companion_plan:
+                line = companions.note_line(companion_plan) + '\n'
                 note = note.replace('最新文件目录', line + '最新文件目录', 1)
             txt(root / record['version_note'], note)
             save(transaction / '版本台账.json', out)
@@ -612,6 +640,8 @@ def recover(root, rel):
     for rel, sha in record.get('book_before', {}).items():
         if not (transaction / 'before' / rel).is_file() or digest(transaction / 'before' / rel) != sha:
             raise ValueError('PDF恢复备份损坏')
+    import companions
+    companions.check_recoverable(root, transaction, record)
     evidence = transaction / ('failed-live-' + datetime.now().strftime('%H%M%S_%f'))
     for prefix in MANAGED:
         target = safe(root, prefix)
@@ -625,6 +655,7 @@ def recover(root, rel):
             hold = evidence / rel; hold.parent.mkdir(parents=True, exist_ok=True); target.rename(hold)
         if rel in record.get('book_before', {}):
             target.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(transaction / 'before' / rel, target)
+    companions.restore(root, transaction, record, evidence)
     for rel, sha in record['records'].items():
         target = safe(root, rel)
         if target.exists():
@@ -652,6 +683,10 @@ def main():
     book_parser.add_argument('--manifest', required=True)
     book_parser.add_argument('--workdir', required=True)
     book_parser.add_argument('--soffice', default='D:/Program_Files/LibreOffice/program/soffice.com')
+    companion_parser = sub.add_parser('prepare-companions')
+    companion_parser.add_argument('--manifest', required=True)
+    companion_parser.add_argument('--spec', required=True)
+    sub.add_parser('impact').add_argument('--manifest', required=True)
     sub.add_parser('recover').add_argument('--transaction', required=True)
     storage = sub.add_parser('migrate-storage')
     storage.add_argument('--transaction', required=True)
@@ -669,15 +704,35 @@ def main():
     elif args.command == 'prepare-book':
         import compilation_pdf as book
         result = book.prepare(root, Path(args.manifest), Path(args.workdir), Path(args.soffice))
+    elif args.command == 'prepare-companions':
+        import companions
+        result = companions.prepare(root, Path(args.manifest), Path(args.spec))
+    elif args.command == 'impact':
+        import companions
+        out, _, _ = make_plan(root, load(args.manifest))
+        old = load(root / RECORDS[0]) if (root / RECORDS[0]).exists() else None
+        result = companions.impact(out, (old or {}).get('compilation_companions'))
     elif args.command == 'preview':
         out, files, plan = make_plan(root, load(args.manifest))
         import compilation_pdf as book
+        import companions
         old = load(root / RECORDS[0]) if (root / RECORDS[0]).exists() else None
         book_plan = book.transition(root, out, old)
+        try:
+            companion_plan = companions.transition(root, out, old)
+            companion_view = companion_plan and {'action': companion_plan['action'], 'actions': companion_plan['actions'],
+                                                 'write': sorted(r for r, h in companion_plan['after'].items()
+                                                                 if companion_plan['before'].get(r) != h),
+                                                 'replace': sorted(r for r, h in companion_plan['before'].items()
+                                                                   if companion_plan['after'].get(r) != h)}
+        except ValueError as exc:
+            companion_view = {'blocked': str(exc),
+                              'impact': companions.impact(out, (old or {}).get('compilation_companions'))}
         result = {'documents': len(out['documents']), 'included': sum(d['included'] for d in out['documents']),
                   'add': list(plan['added']), 'remove_or_rename': list(plan['removed']),
                   'issues': out.get('issues', []), 'directory': directory(out),
-                  'pdf': {'action': book_plan['action'], 'path': book_plan['record']['path']} if book_plan else None}
+                  'pdf': {'action': book_plan['action'], 'path': book_plan['record']['path']} if book_plan else None,
+                  'companions': companion_view}
     else:
         result = apply(root, load(args.manifest))
     print(json.dumps(result, ensure_ascii=False, indent=2))

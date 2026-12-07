@@ -1,4 +1,4 @@
 interface:
   display_name: "信息化文件管理"
-  short_description: "分类留存历史文件，维护实时材料与无附件PDF、排序和更新记录"
-  default_prompt: "使用 $xf-information-file-manager 归档新增信息化文件，维护实时材料与无附件PDF并生成本次更新说明，核验D盘后等待E盘同步。"
+  short_description: "分类留存历史文件，维护实时材料、无附件PDF、完整Word、流程表与编号模板"
+  default_prompt: "使用 $xf-information-file-manager 归档新增信息化文件，维护实时材料、无附件PDF、完整Word、流程表与文件模板并生成本次更新说明，核验D盘后等待E盘同步。"

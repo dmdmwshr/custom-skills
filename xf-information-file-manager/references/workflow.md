@@ -70,3 +70,31 @@ verify兼容旧账；启用后必须核对PDF文件校验值、输入指纹、29
 Word清理模块word_pdf.py保留原件及派生docx的文字、媒体和分节，仅统一白底、关闭高亮、阴影等装饰。转换器、清理profile、原件SHA-256共同确定缓存身份；旧doc采用原格式直接导出后清理派生PDF底纹，避免docx中转改变分页；docx在副本中清理再导出。成功缓存位于`归档管理/PDF制作资料/转换缓存/<身份指纹>`，保留original、body.pdf、conversion.json和转换日志，docx另存清理后的body.docx。正式PDF每个part可带conversion_assets及conversion_receipt_sha256；verify复核回执、文件指纹及rendered_sha256。缓存异常保留现场并停止，不以同名新文件覆盖。缓存是制作资料，不是业务台账；选页、收录及目录仍由唯一文件台账管理。
 
 Office编辑占用检查覆盖源成员及受管目录中的 `~$` 文档锁文件。inventory、verify和preview给出可定位提示，apply准备阶段与正式替换前再次扫描。用户保存关闭后重新核对原件校验值，存在内容变化时保留双方版本并重新制作候选。锁文件保留在现场，由应用正常关闭释放。
+
+## 实时完整Word、流程表与文件模板接口
+
+代码`scripts/companions.py`只用标准库解析docx/xlsx，由file_manager调用；WSL与Windows受管解释器均可运行。正式台账仍为schema_version=1，新增：
+
+- `compilation_companions_required`：启用后候选不得取消；旧台账无此字段时全部旧行为不变。
+- `compilation_companions`：apply写入的正式登记，含`documents_basis`（入编文书顺序、序号、显示名、文号日期、状态及每个实时成员SHA/角色/名称/实时路径的指纹）、逐件`documents_basis_detail`和不含序号路径的`documents_content_detail`；`word`（路径、SHA、basis、所依据流程表受管指纹、coverage、sections、文件链接）；`sheet`（路径、SHA、受管内容指纹、config、template_refs、source_links、base_sha256、保留手工值数）；`templates`（items及retired）；`review`；`accepted_drift`。
+- `compilation_companions_candidate`：`prepare-companions`写入候选台账的record、sources（目标相对路径→候选绝对路径）、live_before、actions、impact；apply后移除。
+
+命令（均显式`--root`）：
+
+- `impact --manifest <候选台账>`：只读，输出documents增删改，word.rebuild，sheet.stale_links/stale_refs/review_docs/regenerate，templates.stale/review。
+- `prepare-companions --manifest <候选台账> --spec <spec.json>`：只读业务根，校验候选并写候选台账。候选文件须为业务根之外的绝对路径。
+- `preview`增加companions段（create/update/review/reuse、写入及替换文件；未准备时给出blocked与impact）；`apply`同一事务提交；`verify`逐文件核对并重新校验链接与引用；`recover`一并恢复。
+
+spec.json：
+
+- `word`：`source`（null沿用）、`built_from_sheet_sha256`（须等于最终流程表文件SHA）、`coverage`（每件入编文书一条：id、anchor、members[{sha256, form, locator}]、excluded[{sha256, reason}]，成员须恰好覆盖该文书全部实时成员）、可选`sections`[{name, anchor}]。锚点须为书签且被内部超链接指向。
+- `sheet`：`source`（null沿用）、`base_sha256`（已有正式表时必填其当前SHA）、`business_sheets`、`index_sheet`、可选`reference_columns`、`row_rules`{表: {key_column, material_column, first_row}}、`manual_columns`、`row_key_columns`（合并单元格按左上值展开）、`manual_overrides`[{sheet, column, row_key, reason}]。
+- `templates`：`source_dir`（null沿用，须只含items文件、无子目录）、`items`[{code, file, title, kind∈原附件/原表抽取/自编参考/外部出具, issuer, source{doc_id, member_sha256, locator}, evidence}]、`retired`[{code, reason}]。原附件、原表抽取必须有来源成员；外部出具必须有出具方；已登记编号未出现在items时必须retired，停用编号不得复用。
+- `review`：`sheet`{doc_ids, conclusion}须覆盖impact.sheet.review_docs才可沿用流程表；`templates`[{code, conclusion}]覆盖未更新的stale/review模板。
+- `accept_drift`[{path, sha256, reason}]：path为业务根相对路径。仅用于核对后接受正式Word/模板手工改动、缺失（sha256为null）或目标处未登记同名文件；被接受的现有文件进入事务replaced。
+
+拒绝条件：缺少或重复覆盖、锚点不存在或不可点击、内部书签悬空、相对链接不在本次布局、本机绝对路径、模板编号不存在或未被流程节点引用、索引缺少编号链接、有节点行缺材料、候选目录含未登记文件、来源不是台账真实成员、正式成果漂移或未知同名、手工值未保留、准备后候选或正式成果变化、Office锁文件。
+
+事务：transaction.json增加`companions_before`/`companions_after`；before/保存全部原配套文件，写入阶段旧文件移入replaced/，新文件由stage/改名进入；目标出现事务外文件拒绝覆盖。recover要求现场配套文件只属于before或after版本，先把现场移入failed-live-*再恢复。成功事务不可recover。
+
+调用方安全顺序：先verify；有`sheet_manual_edits`时以当前正式表为底稿生成候选并保留手工列，填base_sha256；Word/模板人工改动先核对差异并入候选，再用accept_drift精确确认。只在本批临时目录生成候选，不直接写实时根。
