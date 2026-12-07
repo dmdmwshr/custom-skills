@@ -127,18 +127,21 @@ def impact(manifest, previous):
     linked = {link['doc_id'] for link in previous['sheet'].get('source_links', [])}
     content = {d['id']: doc_content(d) for d in manifest['documents']}
     old_content = previous.get('documents_content_detail') or {}
-    stale_templates, review_templates = [], []
+    stale_templates, review_templates, template_sources_hit = [], [], {}
     for item in previous['templates']['items']:
-        source = item.get('source')
-        if not source:
-            continue
-        doc = docs.get(source['doc_id'])
-        member = next((m for m in (doc or {}).get('members', []) if m['sha256'] == source['member_sha256']), None)
-        if (doc is None or member is None or doc['status'] in fm.VOID_STATUSES
-                or (source.get('in_compilation') and not (doc['included'] and member.get('in_compilation')))):
+        stale, review = [], []
+        for source in template_sources(item):
+            label = source['doc_id'] + ':' + source['member_sha256'][:12]
+            if _source_state(manifest, source) == 'stale':
+                stale.append(label)
+            elif content.get(source['doc_id']) != old_content.get(source['doc_id']):
+                review.append(label)
+        if stale:
             stale_templates.append(item['code'])
-        elif content.get(source['doc_id']) != old_content.get(source['doc_id']):
+        elif review:
             review_templates.append(item['code'])
+        if stale or review:
+            template_sources_hit[item['code']] = {'stale': stale, 'review': review}
     sheet_review = sorted(set(affected) - stale_refs)
     index_codes = ((previous['sheet'].get('source_index') or {}).get('codes') or {})
     affected_codes = sorted(code for code, item in index_codes.items()
@@ -149,7 +152,7 @@ def impact(manifest, previous):
         'sheet': {'stale_links': stale_links, 'stale_refs': sorted(stale_refs),
                   'review_docs': sheet_review, 'linked_review_docs': sorted(set(sheet_review) & linked),
                   'regenerate': bool(stale_links or stale_refs), 'affected_source_codes': affected_codes},
-        'templates': {'stale': stale_templates, 'review': review_templates},
+        'templates': {'stale': stale_templates, 'review': review_templates, 'sources': template_sources_hit},
     }
 
 
@@ -639,6 +642,22 @@ def inventory(root, ledger=None):
     return result
 
 
+def template_sources(item):
+    """Primary source first, then additional_sources; old single-source items stay valid."""
+    return ([item['source']] if item.get('source') else []) + list(item.get('additional_sources') or [])
+
+
+def _source_state(manifest, source):
+    """'stale' when the source member left the ledger, became void/replaced or left the live compilation."""
+    fm = _fm()
+    doc = next((d for d in manifest['documents'] if d['id'] == source.get('doc_id')), None)
+    member = next((m for m in (doc or {}).get('members', []) if m['sha256'] == source.get('member_sha256')), None)
+    if (doc is None or member is None or doc['status'] in fm.VOID_STATUSES
+            or (source.get('in_compilation') and not (doc['included'] and member.get('in_compilation')))):
+        return 'stale'
+    return 'ok'
+
+
 def record_files(record):
     if not record:
         return {}
@@ -689,6 +708,8 @@ def _templates(root, spec, previous, manifest, live, revision):
     items, codes, names, sources = [], set(), set(), {}
     for raw in spec.get('items', []):
         item = {k: raw.get(k) for k in ('code', 'file', 'title', 'kind', 'issuer', 'source', 'evidence')}
+        if raw.get('additional_sources') is not None:
+            item['additional_sources'] = raw['additional_sources']
         code, filename = item['code'], item['file']
         match = FILE_CODE.match(filename or '')
         if not re.fullmatch(r'T\d{3}', code or '') or not match or match.group(1) != code:
@@ -710,13 +731,30 @@ def _templates(root, spec, previous, manifest, live, revision):
         source = item.get('source')
         if item['kind'] in SOURCE_KINDS and not source:
             raise ValueError('原附件或原表抽取模板必须登记来源文书成员：' + code)
+        def bind(entry):
+            if not isinstance(entry, dict):
+                raise ValueError('模板来源格式错误：' + code)
+            doc = docs.get(entry.get('doc_id'))
+            member = next((m for m in (doc or {}).get('members', []) if m['sha256'] == entry.get('member_sha256')), None)
+            if member is None or not str(entry.get('locator') or '').strip():
+                raise ValueError('模板来源不是台账中的真实成员或缺少定位：' + code + ' ' + str(entry.get('doc_id')))
+            return {'doc_id': doc['id'], 'member_sha256': member['sha256'], 'locator': entry['locator'],
+                    'in_compilation': bool(doc['included'] and member.get('in_compilation'))}
         if source:
-            doc = docs.get(source.get('doc_id'))
-            member = next((m for m in (doc or {}).get('members', []) if m['sha256'] == source.get('member_sha256')), None)
-            if member is None or not str(source.get('locator') or '').strip():
-                raise ValueError('模板来源不是台账中的真实成员或缺少定位：' + code)
-            item['source'] = {'doc_id': doc['id'], 'member_sha256': member['sha256'], 'locator': source['locator'],
-                              'in_compilation': bool(doc['included'] and member.get('in_compilation'))}
+            item['source'] = bind(source)
+        if 'additional_sources' in item:
+            extra = item.pop('additional_sources')
+            if not isinstance(extra, list):
+                raise ValueError('additional_sources须为列表：' + code)
+            bound = [bind(entry) for entry in extra]
+            seen = set()
+            for entry in ([item['source']] if item.get('source') else []) + bound:
+                key = (entry['doc_id'], entry['member_sha256'])
+                if key in seen:
+                    raise ValueError('模板来源重复：' + code + ' ' + entry['doc_id'])
+                seen.add(key)
+            if bound:
+                item['additional_sources'] = bound
         codes.add(code); names.add(filename.casefold())
         item['path'] = template_root() + '/' + filename
         item['sha256'] = fm.digest(present[filename]); item['_file'] = str(present[filename])
@@ -787,10 +825,9 @@ def prepare_record(root, manifest, old, spec):
     layout = target_index(manifest, [i['path'] for i in items])
     if previous:
         reviewed = {r['code']: r.get('conclusion', '') for r in review.get('templates', [])}
-        before = {p['code']: (p['sha256'], (p.get('source') or {}).get('member_sha256'))
-                  for p in previous['templates']['items']}
-        changed = {i['code'] for i in items
-                   if before.get(i['code']) != (i['sha256'], (i.get('source') or {}).get('member_sha256'))}
+        identity = lambda i: (i['sha256'], [(x['doc_id'], x['member_sha256']) for x in template_sources(i)])
+        before = {p['code']: identity(p) for p in previous['templates']['items']}
+        changed = {i['code'] for i in items if before.get(i['code']) != identity(i)}
         for code in effect['templates']['stale'] + effect['templates']['review']:
             if code in {i['code'] for i in items} and code not in changed and not str(reviewed.get(code, '')).strip():
                 raise ValueError('来源文书变化，模板须更新、停用或写复核结论：' + code)
@@ -1092,5 +1129,10 @@ def verify(root, manifest):
             state = '缺失' if rel not in live else ('出现未登记文件' if rel not in registered else '被修改')
             raise ValueError('配套成果' + state + '：' + rel)
     manual = verify_live(root, manifest, record, live)
+    for item in record['templates']['items']:
+        for source in template_sources(item):
+            doc = next((d for d in manifest['documents'] if d['id'] == source['doc_id']), None)
+            if doc is None or not any(m['sha256'] == source['member_sha256'] for m in doc['members']):
+                raise ValueError('模板登记来源不在台账中：' + item['code'] + ' ' + source['doc_id'])
     return {'companions_verified': True, 'word_documents': len(record['word']['coverage']),
             'templates': len(record['templates']['items']), 'sheet_manual_edits': manual}

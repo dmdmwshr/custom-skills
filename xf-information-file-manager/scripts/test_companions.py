@@ -562,6 +562,74 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(['T001', 'T009'], summary['numbered_templates'])
         self.assertEqual(set(plain) - set(fm.scan(self.root, fm.MANAGED)), set())
 
+    def multi_source_spec(self, manifest=None):
+        spec = self.candidate(manifest)
+        laid, _ = fm.layout(self.root, manifest or self.ledger())
+        t1, t2 = spec['templates']['items']
+        # T001：主来源D1附件，补充同文书另一成员；T002：自编参考，仅补充来源D2主文与D1主文。
+        t1['additional_sources'] = [dict(doc_id='D1', member_sha256=self.member(laid, 'D1')['sha256'], locator='第五条')]
+        t2['additional_sources'] = [dict(doc_id='D2', member_sha256=self.member(laid, 'D2')['sha256'], locator='第三章'),
+                                    dict(doc_id='D1', member_sha256=self.member(laid, 'D1')['sha256'], locator='第八条')]
+        return spec
+
+    def test_additional_sources_are_registered_and_validated(self):
+        spec = self.multi_source_spec()
+        dup = copy.deepcopy(spec); dup['templates']['items'][0]['additional_sources'].append(
+            dict(dup['templates']['items'][0]['source']))
+        with self.assertRaisesRegex(ValueError, '模板来源重复'):
+            self.prepare(dup)
+        unknown = copy.deepcopy(spec); unknown['templates']['items'][1]['additional_sources'][0]['member_sha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, '真实成员'):
+            self.prepare(unknown)
+        unknown['templates']['items'][1]['additional_sources'][0].update(doc_id='DX')
+        with self.assertRaisesRegex(ValueError, '真实成员'):
+            self.prepare(unknown)
+        nolocator = copy.deepcopy(spec); nolocator['templates']['items'][1]['additional_sources'][0]['locator'] = ''
+        with self.assertRaisesRegex(ValueError, '缺少定位'):
+            self.prepare(nolocator)
+        _, manifest = self.prepare(spec)
+        fm.apply(self.root, manifest)
+        items = {i['code']: i for i in self.ledger()['compilation_companions']['templates']['items']}
+        self.assertEqual(['D1'], [x['doc_id'] for x in items['T001']['additional_sources']])
+        self.assertEqual(['D2', 'D1'], [x['doc_id'] for x in items['T002']['additional_sources']])
+        self.assertTrue(all(x['in_compilation'] for x in items['T002']['additional_sources']))
+        self.assertTrue(fm.check(self.root, self.ledger(), self.ledger()['protected_files'])['companions_verified'])
+
+    def test_secondary_source_change_and_exit_name_the_template(self):
+        _, manifest = self.prepare(self.multi_source_spec())
+        fm.apply(self.root, manifest)
+        # 次要来源D2内容变化（新增附件）：只有T002以补充来源关联D2，必须被点名。
+        changed = self.ledger()
+        extra = self.root / '附件2清单.xlsx'; extra.write_bytes(b'checklist')
+        next(d for d in changed['documents'] if d['id'] == 'D2')['members'].append(
+            dict(source=extra.name, sha256=fm.digest(extra), role='attachment', name='附件2清单.xlsx', in_compilation=True))
+        out, _ = fm.layout(self.root, changed)
+        effect = cp.impact(out, self.ledger()['compilation_companions'])['templates']
+        self.assertEqual(([], ['T002']), (effect['stale'], effect['review']))
+        self.assertEqual(['D2'], [x.split(':')[0] for x in effect['sources']['T002']['review']])
+        spec = self.candidate(changed)
+        spec['sheet'] = dict(source=None); spec['templates'] = dict(source_dir=None)
+        spec['word']['built_from_sheet_sha256'] = fm.digest(self.live(cp.SHEET_NAME))
+        spec['review'] = {'sheet': {'doc_ids': ['D2'], 'conclusion': '核对'}}
+        with self.assertRaisesRegex(ValueError, '模板须更新、停用或写复核结论：T002'):
+            self.prepare(spec, changed)
+        spec['review']['templates'] = [{'code': 'T002', 'conclusion': '新增附件不影响验收报告字段'}]
+        result, candidate = self.prepare(spec, changed)
+        self.assertEqual('reuse', result['actions']['templates'])
+        fm.apply(self.root, candidate)
+        # 次要来源退出：D2被D3替代，T002归并一次列入stale，主来源D1未变的T001不受影响。
+        replaced = self.ledger()
+        d2 = next(d for d in replaced['documents'] if d['id'] == 'D2')
+        d2.update(included=False, status='已替代', replaced_by=['D3'])
+        for m in d2['members']:
+            m['in_compilation'] = False
+        replaced['documents'].append(self.document('D3', '验收规范（修订）', '2026-05-01'))
+        out, _ = fm.layout(self.root, replaced)
+        effect = cp.impact(out, self.ledger()['compilation_companions'])['templates']
+        self.assertEqual(['T002'], effect['stale'])
+        self.assertNotIn('T001', effect['stale'] + effect['review'])
+        self.assertEqual(1, effect['stale'].count('T002'))
+
     def test_old_ledger_without_companions_stays_compatible(self):
         saved = self.ledger()
         self.assertEqual({}, cp.verify(self.root, saved))
