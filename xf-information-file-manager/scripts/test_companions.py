@@ -2,6 +2,7 @@
 import copy
 import json
 import tempfile
+from urllib.parse import quote
 import unittest
 import zipfile
 from pathlib import Path
@@ -102,10 +103,11 @@ class CompanionTests(unittest.TestCase):
 
     def member(self, manifest, doc_id, role='main'):
         doc = next(d for d in manifest['documents'] if d['id'] == doc_id)
-        return next(m for m in doc['members'] if m['role'] == role)
+        ranked = sorted((m for m in doc['members'] if m['role'] == role), key=lambda m: not m.get('in_compilation'))
+        return ranked[0]
 
     def candidate(self, manifest=None, templates=None, sheet_cells=None, sheet_links=None, word_files=None,
-                  coverage=None, manual=None, rows=None, merged=None):
+                  coverage=None, manual=None, rows=None, merged=None, sources=None, retired_sources=None):
         """Write a full candidate set into a fresh folder outside the business root."""
         self.round += 1
         folder = self.base / f'候选{self.round}'
@@ -121,7 +123,8 @@ class CompanionTests(unittest.TestCase):
                 item['source'] = dict(doc_id=source_doc, member_sha256=self.member(laid, source_doc, 'attachment')['sha256'],
                                       locator='附件1')
             items.append(item)
-        main_link = self.rel_live(self.member(laid, 'D1')['compilation_path'])
+        linked = next(d['id'] for d in laid['documents'] if d['included'])
+        main_link = self.rel_live(self.member(laid, linked)['compilation_path'])
         cells = {'A1': '阶段', 'B1': '节点', 'E1': '完成情况', 'H1': '应备材料及依据'}
         cells.update(rows or {'A2': '立项', 'B2': '编制方案', 'H2': '立项申请表 T001（依据D1附件1）',
                               'A3': '验收', 'B3': '组织验收', 'H3': '验收报告 T002'})
@@ -134,8 +137,20 @@ class CompanionTests(unittest.TestCase):
         index_links = {}
         for i, (code, (filename, _, _)) in enumerate(templates.items(), 2):
             index_cells[f'A{i}'] = code; index_links[f'A{i}'] = '文件模板/' + filename
-        sheet = make_xlsx(folder / cp.SHEET_NAME, [('立项验收流程', cells, links, merged or []),
-                                                   ('模板索引', index_cells, index_links, [])])
+        sheets = [('立项验收流程', cells, links, merged or []), ('模板索引', index_cells, index_links, [])]
+        if sources is not None:
+            # 标题和说明行也会提到F号（含未定义的F014），只有数据行定义记录。
+            list_cells = {'A1': '依据文件与模板索引', 'A3': '查找：备注及H列写文件号＋条款，例如F014',
+                          'A5': '文件编号', 'B5': '文件名称', 'F5': '实时位置（点击打开）'}
+            list_links = {}
+            for row, (code, target) in enumerate(sources.items(), 6):
+                if isinstance(target, str) and target in {d['id'] for d in laid['documents']}:
+                    target = quote(self.rel_live(self.member(laid, target)['compilation_path']), safe='/')
+                list_cells[f'A{row}'] = code; list_cells[f'B{row}'] = '文书' + code
+                if target:
+                    list_links[f'F{row}'] = target
+            sheets.append(('文件清单', list_cells, list_links, ['A1:F1', 'A3:F3']))
+        sheet = make_xlsx(folder / cp.SHEET_NAME, sheets)
         bookmarks = ['doc_' + d['id'] for d in laid['documents'] if d['included']] + ['flow_tables']
         word = make_docx(folder / cp.WORD_NAME, bookmarks, files=word_files or [main_link], marker=str(self.round))
         if coverage is None:
@@ -153,9 +168,21 @@ class CompanionTests(unittest.TestCase):
                           row_rules={'立项验收流程': dict(key_column='B', material_column='H', first_row=2)},
                           manual_columns={'立项验收流程': ['E']}, row_key_columns={'立项验收流程': ['A', 'B']}),
             'templates': dict(source_dir=str(folder / '文件模板'), items=items, retired=[]),
-        }
+        } | ({} if sources is None else {'_source_index': dict(
+            sheet='文件清单', code_column='A', link_column='F', first_row=6,
+            reference_columns={'立项验收流程': ['G', 'H']}), '_retired': retired_sources})
+
+    def with_index(self, spec):
+        spec = copy.deepcopy(spec)
+        index = spec.pop('_source_index', None); retired = spec.pop('_retired', None)
+        if index:
+            spec['sheet']['source_index'] = index
+        if retired:
+            spec['sheet']['retired_source_codes'] = retired
+        return spec
 
     def prepare(self, spec, manifest=None):
+        spec = self.with_index(spec)
         manifest = copy.deepcopy(manifest or self.ledger())
         manifest['compilation_companions_required'] = True
         path = self.base / f'候选台账{self.round}.json'; fm.save(path, manifest)
@@ -457,6 +484,83 @@ class CompanionTests(unittest.TestCase):
         items = self.ledger()['compilation_companions']['templates']['items']
         self.assertEqual('验收报告（工作参考，非官方）', items[1]['title'])
         self.assertEqual(['T001', 'T002'], sorted(self.ledger()['compilation_companions']['sheet']['template_refs']))
+
+    FREFS = {'G2': '依据F001第五条', 'H2': '立项申请表 T001（F001附件1）', 'H3': '验收报告 T002（F002）'}
+
+    def test_source_index_records_codes_and_rejects_undefined_references(self):
+        spec, _, applied = self.register(sources={'F001': 'D1', 'F002': 'D2'}, sheet_cells=self.FREFS)
+        index = self.ledger()['compilation_companions']['sheet']['source_index']
+        self.assertEqual(['F001', 'F002'], list(index['codes']))
+        self.assertEqual('D1', index['codes']['F001']['doc_id'])
+        self.assertEqual(self.member(self.ledger(), 'D1')['sha256'], index['codes']['F001']['member_sha256'])
+        self.assertEqual(['立项验收流程!G2', '立项验收流程!H2'], index['references']['F001'])
+        self.assertNotIn('F014', index['codes'])
+        self.assertTrue(fm.check(self.root, self.ledger(), self.ledger()['protected_files'])['companions_verified'])
+        cases = [(dict(sheet_cells=dict(self.FREFS, H3='验收报告 T002（F009）')), '未定义的文件编号'),
+                 (dict(sources={'F001': 'D1', 'F002': ''}), '缺少原件链接'),
+                 (dict(sources={'F001': 'D1', 'F002': 'D1'}), '同一成员'),
+                 (dict(sources={'F001': 'D1', 'F002': '1、消防内部文件/不存在.pdf'}), '悬空链接'),
+                 (dict(sources={'F001': 'D1', 'F002': 'D:/资料/原件.pdf'}), '绝对路径')]
+        for kwargs, message in cases:
+            options = dict(sources={'F001': 'D1', 'F002': 'D2'}, sheet_cells=self.FREFS); options.update(kwargs)
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                self.prepare(self.candidate(**options))
+
+    def test_source_codes_keep_document_identity_across_revisions(self):
+        self.register(sources={'F001': 'D1', 'F002': 'D2'}, sheet_cells=self.FREFS)
+        with self.assertRaisesRegex(ValueError, '不同文书'):
+            self.prepare(self.candidate(sources={'F001': 'D2', 'F002': 'D1'}, sheet_cells=self.FREFS))
+        with self.assertRaisesRegex(ValueError, '无说明移除'):
+            self.prepare(self.candidate(sources={'F001': 'D1'}, sheet_cells=dict(self.FREFS, H3='验收报告 T002')))
+        # 同一文书换新版主文：编号保持，成员变化记入history。
+        manifest = self.ledger()
+        d1 = next(d for d in manifest['documents'] if d['id'] == 'D1')
+        newer = self.root / '输入-D1新版.doc'; newer.write_text('建设管理办法新版扫描', encoding='utf-8')
+        d1['members'][0]['in_compilation'] = False
+        d1['members'].append(dict(source=newer.name, sha256=fm.digest(newer), role='main', name='', in_compilation=True))
+        out, _ = fm.layout(self.root, manifest)
+        self.assertEqual(['F001'], cp.impact(out, self.ledger()['compilation_companions'])['sheet']['affected_source_codes'])
+        spec = self.candidate(manifest, sources={'F001': 'D1', 'F002': 'D2'}, sheet_cells=self.FREFS)
+        spec['review'] = {'templates': [{'code': 'T001', 'conclusion': '换版仅为清晰扫描，附件表未变'}]}
+        result, candidate = self.prepare(spec, manifest)
+        fm.apply(self.root, candidate)
+        codes = self.ledger()['compilation_companions']['sheet']['source_index']['codes']
+        self.assertEqual(fm.digest(newer), codes['F001']['member_sha256'])
+        self.assertEqual(1, len(codes['F001']['history']))
+        # 正当替代：旧文书已替代且replaced_by指向新文书，F号改指新版本；另停用F002须写原因。
+        manifest = self.ledger()
+        d1 = next(d for d in manifest['documents'] if d['id'] == 'D1')
+        d1.update(included=False, status='已替代', replaced_by=['D3'])
+        for m in d1['members']:
+            m['in_compilation'] = False
+        manifest['documents'].append(self.document('D3', '建设管理办法（修订）', '2026-04-01'))
+        templates = {'T001': ('T001_立项申请表.docx', '自编参考', None), 'T002': ('T002_验收报告参考.docx', '自编参考', None)}
+        spec = self.candidate(manifest, templates=templates, sources={'F001': 'D3'},
+                              sheet_cells=dict(self.FREFS, H3='验收报告 T002'), retired_sources=[{'code': 'F002', 'reason': '不再作依据'}])
+        spec['word']['coverage'] = [c for c in spec['word']['coverage'] if c['id'] != 'D1']
+        result, candidate = self.prepare(spec, manifest)
+        fm.apply(self.root, candidate)
+        index = self.ledger()['compilation_companions']['sheet']['source_index']
+        self.assertEqual('D3', index['codes']['F001']['doc_id'])
+        self.assertEqual('F002', index['retired'][0]['code'])
+        with self.assertRaisesRegex(ValueError, '不得复用'):
+            self.prepare(self.candidate(sources={'F001': 'D3', 'F002': 'D2'}, templates=templates, sheet_cells=self.FREFS))
+
+    def test_inventory_reports_companions_only_when_present(self):
+        plain = fm.scan(self.root, fm.MANAGED)
+        self.assertIsNone(cp.inventory(self.root, self.ledger()))
+        self.register(sources={'F001': 'D1', 'F002': 'D2'}, sheet_cells=self.FREFS)
+        summary = cp.inventory(self.root, self.ledger())
+        self.assertEqual((True, True, True, 2, 2, [], []), (summary['word'], summary['sheet'], summary['registered'],
+                         summary['registered_templates'], summary['source_codes'], summary['missing_templates'],
+                         summary['extra_template_files']))
+        self.live(cp.TEMPLATE_DIR + '/T002_验收报告参考.docx').unlink()
+        self.live(cp.TEMPLATE_DIR + '/T009_临时.docx').write_bytes(b'x')
+        summary = cp.inventory(self.root, self.ledger())
+        self.assertEqual(['T002'], summary['missing_templates'])
+        self.assertEqual(['T009_临时.docx'], summary['extra_template_files'])
+        self.assertEqual(['T001', 'T009'], summary['numbered_templates'])
+        self.assertEqual(set(plain) - set(fm.scan(self.root, fm.MANAGED)), set())
 
     def test_old_ledger_without_companions_stays_compatible(self):
         saved = self.ledger()

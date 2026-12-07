@@ -695,6 +695,11 @@ def main():
     if not root.is_dir(): raise ValueError('业务根目录不存在')
     if args.command == 'inventory':
         result = {prefix: len(scan(root, [prefix])) for prefix in MANAGED}
+        import companions
+        ledger = load(root / RECORDS[0]) if (root / RECORDS[0]).exists() else None
+        companion_inventory = companions.inventory(root, ledger)
+        if companion_inventory is not None:
+            result['companions'] = companion_inventory
     elif args.command == 'verify':
         manifest = load(root / RECORDS[0]); result = check(root, manifest, manifest.get('protected_files'))
     elif args.command == 'recover':

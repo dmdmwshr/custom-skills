@@ -25,6 +25,7 @@ SHEET_NAME = '信息化项目建设流程表格（材料及依据索引版）.xl
 TEMPLATE_DIR = '文件模板'
 CODE = re.compile(r'(?<![A-Za-z0-9/])T\d{3}(?![0-9])')
 FILE_CODE = re.compile(r'^(T\d{3})[_\-、 ]')
+SOURCE_CODE = re.compile(r'(?<![A-Za-z0-9/])F\d{3}(?![0-9])')
 KINDS = ('原附件', '原表抽取', '自编参考', '外部出具')
 SOURCE_KINDS = ('原附件', '原表抽取')
 TEMPLATE_SUFFIXES = {'.doc', '.docx', '.xls', '.xlsx', '.pdf', '.wps', '.et', '.odt', '.ods'}
@@ -139,12 +140,15 @@ def impact(manifest, previous):
         elif content.get(source['doc_id']) != old_content.get(source['doc_id']):
             review_templates.append(item['code'])
     sheet_review = sorted(set(affected) - stale_refs)
+    index_codes = ((previous['sheet'].get('source_index') or {}).get('codes') or {})
+    affected_codes = sorted(code for code, item in index_codes.items()
+                            if item['doc_id'] in set(affected) | stale_refs)
     return {
         'documents': {'added': added, 'removed': removed, 'changed': changed},
         'word': {'rebuild': total != previous['documents_basis'], 'documents': affected},
         'sheet': {'stale_links': stale_links, 'stale_refs': sorted(stale_refs),
                   'review_docs': sheet_review, 'linked_review_docs': sorted(set(sheet_review) & linked),
-                  'regenerate': bool(stale_links or stale_refs)},
+                  'regenerate': bool(stale_links or stale_refs), 'affected_source_codes': affected_codes},
         'templates': {'stale': stale_templates, 'review': review_templates},
     }
 
@@ -398,6 +402,95 @@ def validate_sheet(book, config, layout, templates):
             'web_links': web}
 
 
+def _reference_area(value):
+    """reference_columns entry: list of columns, or {"columns": [...], "first_row": n}."""
+    if isinstance(value, dict):
+        return set(value.get('columns') or []), int(value.get('first_row') or 1)
+    return set(value or []), 1
+
+
+def validate_source_index(book, config, layout, manifest, previous=None, retire=None, revision=''):
+    """F-numbered source list: unique codes, real registered members, all references defined, stable identity."""
+    fm = _fm()
+    if not config:
+        return None
+    docs = {d['id']: d for d in manifest['documents']}
+    sheet = book['sheets'].get(config.get('sheet'))
+    if sheet is None:
+        raise ValueError('文件编号清单工作表不存在：' + str(config.get('sheet')))
+    code_col, link_col = config['code_column'], config['link_column']
+    first = int(config.get('first_row') or 1)
+    links = {l['cell']: l for l in sheet['links'] if l['target']}
+    codes, members = {}, {}
+    for r in sorted({_row(ref) for ref in sheet['cells']}):
+        raw = sheet['cells'].get(code_col + str(r), '').strip()
+        if r < first or not re.fullmatch(r'F\d{3}', raw):
+            continue  # titles and notes may mention F numbers; only data-row codes define records
+        if raw in codes:
+            raise ValueError('文件编号重复：' + raw)
+        link = links.get(link_col + str(r))
+        if not link:
+            raise ValueError('文件编号缺少原件链接：' + raw)
+        kind, value = resolve_link(link['target'])
+        info = layout.get(value) if kind == 'file' else None
+        if not info or not info.get('doc_id'):
+            raise ValueError('文件编号链接不是台账登记的真实成员：' + raw + ' -> ' + str(link['target']))
+        doc = docs[info['doc_id']]
+        if doc['status'] in fm.VOID_STATUSES:
+            raise ValueError('文件编号指向已作废或已替代文书，须按替代关系改指新版本：' + raw)
+        key = (info['doc_id'], info['member_sha256'])
+        if key in members:
+            raise ValueError('两个文件编号指向同一成员：' + members[key] + '、' + raw)
+        members[key] = raw
+        codes[raw] = {'doc_id': info['doc_id'], 'member_sha256': info['member_sha256'], 'kind': info['kind'],
+                      'target': value, 'row': r}
+    if not codes:
+        raise ValueError('文件编号清单未识别到任何F编号记录')
+    references = {}
+    for name, value in (config.get('reference_columns') or {}).items():
+        target = book['sheets'].get(name)
+        if target is None:
+            raise ValueError('文件编号引用区工作表不存在：' + name)
+        columns, start = _reference_area(value)
+        for ref, text in target['cells'].items():
+            if _column(ref) not in columns or _row(ref) < start:
+                continue
+            for code in SOURCE_CODE.findall(text):
+                if code not in codes:
+                    raise ValueError('引用了文件清单未定义的文件编号：' + name + '!' + ref + ' ' + code)
+                references.setdefault(code, []).append(name + '!' + ref)
+    previous = previous or {}
+    retired = copy.deepcopy(previous.get('retired', []))
+    retired_codes = {r['code'] for r in retired}
+    requested = {}
+    for item in retire or []:
+        if not str(item.get('reason', '')).strip():
+            raise ValueError('停用文件编号必须说明原因：' + str(item.get('code')))
+        requested[item['code']] = item['reason']
+    for code in codes:
+        if code in retired_codes:
+            raise ValueError('已停用文件编号不得复用：' + code)
+    for code, old in (previous.get('codes') or {}).items():
+        new = codes.get(code)
+        if new is None:
+            if code not in requested:
+                raise ValueError('已登记文件编号不得无说明移除，请写retired_source_codes：' + code)
+            retired.append(dict(old, code=code, reason=requested.pop(code), revision=revision))
+            continue
+        new['history'] = copy.deepcopy(old.get('history', []))
+        if new['doc_id'] != old['doc_id']:
+            before = docs.get(old['doc_id'])
+            if not (before and before['status'] == '已替代' and new['doc_id'] in before.get('replaced_by', [])):
+                raise ValueError('已登记文件编号改指了不同文书（仅允许按台账替代关系改指新版本）：' + code)
+        if (new['doc_id'], new['member_sha256']) != (old['doc_id'], old['member_sha256']):
+            new['history'].append({'doc_id': old['doc_id'], 'member_sha256': old['member_sha256'], 'revision': revision})
+    if requested:
+        raise ValueError('停用文件编号未登记或仍在使用：' + '、'.join(sorted(requested)))
+    return {'sheet': config['sheet'], 'codes': dict(sorted(codes.items())),
+            'references': {k: sorted(v) for k, v in sorted(references.items())},
+            'unreferenced': sorted(set(codes) - set(references)), 'retired': retired}
+
+
 def managed_digest(book, manual_columns):
     data = []
     for name in book['order']:
@@ -516,6 +609,34 @@ def scan_live(root):
             fm.reject_office_owner_file(p)
             found[rel] = fm.digest(p)
     return found
+
+
+def inventory(root, ledger=None):
+    """Quick read-only count of companion outputs; None when neither enabled nor present."""
+    fm = _fm()
+    record = (ledger or {}).get('compilation_companions')
+    enabled = bool((ledger or {}).get('compilation_companions_required'))
+    present = {rel: fm.safe(root, rel).is_file() for rel in (word_rel(), sheet_rel())}
+    folder = fm.safe(root, template_root())
+    names = sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+    if not enabled and not record and not any(present.values()) and not folder.exists():
+        return None
+    result = {'enabled': enabled, 'registered': bool(record), 'word': present[word_rel()],
+              'sheet': present[sheet_rel()], 'template_dir': folder.is_dir(),
+              'template_files': len(names),
+              'numbered_templates': sorted({m.group(1) for n in names for m in [FILE_CODE.match(n)] if m}),
+              'locks': [n for n in names if n.startswith('~$')]}
+    if record:
+        registered = {i['code']: i['file'] if 'file' in i else posixpath.basename(i['path'])
+                      for i in record['templates']['items']}
+        files = {posixpath.basename(i['path']) for i in record['templates']['items']}
+        result.update(
+            registered_templates=len(registered),
+            missing_templates=sorted(c for c, f in registered.items() if f not in names),
+            extra_template_files=sorted(n for n in names if n not in files),
+            missing_outputs=[posixpath.basename(r) for r, ok in present.items() if not ok],
+            source_codes=len(((record['sheet'].get('source_index') or {}).get('codes') or {})))
+    return result
 
 
 def record_files(record):
@@ -666,7 +787,10 @@ def prepare_record(root, manifest, old, spec):
     layout = target_index(manifest, [i['path'] for i in items])
     if previous:
         reviewed = {r['code']: r.get('conclusion', '') for r in review.get('templates', [])}
-        changed = {i['code'] for i in items if {p['code']: p['sha256'] for p in previous['templates']['items']}.get(i['code']) != i['sha256']}
+        before = {p['code']: (p['sha256'], (p.get('source') or {}).get('member_sha256'))
+                  for p in previous['templates']['items']}
+        changed = {i['code'] for i in items
+                   if before.get(i['code']) != (i['sha256'], (i.get('source') or {}).get('member_sha256'))}
         for code in effect['templates']['stale'] + effect['templates']['review']:
             if code in {i['code'] for i in items} and code not in changed and not str(reviewed.get(code, '')).strip():
                 raise ValueError('来源文书变化，模板须更新、停用或写复核结论：' + code)
@@ -676,6 +800,8 @@ def prepare_record(root, manifest, old, spec):
         sheet_path = _source_file(root, s['source'], '流程表')
         config = {k: copy.deepcopy(s.get(k)) for k in ('business_sheets', 'index_sheet', 'reference_columns',
                                                          'row_rules', 'manual_columns', 'row_key_columns')}
+        if s.get('source_index'):
+            config['source_index'] = copy.deepcopy(s['source_index'])
         if not config['business_sheets'] or not config['index_sheet']:
             raise ValueError('流程表必须声明business_sheets与index_sheet')
     else:
@@ -683,8 +809,13 @@ def prepare_record(root, manifest, old, spec):
             raise ValueError('首次登记必须提供流程表候选')
         sheet_path = fm.safe(root, previous['sheet']['path'])
         config = copy.deepcopy(previous['sheet']['config'])
+        if s.get('retired_source_codes'):
+            raise ValueError('沿用流程表时不得停用文件编号')
     book = read_xlsx(sheet_path)
     sheet_info = validate_sheet(book, config, layout, items)
+    source_index = validate_source_index(
+        book, config.get('source_index'), layout, manifest, (previous or {}).get('sheet', {}).get('source_index'),
+        s.get('retired_source_codes'), revision.isoformat(timespec='seconds'))
     managed = managed_digest(book, config.get('manual_columns'))
     sheet_sha = fm.digest(sheet_path)
     manual_count, manual_edits = 0, False
@@ -759,6 +890,8 @@ def prepare_record(root, manifest, old, spec):
                       'retired': retired},
         'review': review, 'accepted_drift': accepted_drift,
     }
+    if source_index is not None:
+        record['sheet']['source_index'] = source_index
     actions = {'word': word_action, 'sheet': sheet_action, 'templates': template_action}
     if previous and _same(record, previous):
         record = copy.deepcopy(previous)
@@ -928,6 +1061,11 @@ def verify_live(root, manifest, record, live):
     layout = target_index(manifest, [i['path'] for i in items])
     book = read_xlsx(fm.safe(root, record['sheet']['path']))
     validate_sheet(book, record['sheet']['config'], layout, items)
+    index = validate_source_index(book, record['sheet']['config'].get('source_index'), layout, manifest,
+                                  record['sheet'].get('source_index'))
+    if index is not None and {k: {f: v[f] for f in ('doc_id', 'member_sha256')} for k, v in index['codes'].items()} != \
+            {k: {f: v[f] for f in ('doc_id', 'member_sha256')} for k, v in record['sheet']['source_index']['codes'].items()}:
+        raise ValueError('正式流程表文件编号与登记映射不一致')
     manual = live.get(record['sheet']['path']) != record['sheet']['sha256']
     if manual and managed_digest(book, record['sheet']['config'].get('manual_columns')) != record['sheet']['managed_sha256']:
         raise ValueError('正式流程表受管内容（含材料列或链接）被修改')
