@@ -416,6 +416,19 @@
       },
       "dependencies": "Local DOCX/XLS templates, expert roster and selected historical labor sheets; python-docx/lxml, openpyxl/xlrd and pywin32; Microsoft Word and Excel for rendering and recalculation."
     },
+    "xf-product-news-html": {
+      "category": "business_specific",
+      "execution_platforms": [
+        "windows"
+      ],
+      "managed_wsl": false,
+      "validation": {
+        "windows": "published_article_layout_verified_20261208",
+        "wsl": "not_supported_by_current_workflow",
+        "linux": "not_supported_by_current_workflow"
+      },
+      "dependencies": "User-provided article and image addresses. Published-page research uses Ego Browser. Authenticated editor behavior has not been verified."
+    },
     "xf-product-case-registry": {
       "category": "platform_specific",
       "execution_platforms": [
