@@ -14,7 +14,7 @@ metadata:
 
 ## 网上案卷检查
 
-已有人工确认的巡查底册时，由 `xf-report-filler` 登记和完善成果。用户交办原卷核对、问题草拟或临时交叉评审时，先读[网上案卷检查与问题写法](references/case-review-wording.md)，范围以当批交办为准。下文的年度采集与总账流程用于常态采集。
+已有人工确认的巡查底册时，由 `xf-report-filler` 登记和完善成果。用户交办原卷核对、问题草拟或临时交叉评审时，先读[网上案卷检查与问题写法](references/case-review-wording.md)，范围以当批交办为准。邮寄凭证的采信按该参考中的[EMS 核查口径](references/case-review-wording.md#邮寄凭证的核查口径)。下文的年度采集与总账流程用于常态采集。
 
 ## 采集范围与来源读取规则（2026-11-06 起）
 
