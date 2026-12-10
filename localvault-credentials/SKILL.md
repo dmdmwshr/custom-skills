@@ -64,6 +64,22 @@ $skillRoot = 'C:\Users\12070\.codex\skills\localvault-credentials'
 
 凭据应显示为 `PSCredential`。如果保存成普通字符串，重新用 `Save` 保存，不要在终端直接打印它。
 
+## AI 受控调用（优先）
+
+AI 使用凭据先走 LocalVault 管理器的命令行入口。用户在[本机管理界面](http://127.0.0.1:8110/)登记平台、账号和目标，并在 Windows 确认窗口中授权。
+
+```powershell
+$lv = "$env:LOCALAPPDATA\Programs\LocalVaultManager\lv.exe"
+& $lv targets
+& $lv use --platform '<平台名称>' --account '<账号编号或登录账号>' --action web_login
+```
+
+- `targets` 列出当前已授权的账号和动作。`--action` 取 `web_login` 或 `run_program`。
+- 返回 JSON 的 `result` 为 `success`、`failed`、`needs_human` 或 `denied`，`reason` 给出原因。退出码 0 表示成功，10 表示需要人工处理，1 表示失败或拒绝。
+- `reason` 为 `busy` 时稍后重试。`reason` 为 `not_authorized`、`authorization_stale` 或 `target_mismatch` 时向用户说明原因，由用户在管理界面决定是否授权或更新目标，同一账号和目标不改走下面的 `Invoke`。
+- 尚未在管理器登记的目标沿用下面的既有流程。
+- 授权确认窗口由用户本人操作。
+
 ## 运行时调用
 
 当前消息已明确指定本地自动化程序、目标和调用动作时，视为已批准使用 `Invoke`，无需再次确认。子程序必须从标准输入读取一次性 JSON：
