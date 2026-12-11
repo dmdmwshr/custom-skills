@@ -715,7 +715,7 @@
       ],
       "managed_wsl": true,
       "validation": {
-        "wsl": "not_supported_by_current_workflow",
+        "wsl": "reference_only_source_and_discovery_pr_workflows_unverified",
         "linux": "runtime_unverified",
         "windows": "source_and_isolated_tests_only_require_publication_acceptance"
       },
