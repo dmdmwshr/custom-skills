@@ -59,6 +59,8 @@ ssh -o BatchMode=yes windows-host-codex \
 
 ## 派发 Windows Codex
 
+派工、进度和提醒的主入口是 Orca（见 `agent-collaboration`）；本节旧通道保留，仅在 Orca 不可用或能力不足时备用。
+
 ```text
 /srv/workspaces/03-env/03-01-workbench/scripts/win-codex \
   'D:/ws/分区/项目' [--write] [--resume <原生threadId>] < 任务书.txt
