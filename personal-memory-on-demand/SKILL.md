@@ -1,12 +1,14 @@
 ---
 name: personal-memory-on-demand
-description: 从 Windows、WSL 或 Linux 按需查询配置的 Graphiti 个人事实记忆服务；支持按来源设备查询电脑、软件、模型、Skill、项目与历史事实。完成持久软件安装或新建顶层可运行项目后，盘点调用端所在设备并回读登记。其他手动扫描、重试和重建须有当前明确授权；自包含任务不使用。
+description: 从 Windows、WSL 或 Linux 按需查询配置的 Graphiti 个人事实记忆服务；支持按来源设备查询电脑、软件、模型、Skill、项目与历史事实。完成持久软件安装或新建顶层可运行项目后，盘点调用端所在设备并回读登记。其他手动扫描、重试和重建须有当前明确授权；批量媒体或超大文件处理、408 或反复重连时读取其中的处理参考；其余自包含任务不使用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
 ---
 
 # 个人事实记忆按需管理
+
+历史背景取用、批量媒体、超大文件和传输故障处理见 [历史背景与大文件处理](references/history-and-large-files.md)；只处理大文件时不需要查询记忆服务。
 
 同一份技能支持 Windows、WSL 和普通 Linux，脚本只依赖 Python 标准库。执行平台按当前进程识别；管理对象由持久来源编号决定。Windows 集中处理记忆，WSL/Linux 用户采集端负责自己的盘点与归档筛选。平台配置和首次接入见 [跨平台连接与来源](references/cross-platform.md)。
 

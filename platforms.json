@@ -15,7 +15,9 @@
     "windows-from-wsl",
     "claude-session-ops",
     "windows-mcp-on-demand",
-    "native-gui-control"
+    "native-gui-control",
+    "agent-collaboration",
+    "github-flow"
   ],
   "notes": "This is enforced by the managed publisher, not a native Codex frontmatter filter. Support declarations do not prove business dependencies or real-host validation. Windows-only entries describe current delivered workflows, not portability of every helper.",
   "skills": {
@@ -708,9 +710,10 @@
     "github-flow": {
       "category": "platform_specific",
       "execution_platforms": [
-        "windows"
+        "windows",
+        "wsl"
       ],
-      "managed_wsl": false,
+      "managed_wsl": true,
       "validation": {
         "wsl": "not_supported_by_current_workflow",
         "linux": "runtime_unverified",
@@ -769,6 +772,20 @@
         "windows": "source_checked_runtime_unverified_this_change"
       },
       "dependencies": "Official ima-skill (OpenAPI credentials in the local user config, ima desktop client), and a business project that supplies the authorized scope table, library identities and real execution entry. No business file lists, personal data, library IDs or credentials are stored in this repository."
+    },
+    "agent-collaboration": {
+      "category": "cross_platform",
+      "execution_platforms": [
+        "windows",
+        "wsl"
+      ],
+      "managed_wsl": true,
+      "validation": {
+        "windows": "source_and_discovery_only",
+        "wsl": "source_and_discovery_only",
+        "linux": "not_supported_by_current_workflow"
+      },
+      "dependencies": "Orca CLI with the official orchestration skill; the canonical collaboration rules in WSL; workbench documents on the Windows host."
     }
   }
 }

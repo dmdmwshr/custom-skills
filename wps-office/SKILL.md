@@ -1,12 +1,14 @@
 ---
 name: wps-office
-description: Windows 本机 WPS 文档能力入口；用于内置 wpscli 的 Word、Excel、PPT、PDF 转换、PDF 整理压缩、水印加密、扫描或图片 OCR，以及编辑类需求的能力评估与路由。优先评估已验证能力并遵守当前全局路由；缺口沿已授权格式工具处理。个人云文档和企业 WPS365 转 cloud-docs，不提供通用编辑或会员权益保证。
+description: Windows 本机 WPS 文档能力入口；用于内置 wpscli 的 Word、Excel、PPT、PDF 转换、PDF 整理压缩、水印加密、扫描或图片 OCR，以及编辑类需求的能力评估与路由。优先评估已验证能力并遵守当前全局路由；缺口沿已授权格式工具处理。个人云文档和企业 WPS365 转 cloud-docs，不提供通用编辑或会员权益保证。公文版式、办公文件与 PDF 的入口选择和回退、文字层 PDF 读取路由也读取本 Skill。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
 ---
 
 # WPS 桌面文档能力
+
+入口主备、PDF 读取与 OCR 路由、公文版式和 LibreOffice 转换见 [文档路由与公文版式](references/documents.md)。
 
 执行平台为 Windows；WSL 是源码维护或已授权命令发起端，不代表 Linux WPS 可运行。使用已安装 WPS 自带的 `wpscli.exe`，不安装第三方 CLI，不运行内嵌 Skill 安装或登录命令，不管理账号、订阅或服务。
 

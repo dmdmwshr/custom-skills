@@ -1,12 +1,14 @@
 ---
 name: codex-project-manager
-description: 核对和修改 Codex 项目名称，迁移项目目录与应用路径，处理项目登记重建及迁移后的会话重建。适用于 Windows、WSL/Linux 的项目管理；普通上下文接力沿用 codex-project-task-handoff。
+description: 判断项目归属与新项目准入，核对和修改 Codex 项目名称，迁移项目目录与应用路径，处理项目登记重建及迁移后的会话重建。新需求归属不明或目标明显变化，项目新增、准入、登记、改名、合并、退役、移除、迁移或会话重建时使用；适用于 Windows、WSL/Linux；普通上下文接力沿用 codex-project-task-handoff。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
 ---
 
 # Codex 项目管理
+
+归属判断、新增项目边界和目录索引见 [项目归属与准入](references/ownership-and-admission.md)。
 
 把用户要求落实到准确对象：项目显示名、磁盘目录、应用项目登记、聊天归属、会话执行目录、自动化/服务引用分别处理。改一层不代表其他层已改变。Codex 和 Claude 均可使用本 Skill；能执行哪些动作，以当前主机的官方工具、接口及界面能力为准。
 

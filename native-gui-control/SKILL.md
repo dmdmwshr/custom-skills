@@ -1,12 +1,14 @@
 ---
 name: native-gui-control
-description: 操作 Windows（及指向 Linux）原生图形应用窗口的统一入口：按任务选择 Cua Driver 或按需 Windows-MCP 后端，统一目标窗口、观察-动作-验证、后台/副屏优先、用户输入避让与收尾规则。用户要求操作、读取或自动化真实应用界面（含 WPS、记事本、浏览器工具栏等原生控件）时使用；网页内容用浏览器 Skill，文档内容处理用文档 Skill。
+description: 操作 Windows（及指向 Linux）原生图形应用窗口的统一入口，兼管浏览器与界面操作通用规则：按任务选择 Cua Driver 或按需 Windows-MCP 后端，统一目标窗口、观察-动作-验证、后台/副屏优先、用户输入避让与收尾规则。用户要求操作、读取或自动化真实应用界面（含 WPS、记事本、浏览器工具栏等原生控件），或需要确定浏览器入口、浏览器账户与登录、Playwright 备用流程、副屏与前后台做法时使用；网页内容本身用浏览器 Skill，文档内容处理用文档 Skill。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
 ---
 
 # 原生界面控制（统一入口）
+
+通用的浏览器入口、账户、副屏、前后台和收尾规则见 [浏览器与界面操作通用规则](references/browser-and-ui.md)，开始操作前读取。
 
 先核实目标主机、用户、显示布局、目标窗口及其当前控制者。一个目标一个控制者；用户正在输入或本次明确禁止前台时避让并保留断点，不换通道绕行。两个后端按任务与实测互补，没有固定总排名。
 
