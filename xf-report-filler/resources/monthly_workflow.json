@@ -371,7 +371,7 @@
   "monthly_run": {
     "bulletin_root": "D:\\工作备份\\移动硬盘\\1、工作\\2、产品科技联网\\1、产品监督\\{yy}年\\1、月度通报",
     "bulletin_dir_pattern": "{yy}{month:02d}_通报",
-    "overrides_dir": "D:\\ws\\01-business\\01-05-monthly-bulletin\\执行记录\\覆盖",
+    "overrides_dir": "D:\\ws\\01-business\\01-04-case-files\\月度通报\\执行记录\\覆盖",
     "overrides_pattern": "{year}{month:02d}.overrides.json",
     "pending_before_day": 25,
     "windows_python": "C:\\Users\\12070\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",

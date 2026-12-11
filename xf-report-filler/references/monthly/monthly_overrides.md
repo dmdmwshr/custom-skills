@@ -4,7 +4,7 @@
 
 ## 固定位置（同月续办必须能找到）
 
-`D:\ws\01-business\01-05-monthly-bulletin\执行记录\覆盖\YYYYMM.overrides.json`（`monthly_workflow.json` → `monthly_run`）。`monthly_run.py plan` 会自动列出并检查；同时在该月“执行记录/YYYY年M月.md”里写一行“覆盖文件：路径 + SHA256”。任务临时目录里的副本不是唯一来源。
+`D:\ws\01-business\01-04-case-files\月度通报\执行记录\覆盖\YYYYMM.overrides.json`（`monthly_workflow.json` → `monthly_run`）。`monthly_run.py plan` 会自动列出并检查；同时在该月“执行记录/YYYY年M月.md”里写一行“覆盖文件：路径 + SHA256”。任务临时目录里的副本不是唯一来源。
 
 ## 文件格式（`xf-report-overrides/1`）
 
