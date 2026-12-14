@@ -857,8 +857,49 @@ def check_backup_path(base, path, kind='file'):
     return path
 
 
-def put_file(root, rel, source, evidence, expected=None, base=None):
-    """Write back without overwriting an object that appeared in the gap."""
+def _identity_key(path):
+    return os.path.normcase(os.fspath(path))
+
+
+def source_identity(path):
+    """(volume, file id) of a regular file judged by lstat (never followed). A platform or file system that
+    cannot supply a file id cannot prove the source identity: refuse conservatively."""
+    if shape(path) != 'file':
+        raise ValueError('备份来源不是普通文件，无法确认身份：' + str(path))
+    info = os.lstat(path)
+    if not info.st_ino:
+        raise ValueError('本平台或文件系统不能提供文件标识，无法证明备份来源身份，保守拒绝恢复：' + str(path))
+    return (info.st_dev, info.st_ino)
+
+
+def capture_identities(backup_root, record):
+    """Identity of every backup source recover may read, taken during the pre-check before anything moves."""
+    found = {}
+    def add(path):
+        found[_identity_key(path)] = source_identity(path)
+    backup_root = Path(backup_root)
+    for rel, sha in record['records'].items():
+        if sha:
+            add(backup_root / rel)
+    for rel in record.get('book_before', {}):
+        add(backup_root / rel)
+    for rel in (record.get('companions_before') or {}):
+        add(backup_root / rel)
+    for prefix in MANAGED:
+        folder = safe(backup_root, prefix)
+        if shape(folder) == 'dir':
+            for p, is_dir in walk_entries(backup_root, folder):
+                if not is_dir:
+                    add(p)
+    return found
+
+
+def put_file(root, rel, source, evidence, expected=None, base=None, identities=None):
+    """Write back without overwriting an object that appeared in the gap.
+
+    The source is opened once; the opened object's identity and form are compared with the identity taken in the
+    pre-check (not a second look at the same path), its bytes are read from that same handle into staging, and the
+    staged bytes are checked against the registered digest before the live path is created exclusively."""
     target = safe(root, rel)
     parent = target.parent
     while parent != Path(root) and Path(root) in parent.parents:
@@ -872,7 +913,25 @@ def put_file(root, rel, source, evidence, expected=None, base=None):
     temp.parent.mkdir(parents=True, exist_ok=True)
     if base is not None:
         check_backup_path(base, source)  # 消费快照前逐级重核形态
-    shutil.copy2(source, temp)
+    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    handle = os.open(source, flags)
+    try:
+        info = os.fstat(handle)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('备份来源打开后不是普通文件，未写回，现场保持原位：' + rel)
+        if identities is not None:
+            want = identities.get(_identity_key(source))
+            if want is None or not info.st_ino or want != (info.st_dev, info.st_ino):
+                raise ValueError('备份来源实际打开的对象与预检时确认的身份不一致（即使摘要相同也不接受），未写回，'
+                                 '现场保持原位：' + rel)
+        with os.fdopen(handle, 'rb') as reader:
+            handle = None
+            with open(temp, 'wb') as writer:
+                shutil.copyfileobj(reader, writer)
+        os.utime(temp, ns=(info.st_atime_ns, info.st_mtime_ns))
+    finally:
+        if handle is not None:
+            os.close(handle)
     if expected and digest(temp) != expected:
         temp.unlink()
         raise ValueError('事务备份内容在读取时与登记摘要不符，未写回，现场保持原位：' + rel)
@@ -888,7 +947,7 @@ def put_file(root, rel, source, evidence, expected=None, base=None):
         if temp.exists(): temp.unlink()
 
 
-def restore_tree(source, root, evidence, relocations=None, written=None, pending=None):
+def restore_tree(source, root, evidence, relocations=None, written=None, pending=None, expected=None, identities=None):
     """Recovery-only write-back of the managed snapshot: one entry at a time, never overwriting.
 
     Directories merge only into real directories; every file is created exclusively, so a same-named object that
@@ -912,7 +971,12 @@ def restore_tree(source, root, evidence, relocations=None, written=None, pending
             if shape(target) != 'dir':
                 raise ValueError('经管目录写回后位置不是普通目录，停止，现有对象保持原位：' + dest)
         else:
-            put_file(root, dest, p, evidence, None, source)
+            sha = None
+            if expected is not None:
+                sha = expected.get(dest)
+                if not sha:
+                    raise ValueError('快照条目不在事务清单内，未写回，现场保持原位：' + dest)
+            put_file(root, dest, p, evidence, sha, source, identities)
             written.append(dest)
             if pending is not None and dest in pending:
                 pending.remove(dest)
@@ -954,6 +1018,7 @@ def recover(root, rel):
                 raise ValueError('记录恢复备份损坏，未移动任何对象：' + rel)
     import companions
     companions.check_recoverable(root, transaction, record)
+    identities = capture_identities(backup_root, record)  # 预检阶段确认各备份来源的物理身份
     prior = record.get('recovery') or {}
     observed = preflight_recover(root, transaction, record, set(prior.get('taken', [])))
     evidence = transaction / ('failed-live-' + datetime.now().strftime('%H%M%S_%f'))
@@ -973,19 +1038,20 @@ def recover(root, rel):
                 if safe(root, prefix).exists():
                     raise ValueError('经管目录写回位置出现了新对象，拒绝覆盖：' + prefix)
             reverse = {new: old for old, new in record.get('snapshot_relocations', {}).items()}
-            restore_tree(transaction / 'before', root, evidence, reverse, tree_written, tree_pending)
+            restore_tree(transaction / 'before', root, evidence, reverse, tree_written, tree_pending,
+                         record['before'], identities)
         done.append('经管目录')
         for rel in books:
             sha = record.get('book_before', {}).get(rel)
             if observed['book'][rel] != sha:
                 take_file(root, rel, observed['book'][rel], evidence, taken)
-                if sha: put_file(root, rel, transaction / 'before' / rel, evidence, sha, transaction / 'before')
+                if sha: put_file(root, rel, transaction / 'before' / rel, evidence, sha, transaction / 'before', identities)
             done.append(rel)
-        companions.restore(root, transaction, record, evidence, observed['companions'], taken, done)
+        companions.restore(root, transaction, record, evidence, observed['companions'], taken, done, identities)
         for rel, sha in record['records'].items():
             if observed['records'][rel] != sha:
                 take_file(root, rel, observed['records'][rel], evidence, taken)
-                if sha: put_file(root, rel, transaction / 'before' / rel, evidence, sha, transaction / 'before')
+                if sha: put_file(root, rel, transaction / 'before' / rel, evidence, sha, transaction / 'before', identities)
             done.append(rel)
         note = record['version_note']
         take_file(root, note, observed['note'], evidence / '说明', taken)

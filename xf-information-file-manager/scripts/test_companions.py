@@ -1830,6 +1830,77 @@ class CompanionTests(unittest.TestCase):
         self.assertIn(key, data['recovery']['pending'])
         self.assertEqual(b'swapped after the shape check', victim.read_bytes())  # 被换的备份字节原样保留，供核定
 
+    # ---- 第七次定点修订：写回前核对预期摘要与来源对象身份 ----
+    SWAP = ('import shutil, subprocess\nreal=fm.check_backup_path\ncalls=[]\n'
+            'def link(place,target):\n    try:\n        os.symlink(target,place,target_is_directory=True)\n    except (OSError,NotImplementedError):\n'
+            '        subprocess.run(["cmd","/c","mklink","/J",str(place),str(target)],capture_output=True,check=True)\n'
+            'def hooked(base,path,kind="file"):\n    out=real(base,path,kind)\n    norm=str(path).replace(chr(92),"/")\n'
+            '    if %(match)s:\n        calls.append(1)\n        if len(calls)==%(nth)d:\n            parent=Path(%(parent)s)\n'
+            '            copy=Path(str(parent)+".同字节副本"); shutil.copytree(parent,copy); parent.rename(Path(str(parent)+".原位保留"))\n'
+            '            link(parent,copy)\n    return out\nfm.check_backup_path=hooked')
+
+    def test_managed_snapshot_file_changed_before_publish_never_reaches_the_live_path(self):
+        before_tree, failed, rel = self.tree_failure()
+        victim = sorted(before_tree)[0]
+        source = failed / 'before' / victim
+        hook = ('real=fm.check_backup_path\ndef hooked(base,path,kind="file"):\n    out=real(base,path,kind)\n'
+                '    if str(path).replace(chr(92),"/").endswith(%r):\n        Path(path).write_bytes(b"changed after the pre-check")\n    return out\n'
+                'fm.check_backup_path=hooked' % victim)
+        code, _, err = self.faulty_cli(hook, rel)
+        self.assertNotEqual(0, code)
+        self.assertIn('与登记摘要不符', err); self.assertIn(victim, err)
+        self.assertFalse((self.root / victim).exists())  # 错误字节没有出现在实时路径
+        data = self.state(failed)
+        self.assertEqual(('failed', 'partial'), (data['phase'], data['recovery']['status']))
+        self.assertIn(victim, data['recovery']['tree']['pending'])  # 断点准确
+        self.assertNotIn(victim, data['recovery']['tree']['written'])
+        self.assertEqual(b'changed after the pre-check', source.read_bytes())  # 被改的快照字节原样保留供核定
+        self.assertTrue(list((self.root / data['recovery']['evidence']).rglob('*')))  # 已移出证据保留
+
+    def test_source_replaced_by_a_same_bytes_copy_is_rejected_by_identity(self):
+        # 备份来源的父目录被换成指向“字节完全相同的副本”的联接：摘要相同，但打开的不是预检确认的那个对象
+        for label, key in (('经管快照文件', None), ('旧配套成果（简版Word）', cp.standalone_rel())):
+            with self.subTest(label):
+                self.tearDown(); self.setUp()
+                if key is None:
+                    before_tree, failed, rel = self.tree_failure()
+                    victim = sorted(before_tree)[0]
+                else:
+                    baseline, failed, rel = self.recovery_case()
+                    victim = key
+                parent_path = failed / 'before' / Path(victim).parent
+                hook = self.SWAP % {'match': 'norm.endswith(%r)' % victim, 'nth': 1 if key is None else 2, 'parent': '%r' % str(parent_path)}
+                code, _, err = self.faulty_cli(hook, rel)
+                if 'mklink' in err or 'CalledProcess' in err:
+                    self.skipTest('本机无法构造链接或联接')
+                self.assertNotEqual(0, code, err)
+                self.assertIn('身份不一致', err)
+                self.assertFalse((self.root / victim).exists())  # 未成位
+                data = self.state(failed)
+                self.assertEqual(('failed', 'partial'), (data['phase'], data['recovery']['status']))
+                self.assertIn(victim, data['recovery']['tree']['pending'] if key is None else data['recovery']['pending'])
+                # 核定：撤销联接并还原原位保留的目录后，同一事务续办完成，重放拒绝
+                if fm.shape(parent_path) == 'link':
+                    try:
+                        os.rmdir(parent_path)
+                    except OSError:
+                        os.unlink(parent_path)
+                Path(str(parent_path) + '.原位保留').rename(parent_path)
+                shutil.rmtree(str(parent_path) + '.同字节副本')
+                self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])
+                self.assertEqual('recovered', self.state(failed)['phase'])
+                self.assertTrue(self.cli('recover', '--transaction', rel, ok=False))
+
+    def test_identity_cannot_be_proven_without_a_file_id_and_conservative_failure_is_reported(self):
+        plain = self.base / 'identity.bin'; plain.write_bytes(b'x')
+        real = os.lstat
+        class Info:
+            st_mode = real(plain).st_mode; st_ino = 0; st_dev = 1
+        with patch.object(os, 'lstat', lambda p, *a, **k: Info if str(p) == str(plain) else real(p, *a, **k)):
+            with self.assertRaisesRegex(ValueError, '不能提供文件标识|无法证明'):
+                fm.source_identity(plain)
+        self.assertEqual(2, len(fm.source_identity(plain)))
+
     def test_managed_directory_replaced_between_check_and_move_goes_back_whole(self):
         before_tree, failed, rel = self.tree_failure()
         prefix = fm.MANAGED[0]

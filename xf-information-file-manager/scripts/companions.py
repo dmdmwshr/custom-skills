@@ -1663,7 +1663,7 @@ def check_recoverable(root, transaction, record):
             raise ValueError('配套成果恢复备份损坏：' + rel)
 
 
-def restore(root, transaction, record, evidence, observed=None, taken=None, done=None):
+def restore(root, transaction, record, evidence, observed=None, taken=None, done=None, identities=None):
     """Put the registered companions back. Each file is re-checked against its observed digest when moved
     (the bytes actually moved are verified) and written back without overwriting anything new."""
     fm = _fm()
@@ -1674,7 +1674,7 @@ def restore(root, transaction, record, evidence, observed=None, taken=None, done
         if observed.get(rel) != before.get(rel):
             fm.take_file(root, rel, observed.get(rel), Path(evidence), taken)
             if rel in before:
-                fm.put_file(root, rel, Path(transaction) / 'before' / rel, Path(evidence), before[rel], Path(transaction) / 'before')
+                fm.put_file(root, rel, Path(transaction) / 'before' / rel, Path(evidence), before[rel], Path(transaction) / 'before', identities)
         done.append(rel)
     if (before or after) and scan_live(root, set(before) | set(after)) != before:
         raise ValueError('配套成果恢复后验证失败，保留现场')
