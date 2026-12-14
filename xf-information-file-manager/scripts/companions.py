@@ -265,6 +265,17 @@ def _expanded(sheet):
     return values
 
 
+def _hyperlink_instruction(rest):
+    """(file target, bookmark anchor) of one HYPERLINK field instruction."""
+    target, anchor = None, None
+    for switch, value in re.findall(r'(\\[a-zA-Z])?\s*"([^"]*)"', rest):
+        if switch.lower() == '\\l':
+            anchor = value
+        elif not switch and target is None:
+            target = value
+    return target, anchor
+
+
 def read_docx(path):
     try:
         z = zipfile.ZipFile(path)
@@ -309,12 +320,9 @@ def read_docx(path):
             continue
         verb, rest = head.group(1).upper(), head.group(2)
         if verb == 'HYPERLINK':
-            target = None
-            for switch, value in re.findall(r'(\\[a-zA-Z])?\s*"([^"]*)"', rest):
-                if switch.lower() == '\\l':
-                    anchors.append(value)
-                elif not switch and target is None:
-                    target = value
+            target, anchor = _hyperlink_instruction(rest)
+            if anchor:
+                anchors.append(anchor)
             if target:
                 files.append(target)
         elif verb in ('REF', 'PAGEREF', 'NOTEREF'):
@@ -686,14 +694,70 @@ def _cell_lines(tc):
     return [x.strip() for x in lines if x.strip()]
 
 
+LIVE_FIELDS = {'INCLUDETEXT', 'LINK', 'DDE', 'DDEAUTO', 'INCLUDEPICTURE', 'IMPORT', 'AUTOTEXT'}
+
+
+def _field_link(instr, text):
+    """One field instruction in a material cell -> link dict, or None when it is not a link at all."""
+    head = re.match(r'\s*(\w+)\s*(.*)', instr or '', re.S)
+    if not head:
+        return None
+    verb, rest = head.group(1).upper(), head.group(2)
+    if verb == 'HYPERLINK':
+        target, anchor = _hyperlink_instruction(rest)
+        if target:
+            return {'text': text, 'target': target + ('#' + anchor if anchor else '')}
+        if anchor:
+            return {'text': text, 'target': '#' + anchor}
+        return {'text': text, 'target': None, 'unverified': 'HYPERLINK字段无法解析目标'}
+    if verb in LIVE_FIELDS:
+        return {'text': text, 'target': None, 'unverified': verb + '字段含无法核验的活链接'}
+    return None
+
+
 def _cell_links(tc, rels):
+    """Every live link of one material cell: relationship hyperlinks, simple/complex fields and
+    relationship-bound drawing links all go through the same list, so none bypasses material binding."""
     links = []
     for h in tc.iter(W + 'hyperlink'):
         text = ''.join(t.text or '' for t in h.iter(W + 't')).strip()
-        if h.get(W + 'anchor'):
+        if h.get(W + 'anchor') and h.get(R + 'id') in rels:
+            links.append({'text': text, 'target': rels[h.get(R + 'id')][0] + '#' + h.get(W + 'anchor')})
+        elif h.get(W + 'anchor'):
             links.append({'text': text, 'target': '#' + h.get(W + 'anchor')})
         elif h.get(R + 'id') in rels:
             links.append({'text': text, 'target': rels[h.get(R + 'id')][0]})
+        elif h.get(R + 'id'):
+            links.append({'text': text, 'target': None, 'unverified': '超链接关系缺失：' + h.get(R + 'id')})
+    for f in tc.iter(W + 'fldSimple'):
+        link = _field_link(f.get(W + 'instr', ''), ''.join(t.text or '' for t in f.iter(W + 't')).strip())
+        if link:
+            links.append(link)
+    stack = []
+    for e in tc.iter():
+        if e.tag == W + 'fldChar':
+            kind = e.get(W + 'fldCharType')
+            if kind == 'begin':
+                stack.append({'instr': [], 'result': [], 'phase': 'instr'})
+            elif stack and kind == 'separate':
+                stack[-1]['phase'] = 'result'
+            elif stack and kind == 'end':
+                top = stack.pop()
+                link = _field_link(''.join(top['instr']), ''.join(top['result']).strip())
+                if link:
+                    links.append(link)
+        elif e.tag == W + 'instrText' and stack:
+            stack[-1]['instr'].append(e.text or '')
+        elif e.tag == W + 't' and stack and stack[-1]['phase'] == 'result':
+            for frame in stack:
+                if frame['phase'] == 'result':
+                    frame['result'].append(e.text or '')
+        if e.tag.endswith('}hlinkClick') or e.get(R + 'link'):
+            rid = e.get(R + 'id') or e.get(R + 'link')
+            links.append({'text': '', 'target': rels[rid][0] if rid in rels else None,
+                          'unverified': '绘图或对象链接不属于材料文件名链接'})
+    if stack:
+        links.append({'text': '', 'target': None, 'unverified': '字段未闭合，无法核验'})
     return links
 
 
@@ -768,12 +832,20 @@ def manual_snapshot(nodes, manual):
     return [{c: n['cols'][c] for c in sorted(manual) if c in n['cols']} for n in nodes]
 
 
-def _allowed_targets(config, node, name, templates, sources):
+def _allowed_targets(config, node, name, templates, sources, external_paths=None):
+    """Targets a material may link to. Externally issued materials may only reach an https credential or a
+    template registered as 外部出具; internal T/F references in the remark and explicit bindings to internal
+    members never turn an internal table into an external credential."""
     info = node['meta'].get(name) or {}
+    explicit = set((config.get('material_targets') or {}).get(name, []))
+    if info.get('external'):
+        external_paths = external_paths or set()
+        allowed = {templates[c] for c in info.get('templates', []) if templates.get(c) in external_paths}
+        allowed |= {t for t in explicit if str(t).lower().startswith('https://') or t in external_paths}
+        return allowed
     allowed = {templates[c] for c in info.get('templates', []) if c in templates}
     allowed |= {sources[c] for c in info.get('sources', []) if c in sources}
-    allowed |= set((config.get('material_targets') or {}).get(name, []))
-    return allowed
+    return allowed | explicit
 
 
 def check_material_targets(config, layout):
@@ -788,7 +860,7 @@ def check_material_targets(config, layout):
                 raise ValueError('材料绑定目标不是已知索引内的成员或https凭据：' + name + ' -> ' + str(target))
 
 
-def validate_standalone(path, nodes, config, layout, manual=(), fresh=True, snapshot=None, templates=None, sources=None):
+def validate_standalone(path, nodes, config, layout, manual=(), fresh=True, snapshot=None, templates=None, sources=None, external_paths=None):
     """Independent check: header contract, title, order, per-node names, manual-column semantics, link bindings."""
     info = read_standalone(path)
     if info['tables'] != 1:
@@ -858,6 +930,9 @@ def validate_standalone(path, nodes, config, layout, manual=(), fresh=True, snap
                 if STANDALONE_FORBIDDEN.search(name):
                     problems.append(f'{tag}文件名含模板号、文号或说明符号：' + name)
             for link in row_links[-1]:
+                if link.get('unverified'):
+                    problems.append(f"{tag}材料格含不能可靠核验的活链接（{link['unverified']}），按契约拒绝")
+                    continue
                 if link['text'] not in node['names']:
                     problems.append(f"{tag}链接文字不是该节点材料文件名：{link['text']}")
                     continue
@@ -869,9 +944,10 @@ def validate_standalone(path, nodes, config, layout, manual=(), fresh=True, snap
                     problems.append(f"{tag}「{link['text']}」{exc}"); continue
                 if kind == 'internal':
                     continue  # 书签是否存在由下方文档级检查核对
-                if value not in _allowed_targets(config, node, link['text'], templates, sources):
+                if value not in _allowed_targets(config, node, link['text'], templates, sources, external_paths):
                     problems.append(f"{tag}材料「{link['text']}」链接指向未授权目标：{link['target']}"
-                                    + ('（该材料为外部出具，无绑定的出具凭据）' if node['meta'].get(link['text'], {}).get('external') else ''))
+                                    + ('（该材料为外部出具，仅可链接https出具凭据或已登记为外部出具的模板，内部表不能充当）'
+                                       if node['meta'].get(link['text'], {}).get('external') else ''))
     docx = read_docx(path)
     for name in docx['anchors'] + docx['refs']:
         if name and name not in docx['bookmarks']:
@@ -1379,7 +1455,8 @@ def prepare_record(root, manifest, old, spec):
             st_path, st_nodes, st_config, layout, manual=st_manual, fresh=fresh,
             snapshot=None if fresh else prev_st.get('manual_snapshot'),
             templates={i['code']: i['path'] for i in items},
-            sources={c: v['target'] for c, v in ((source_index or {}).get('codes') or {}).items()})
+            sources={c: v['target'] for c, v in ((source_index or {}).get('codes') or {}).items()},
+            external_paths={i['path'] for i in items if i['kind'] == '外部出具'})
         st_sha = fm.digest(st_path)
         standalone_action = 'create' if not prev_st else (
             'reuse' if prev_st['sha256'] == st_sha and live.get(standalone_rel()) == st_sha else 'update')
@@ -1580,16 +1657,19 @@ def check_recoverable(root, transaction, record):
             raise ValueError('配套成果恢复备份损坏：' + rel)
 
 
-def restore(root, transaction, record, evidence):
+def restore(root, transaction, record, evidence, observed=None, taken=None, done=None):
+    """Put the registered companions back. Each file is re-checked against its observed digest when moved
+    (the bytes actually moved are verified) and written back without overwriting anything new."""
     fm = _fm()
     before, after = record.get('companions_before') or {}, record.get('companions_after') or {}
+    observed = scan_live(root, set(before) | set(after)) if observed is None else observed
+    taken = [] if taken is None else taken; done = [] if done is None else done
     for rel in sorted(set(before) | set(after)):
-        target = fm.safe(root, rel)
-        if target.exists():
-            hold = Path(evidence) / rel; hold.parent.mkdir(parents=True, exist_ok=True); target.rename(hold)
-        if rel in before:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(Path(transaction) / 'before' / rel, target)
+        if observed.get(rel) != before.get(rel):
+            fm.take_file(root, rel, observed.get(rel), Path(evidence), taken)
+            if rel in before:
+                fm.put_file(root, rel, Path(transaction) / 'before' / rel, Path(evidence))
+        done.append(rel)
     if (before or after) and scan_live(root, set(before) | set(after)) != before:
         raise ValueError('配套成果恢复后验证失败，保留现场')
 
@@ -1636,7 +1716,8 @@ def verify_live(root, manifest, record, live, summary=None):
             fm.safe(root, st['path']), expected_nodes(book, st['config']), st['config'], layout, manual=st_manual,
             fresh=False, snapshot=st.get('manual_snapshot'),
             templates={i['code']: i['path'] for i in items},
-            sources={c: v['target'] for c, v in ((record['sheet'].get('source_index') or {}).get('codes') or {}).items()})
+            sources={c: v['target'] for c, v in ((record['sheet'].get('source_index') or {}).get('codes') or {}).items()},
+            external_paths={i['path'] for i in items if i['kind'] == '外部出具'})
         if summary is not None:
             summary['standalone'] = verified
     return manual

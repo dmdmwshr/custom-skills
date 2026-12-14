@@ -89,6 +89,20 @@ def make_standalone(path, rows, header=('序号', '流程名称', '流程进度'
         parts = []
         for name in names:
             target = (cell_links or {}).get((index, name))
+            if isinstance(target, tuple):  # ('simple'|'complex', 目标)：字段形式的 HYPERLINK
+                mode, where = target
+                instr = ' HYPERLINK "' + where + '" '
+                if mode == 'include':  # 不能核验的活链接字段
+                    instr = ' INCLUDETEXT "' + where + '" '
+                    mode = 'simple'
+                if mode == 'simple':
+                    parts.append(f'<w:fldSimple w:instr={quoteattr(instr)}><w:r><w:t>{escape(name)}</w:t></w:r></w:fldSimple>')
+                else:
+                    parts.append('<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                                 f'<w:r><w:instrText xml:space="preserve">{escape(instr)}</w:instrText></w:r>'
+                                 '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+                                 f'<w:r><w:t>{escape(name)}</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>')
+                continue
             parts.append(link(target, name) if target else f'<w:r><w:t>{escape(name)}</w:t></w:r>')
         return '<w:tc><w:p>' + '<w:r><w:br/></w:r>'.join(parts) + '</w:p></w:tc>'
     def table():
@@ -1325,6 +1339,251 @@ class CompanionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'kind_changes仅用于'):
             self.prepare(stray)
 
+    # ---- 第二次定点返工：恢复执行中的并发路径 ----
+    def recovery_case(self):
+        """已登记简版后，在写历史版本台账前晚期失败：所有配套、台账、目录、待核和说明都处于事务后值。"""
+        self.register_standalone()
+        baseline = self.snapshot()
+        changed = dict(self.STAND_ROWS, H3=self.STAND_ROWS['H3'] + '\n整改闭环记录〔内部填报〕')
+        nodes = [self.STAND_NODES[0], ('验收', '组织验收', ['验收报告', '第三方测评报告', '整改闭环记录'])]
+        failed = self.late_failure(self.stand_spec(rows=changed, nodes=nodes))
+        return baseline, failed, failed.relative_to(self.root).as_posix()
+
+    def faulty_cli(self, hook, rel):
+        """真实 recover 命令入口 + 故障注入：hook 为在子进程内执行的补丁代码。"""
+        code = ('import sys,os\nsys.path.insert(0,%r)\nimport file_manager as fm, companions as cp\nfrom pathlib import Path\n'
+                'root=Path(%r)\n%s\nsys.argv=["fm","--root",str(root),"recover","--transaction",%r]\n'
+                'try:\n    fm.main()\nexcept SystemExit: raise\nexcept Exception as e:\n    print(e,file=sys.stderr); sys.exit(1)\n'
+                % (str(Path(fm.__file__).parent), str(self.root), hook, rel))
+        run = subprocess.run([sys.executable, '-B', '-c', code], capture_output=True, text=True, encoding='utf-8',
+                             env=dict(os.environ, PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1'))
+        return run.returncode, run.stdout, run.stderr
+
+    def state(self, failed):
+        return fm.load(failed / 'transaction.json')
+
+    AFTER_FIRST = ('real=fm.take_file\ndef hooked(r,rel,*a):\n    out=real(r,rel,*a)\n    if rel==cp.sheet_rel():\n        %s\n    return out\n'
+                   'fm.take_file=hooked')
+
+    def test_recovery_stops_at_standalone_changed_after_first_object_and_can_continue_after_review(self):
+        baseline, failed, rel = self.recovery_case()
+        standalone = self.live(cp.STANDALONE_NAME)
+        keep = standalone.read_bytes()  # 事务后值
+        code, out, err = self.faulty_cli(self.AFTER_FIRST % '(root/cp.standalone_rel()).write_bytes(b"saved by someone else after the first object")', rel)
+        self.assertNotEqual(0, code)
+        self.assertIn('恢复未完成', err); self.assertIn('未写 recovered', err)
+        self.assertEqual(b'saved by someone else after the first object', standalone.read_bytes())  # 外来内容仍在原位置
+        data = self.state(failed)
+        self.assertEqual('failed', data['phase'])
+        partial = data['recovery']
+        self.assertEqual('partial', partial['status'])
+        self.assertIn(cp.sheet_rel(), partial['done'])  # 已办对象
+        self.assertNotIn(cp.standalone_rel(), partial['done'])
+        self.assertIn(cp.standalone_rel(), partial['pending'])  # 余项
+        self.assertEqual(keep_sha := fm.sha_bytes(keep), partial['observed']['companions'][cp.standalone_rel()])  # 断点摘要
+        self.assertTrue(list((self.root / partial['evidence']).rglob(cp.SHEET_NAME)))  # 已办对象的证据位置
+        # 人工核定前再次恢复：外来改动被点名拒绝，现场不动
+        before = self.tree()
+        self.assertIn('事务之外', self.cli('recover', '--transaction', rel, ok=False))
+        self.assertEqual(before, self.tree())
+        # 核定后撤销外来改动回到事务后值，同一事务可安全继续并完成
+        standalone.write_bytes(keep)
+        self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])
+        self.assertEqual(baseline, self.snapshot())
+        data = self.state(failed)
+        self.assertEqual('recovered', data['phase']); self.assertNotIn('recovery', data)
+        self.assertTrue(self.cli('recover', '--transaction', rel, ok=False))  # 已恢复事务拒绝重放
+        self.assertTrue(self.cli('verify')['standalone_verified'])
+
+    def test_recovery_stops_when_a_later_object_disappears(self):
+        baseline, failed, rel = self.recovery_case()
+        code, _, err = self.faulty_cli(self.AFTER_FIRST % '(root/cp.standalone_rel()).unlink()', rel)
+        self.assertNotEqual(0, code)
+        self.assertIn('消失', err)
+        self.assertEqual(('failed', 'partial'), (self.state(failed)['phase'], self.state(failed)['recovery']['status']))
+        self.assertFalse(self.live(cp.STANDALONE_NAME).exists())
+        self.assertIn(cp.standalone_rel(), self.state(failed)['recovery']['pending'])
+
+    def test_recovery_stops_at_later_record_objects_and_keeps_the_foreign_value(self):
+        # 目录、待核实事项在前一项恢复后被外人改写：停在原位，前面的已办，永不写 recovered
+        cases = ((fm.RECORDS[0], fm.RECORDS[1], '恢复后验证失败'), (fm.RECORDS[0], fm.RECORDS[2], '恢复后验证失败'),
+                 (cp.sheet_rel(), fm.RECORDS[0], '与观察值不符'))
+        for index, (first, victim, message) in enumerate(cases):
+            with self.subTest(victim=victim):
+                if index:
+                    self.tearDown(); self.setUp()
+                baseline, failed, rel = self.recovery_case()
+                hook = ('real=fm.take_file\ndef hooked(r,rel,*a):\n    out=real(r,rel,*a)\n    if rel==%r:\n'
+                        '        (r/%r).write_bytes(b"manual edit in the middle")\n    return out\nfm.take_file=hooked' % (first, victim))
+                code, _, err = self.faulty_cli(hook, rel)
+                self.assertNotEqual(0, code)
+                self.assertRegex(err, message)
+                self.assertEqual(b'manual edit in the middle', (self.root / victim).read_bytes())
+                data = self.state(failed)
+                self.assertEqual(('failed', 'partial'), (data['phase'], data['recovery']['status']))
+                self.assertIn(cp.sheet_rel(), data['recovery']['done'])
+
+    def test_last_moment_change_goes_back_in_place_and_concurrent_new_file_keeps_both(self):
+        _, failed, rel = self.recovery_case()
+        standalone = self.live(cp.STANDALONE_NAME)
+        # 校验之后、移动之前：对象被改写。移走的实际字节与观察值不符 → 驻回原处，不覆盖
+        hook = ('real=os.rename\ndef hooked(a,b,*x):\n    if str(a).replace(chr(92),"/").endswith(cp.standalone_rel()):\n'
+                '        Path(a).write_bytes(b"changed at the last moment")\n    return real(a,b,*x)\nos.rename=hooked')
+        code, _, err = self.faulty_cli(hook, rel)
+        self.assertNotEqual(0, code)
+        self.assertIn('已原样驻回原位置', err)
+        self.assertEqual(b'changed at the last moment', standalone.read_bytes())
+        partial = self.state(failed)['recovery']
+        self.assertFalse(any(self.root.joinpath(partial['evidence']).rglob(cp.STANDALONE_NAME)))
+        self.assertNotEqual('recovered', self.state(failed)['phase'])
+
+    def test_last_moment_change_with_a_concurrent_new_file_keeps_both_copies(self):
+        _, failed, rel = self.recovery_case()
+        standalone = self.live(cp.STANDALONE_NAME)
+        hook = ('real=os.rename\ndef hooked(a,b,*x):\n    hit=str(a).replace(chr(92),"/").endswith(cp.standalone_rel())\n'
+                '    if hit:\n        Path(a).write_bytes(b"changed at the last moment")\n    result=real(a,b,*x)\n'
+                '    if hit:\n        Path(a).write_bytes(b"a new file in the gap")\n    return result\nos.rename=hooked')
+        code, _, err = self.faulty_cli(hook, rel)
+        self.assertNotEqual(0, code)
+        self.assertIn('两份均保留', err)
+        self.assertEqual(b'a new file in the gap', standalone.read_bytes())
+        partial = self.state(failed)['recovery']
+        held = list(self.root.joinpath(partial['evidence']).rglob(cp.STANDALONE_NAME))
+        self.assertEqual([b'changed at the last moment'], [p.read_bytes() for p in held])
+
+    def test_write_back_does_not_overwrite_an_object_created_in_the_gap(self):
+        _, failed, rel = self.recovery_case()
+        standalone = self.live(cp.STANDALONE_NAME)
+        hook = ('real=fm.take_file\ndef hooked(r,rel,*a):\n    out=real(r,rel,*a)\n    if rel==cp.standalone_rel():\n'
+                '        (r/rel).write_bytes(b"created in the gap")\n    return out\nfm.take_file=hooked')
+        code, _, err = self.faulty_cli(hook, rel)
+        self.assertNotEqual(0, code)
+        self.assertIn('拒绝覆盖', err)
+        self.assertEqual(b'created in the gap', standalone.read_bytes())
+        partial = self.state(failed)['recovery']
+        self.assertTrue(list(self.root.joinpath(partial['evidence']).rglob(cp.STANDALONE_NAME)))  # 取走的事务后值留存可追
+        self.assertIn(cp.standalone_rel(), partial['taken'])
+
+    def test_managed_directory_changed_in_the_gap_goes_back_without_overwriting(self):
+        manifest = self.ledger(); manifest['documents'].append(self.document('D3', '新增办法', '2026-03-01'))
+        with patch.object(fm, 'txt', side_effect=OSError('injected')):
+            with self.assertRaises(RuntimeError):
+                fm.apply(self.root, manifest)
+        failed = self.failed_transactions()[-1]; rel = failed.relative_to(self.root).as_posix()
+        self.assertNotEqual(fm.load(failed / 'transaction.json')['before'], fm.scan(self.root, fm.MANAGED))  # 经管目录已换新
+        prefix = fm.MANAGED[0]
+        hook = ('real=os.rename\ndef hooked(a,b,*x):\n    if str(a).replace(chr(92),"/").endswith(%r):\n'
+                '        (Path(a)/"途中新增.txt").write_bytes(b"new in managed dir")\n    return real(a,b,*x)\nos.rename=hooked' % prefix)
+        code, _, err = self.faulty_cli(hook, rel)
+        self.assertNotEqual(0, code)
+        self.assertIn('经管目录内容与观察值不符', err); self.assertIn('已原样驻回原位置', err)
+        self.assertEqual(b'new in managed dir', (self.root / prefix / '途中新增.txt').read_bytes())
+        self.assertEqual('failed', self.state(failed)['phase'])
+        # 管理员核定后撤销外来文件，同一事务继续并完成
+        (self.root / prefix / '途中新增.txt').unlink()
+        self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])
+        self.assertIn('protected_files', self.ledger())
+
+    def test_interrupted_between_taking_and_writing_back_can_be_continued(self):
+        baseline, failed, rel = self.recovery_case()
+        hook = ('real=fm.put_file\ndef hooked(r,rel,*a):\n    if rel==fm.RECORDS[0]:\n        raise OSError("injected: disk error while writing the ledger back")\n'
+                '    return real(r,rel,*a)\nfm.put_file=hooked')
+        code, _, err = self.faulty_cli(hook, rel)
+        self.assertNotEqual(0, code)
+        self.assertFalse((self.root / fm.RECORDS[0]).exists())  # 台账已取走、尚未写回
+        partial = self.state(failed)['recovery']
+        self.assertIn(fm.RECORDS[0], partial['taken']); self.assertIn(fm.RECORDS[0], partial['pending'])
+        self.assertTrue(list((self.root / partial['evidence']).rglob('文件台账.json')))
+        self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])  # 取走未写回的对象可由事务备份续办
+        self.assertEqual(baseline, self.snapshot())
+
+    def test_record_missing_before_recovery_starts_is_refused_without_moving_anything(self):
+        _, failed, rel = self.recovery_case()
+        (self.root / fm.RECORDS[0]).unlink()
+        before = self.tree()
+        message = self.cli('recover', '--transaction', rel, ok=False)
+        self.assertIn('未移动任何对象', message); self.assertIn(fm.RECORDS[0], message)
+        self.assertEqual(before, self.tree())
+        self.assertEqual('failed', self.state(failed)['phase'])
+
+    def test_failed_recovery_exit_is_nonzero_and_ordinary_recoveries_still_pass(self):
+        # 普通已知前后版本：中途失败与晚期失败各自可恢复；断点字段不残留
+        baseline, failed, rel = self.recovery_case()
+        self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])
+        self.assertEqual(baseline, self.snapshot())
+        self.assertNotIn('recovery', self.state(failed))
+
+    # ---- 第二次定点返工：外部材料链接 ----
+    EXTERNAL_ROWS = {'A2': '立项', 'B2': '编制方案', 'H2': '立项申请表〔T001；原附件〕\n论证记录〔内部填报；与T002择一〕',
+                     'A3': '验收', 'B3': '组织验收', 'H3': '验收报告〔T002；自编参考〕\n第三方测评报告〔外部出具；内部样式T001，供对照〕'}
+
+    def external_spec(self, links, rows=None, extra=None, templates=None):
+        spec = self.stand_spec(rows=rows or self.EXTERNAL_ROWS, cell_links=links, standalone_extra=extra)
+        return spec
+
+    def test_external_material_cannot_be_promoted_from_an_internal_table(self):
+        tpl = '文件模板/T001_立项申请表.docx'
+        # explicit-internal：material_targets 把内部表登记为外部材料的目标
+        explicit = self.external_spec({(1, '第三方测评报告'): tpl}, rows=self.STAND_ROWS,
+                                      extra=dict(material_targets={'第三方测评报告': [fm.LIVE + '/' + tpl]}))
+        with self.assertRaisesRegex(ValueError, '外部出具.*内部表不能充当'):
+            self.prepare(explicit)
+        # inferred-internal：备注里“内部样式T001，供对照”不能让该内部表成为外部凭据
+        inferred = self.external_spec({(1, '第三方测评报告'): tpl})
+        with self.assertRaisesRegex(ValueError, '外部出具.*内部表不能充当'):
+            self.prepare(inferred)
+        # field-hyperlink：fldSimple 与复合字段同样逐格校验
+        for mode in ('simple', 'complex'):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, '外部出具.*内部表不能充当'):
+                self.prepare(self.external_spec({(1, '第三方测评报告'): (mode, tpl)}))
+        # 字段指向不存在的目标依旧拒绝；活链接字段（INCLUDETEXT 等）无法核验，按契约拒绝
+        with self.assertRaisesRegex(ValueError, '不能可靠核验的活链接'):
+            self.prepare(self.external_spec({(0, '立项申请表'): ('include', tpl)}, rows=self.STAND_ROWS))
+        with self.assertRaisesRegex(ValueError, '悬空链接'):
+            self.prepare(self.external_spec({(0, '立项申请表'): ('simple', '文件模板/不存在.docx')}))
+
+    def test_legitimate_relationship_field_and_external_links_still_pass(self):
+        tpl = '文件模板/T001_立项申请表.docx'
+        for mode in ('rel', 'simple', 'complex'):
+            with self.subTest(mode=mode):
+                link = tpl if mode == 'rel' else (mode, tpl)
+                self.assertEqual('create', self.prepare(self.external_spec({(0, '立项申请表'): link},
+                                                                         rows=self.STAND_ROWS))[0]['actions']['standalone'])
+        cert = 'https://example.invalid/third-party-report'
+        for mode in ('rel', 'simple', 'complex'):
+            with self.subTest(external=mode):
+                link = cert if mode == 'rel' else (mode, cert)
+                spec = self.external_spec({(1, '第三方测评报告'): link}, rows=self.STAND_ROWS,
+                                          extra=dict(material_targets={'第三方测评报告': [cert]}))
+                self.assertEqual('create', self.prepare(spec)[0]['actions']['standalone'])
+        # 无链接材料、普通内部材料与合法书签都不被当成外部链接
+        self.assertEqual('create', self.prepare(self.external_spec({}, rows=self.STAND_ROWS))[0]['actions']['standalone'])
+
+    def test_external_issued_template_registered_as_such_is_a_valid_credential_target(self):
+        templates = {'T001': ('T001_立项申请表.docx', '原附件', 'D1'), 'T002': ('T002_验收报告参考.docx', '自编参考', None),
+                     'T003': ('T003_测评报告样张.docx', '外部出具', None)}
+        rows = dict(self.STAND_ROWS, H3='验收报告〔T002；自编参考〕\n第三方测评报告〔外部出具；T003〕')
+        spec = self.candidate(rows=rows, templates=templates)
+        for item in spec['templates']['items']:
+            if item['code'] == 'T003':
+                item['issuer'] = '某第三方测评机构'
+        folder = Path(spec['sheet']['source']).parent
+        ext = 'https://example.invalid/third-party-report'
+        for label, links in (('已登记外部模板', {(1, '第三方测评报告'): '文件模板/T003_测评报告样张.docx'}),
+                             ('内部T002冒充', {(1, '第三方测评报告'): '文件模板/T002_验收报告参考.docx'})):
+            path = make_standalone(folder / cp.STANDALONE_NAME,
+                                   [(o, t, '', n) for o, t, n in self.STAND_NODES], cell_links=links)
+            spec['standalone'] = dict(source=str(path), built_from_sheet_sha256=fm.digest(Path(spec['sheet']['source'])),
+                                      sheet='立项验收流程', first_row=2, order_column='A', title_column='B', material_column='H',
+                                      columns={'A': 0, 'B': 1, 'E': 2}, headers=['序号', '流程名称', '流程进度'],
+                                      format_authorization='测试自定义合成格式')
+            with self.subTest(label):
+                if label == '已登记外部模板':
+                    self.assertEqual('create', self.prepare(spec)[0]['actions']['standalone'])
+                else:
+                    with self.assertRaisesRegex(ValueError, '内部表不能充当'):
+                        self.prepare(spec)
+
     def test_preview_names_protected_history_lock_while_outside_candidate_work_continues(self):
         self.register_standalone()
         lock = self.root / fm.COLLECTION / '固定专项' / '~$历史专项.xlsx'
@@ -1337,7 +1596,8 @@ class CompanionTests(unittest.TestCase):
         self.assertIn('~$历史专项.xlsx', self.cli('apply', '--manifest', self.base / 'preview-manifest.json', ok=False))
         # 仓外候选准备不受影响
         prepared, _ = self.prepare(self.stand_spec())
-        self.assertEqual('reuse', prepared['actions']['standalone'])
+        # 重新生成的合成 docx 内含 zip 时间戳，字节可能因跨秒不同；只要求候选准备成功并给出可确认的动作
+        self.assertIn(prepared['actions']['standalone'], ('reuse', 'update'))
         lock.unlink()
         self.assertNotIn('protected_history_blocked', self.cli('preview', '--manifest', self.base / 'preview-manifest.json'))
 

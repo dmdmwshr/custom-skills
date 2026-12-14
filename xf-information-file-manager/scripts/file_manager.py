@@ -648,7 +648,7 @@ def _present(root, rel):
     return digest(path)
 
 
-def preflight_recover(root, transaction, record):
+def preflight_recover(root, transaction, record, tolerate_absent=()):
     """Prove every record/note about to be moved belongs to this transaction before touching anything."""
     after = record.get('records_after')
     legacy = None
@@ -663,6 +663,8 @@ def preflight_recover(root, transaction, record):
             allowed.add(after.get(rel))
         elif rel == RECORDS[0] and legacy:
             allowed.add(legacy)
+        if now is None and rel in tolerate_absent:
+            allowed.add(None)  # 上次部分恢复已取走、尚未写回的记录
         if now not in allowed:
             bad.append(rel)
     note = _present(root, record['version_note'])
@@ -683,6 +685,78 @@ def observe(root, record):
     scope = set(record.get('companions_before') or {}) | set(record.get('companions_after') or {})
     observed['companions'] = companions.scan_live(root, scope) if scope else {}
     return observed
+
+
+def take_file(root, rel, expected, evidence, taken):
+    """Move one file into evidence, then prove the bytes actually moved are the observed ones.
+
+    rename is not a compare-and-swap, so the check happens on the moved bytes; an unknown value goes back
+    without overwriting anything (os.link fails when a concurrent file already sits there: keep both)."""
+    src = safe(root, rel)
+    if expected is None:
+        if src.exists() or src.is_symlink():
+            raise ValueError('观察时不存在的对象出现了新内容，停止恢复，新内容仍在原位置：' + rel)
+        return
+    hold = evidence / rel; hold.parent.mkdir(parents=True, exist_ok=True)
+    if hold.exists():
+        raise ValueError('证据位置已被占用，停止恢复：' + rel)
+    try:
+        os.rename(src, hold)
+    except FileNotFoundError:
+        raise ValueError('恢复途中对象消失，停止恢复（此前已办对象见恢复断点）：' + rel) from None
+    if not hold.is_file() or digest(hold) != expected:
+        try:
+            os.link(hold, src); hold.unlink()
+            where = '已原样驻回原位置'
+        except FileExistsError:
+            where = '原位置已出现同期文件，两份均保留（被移走的一份在 ' + hold.relative_to(root).as_posix() + '）'
+        except OSError:
+            where = '驻回失败，被移走的一份保留在 ' + hold.relative_to(root).as_posix()
+        raise ValueError('恢复途中对象内容与观察值不符，停止恢复，' + where + '：' + rel)
+    taken.append(rel)
+
+
+def take_tree(root, prefix, expected, evidence, taken):
+    src = safe(root, prefix)
+    if not src.exists():
+        if expected:
+            raise ValueError('恢复途中经管目录消失，停止恢复：' + prefix)
+        return
+    hold = evidence / prefix; hold.parent.mkdir(parents=True, exist_ok=True)
+    if hold.exists():
+        raise ValueError('证据位置已被占用，停止恢复：' + prefix)
+    try:
+        os.rename(src, hold)
+    except FileNotFoundError:
+        raise ValueError('恢复途中经管目录消失，停止恢复：' + prefix) from None
+    if scan(evidence, [prefix]) != expected:
+        try:
+            if src.exists(): raise FileExistsError
+            os.rename(hold, src); where = '已原样驻回原位置'
+        except OSError:
+            where = '原位置已出现同期对象或驻回失败，被移走的一份保留在 ' + hold.relative_to(root).as_posix()
+        raise ValueError('恢复途中经管目录内容与观察值不符，停止恢复，' + where + '：' + prefix)
+    taken.append(prefix)
+
+
+def put_file(root, rel, source, evidence):
+    """Write back without overwriting an object that appeared in the gap."""
+    target = safe(root, rel); target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() or target.is_symlink():
+        raise ValueError('恢复写回位置出现了新对象，拒绝覆盖，新对象保持原位：' + rel)
+    temp = evidence / '.写回暂存' / (hashlib.sha256(rel.encode('utf-8')).hexdigest()[:16])
+    temp.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, temp)
+    try:
+        os.link(temp, target)
+    except FileExistsError:
+        raise ValueError('恢复写回位置出现了新对象，拒绝覆盖，新对象保持原位：' + rel) from None
+    except OSError:
+        if target.exists():
+            raise ValueError('恢复写回位置出现了新对象，拒绝覆盖，新对象保持原位：' + rel) from None
+        os.rename(temp, target)
+    finally:
+        if temp.exists(): temp.unlink()
 
 
 def recover(root, rel):
@@ -709,39 +783,58 @@ def recover(root, rel):
             raise ValueError('PDF恢复备份损坏')
     import companions
     companions.check_recoverable(root, transaction, record)
-    observed = preflight_recover(root, transaction, record)
+    prior = record.get('recovery') or {}
+    observed = preflight_recover(root, transaction, record, set(prior.get('taken', [])))
     evidence = transaction / ('failed-live-' + datetime.now().strftime('%H%M%S_%f'))
     if observe(root, record) != observed:
         raise ValueError('预检之后现场对象又发生变化，停止恢复且未移动任何对象')
-    for prefix in MANAGED:
-        target = safe(root, prefix)
-        if target.exists():
-            hold = evidence / prefix; hold.parent.mkdir(parents=True, exist_ok=True); target.rename(hold)
-    reverse = {new: old for old, new in record.get('snapshot_relocations', {}).items()}
-    copy_snapshot(transaction / 'before', root, reverse)
-    for rel in set(record.get('book_before', {})) | set(record.get('book_after', {})):
-        target = safe(root, rel)
-        if target.exists():
-            hold = evidence / rel; hold.parent.mkdir(parents=True, exist_ok=True); target.rename(hold)
-        if rel in record.get('book_before', {}):
-            target.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(transaction / 'before' / rel, target)
-    companions.restore(root, transaction, record, evidence)
-    for rel, sha in record['records'].items():
-        target = safe(root, rel)
-        if target.exists():
-            if digest(target) != observed['records'][rel]:
-                raise ValueError('恢复途中记录被改动，保留现场：' + rel)
-            hold = evidence / rel; hold.parent.mkdir(parents=True, exist_ok=True); target.rename(hold)
-        if sha: shutil.copy2(transaction / 'before' / rel, target)
-    note = safe(root, record['version_note'])
-    if note.exists():
-        if digest(note) != observed['note']:
-            raise ValueError('恢复途中版本说明被改动，保留现场')
-        (evidence / '说明').mkdir(parents=True, exist_ok=True); note.rename(evidence / '说明' / note.name)
-    if scan(root, MANAGED) != record['before'] or record_snapshot(root) != record['records']:
-        raise ValueError('恢复后验证失败，保留现场')
-    if any(digest(safe(root, rel)) != sha for rel, sha in record.get('book_before', {}).items()):
-        raise ValueError('恢复后PDF验证失败，保留现场')
+    taken, done = [], []
+    books = sorted(set(record.get('book_before', {})) | set(record.get('book_after', {})))
+    companion_scope = sorted(set(record.get('companions_before') or {}) | set(record.get('companions_after') or {}))
+    pending = (['经管目录'] + books + companion_scope + list(record['records']) + [record['version_note']])
+    try:
+        # 每个对象都在实际移走前后各核一次：移走前核存在性，移走后核实际字节；写回只创建、不覆盖
+        if observed['managed'] != record['before']:
+            for prefix in MANAGED:
+                take_tree(root, prefix, {k: v for k, v in observed['managed'].items() if k.startswith(prefix + '/')},
+                          evidence, taken)
+            for prefix in MANAGED:
+                if safe(root, prefix).exists():
+                    raise ValueError('经管目录写回位置出现了新对象，拒绝覆盖：' + prefix)
+            reverse = {new: old for old, new in record.get('snapshot_relocations', {}).items()}
+            copy_snapshot(transaction / 'before', root, reverse)
+        done.append('经管目录')
+        for rel in books:
+            sha = record.get('book_before', {}).get(rel)
+            if observed['book'][rel] != sha:
+                take_file(root, rel, observed['book'][rel], evidence, taken)
+                if sha: put_file(root, rel, transaction / 'before' / rel, evidence)
+            done.append(rel)
+        companions.restore(root, transaction, record, evidence, observed['companions'], taken, done)
+        for rel, sha in record['records'].items():
+            if observed['records'][rel] != sha:
+                take_file(root, rel, observed['records'][rel], evidence, taken)
+                if sha: put_file(root, rel, transaction / 'before' / rel, evidence)
+            done.append(rel)
+        note = record['version_note']
+        take_file(root, note, observed['note'], evidence / '说明', taken)
+        done.append(note)
+        if scan(root, MANAGED) != record['before'] or record_snapshot(root) != record['records']:
+            raise ValueError('恢复后验证失败，保留现场')
+        if any(digest(safe(root, rel)) != sha for rel, sha in record.get('book_before', {}).items()):
+            raise ValueError('恢复后PDF验证失败，保留现场')
+    except Exception as exc:
+        # 未完全恢复：保留断点、已办对象和余项，退出非零，绝不写 recovered
+        record['recovery'] = {'status': 'partial', 'evidence': evidence.relative_to(root).as_posix(),
+                              'done': done, 'pending': [x for x in pending if x not in done],
+                              'taken': sorted(set(prior.get('taken', [])) | set(taken)),
+                              'observed': observed, 'error': str(exc),
+                              'at': datetime.now().isoformat(timespec='seconds')}
+        save(transaction / 'transaction.json', record)
+        raise RuntimeError('恢复未完成，事务仍为 failed（未写 recovered）；已办 ' + str(len(done)) + ' 项，余项 '
+                           + '、'.join(record['recovery']['pending'][:6]) + '；证据与断点：'
+                           + record['recovery']['evidence'] + '；原因：' + str(exc)) from exc
+    record.pop('recovery', None)
     record['phase'] = 'recovered'; save(transaction / 'transaction.json', record)
     return {'recovered': True, 'transaction': transaction.relative_to(root).as_posix()}
 
