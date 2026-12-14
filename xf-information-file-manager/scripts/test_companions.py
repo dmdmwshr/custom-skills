@@ -1484,6 +1484,88 @@ class CompanionTests(unittest.TestCase):
         self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])
         self.assertIn('protected_files', self.ledger())
 
+    # ---- 第三次定点修订：受管目录写回逐件独占创建 ----
+    def tree_failure(self):
+        """正常 apply 新增一份受管文书后晚期故障：经管目录内容已不同于上版。"""
+        before_tree = fm.scan(self.root, fm.MANAGED)
+        manifest = self.ledger(); manifest['documents'].append(self.document('D3', '新增办法', '2026-03-01'))
+        with patch.object(fm, 'txt', side_effect=OSError('injected')):
+            with self.assertRaises(RuntimeError):
+                fm.apply(self.root, manifest)
+        failed = self.failed_transactions()[-1]
+        self.assertNotEqual(before_tree, fm.scan(self.root, fm.MANAGED))
+        return before_tree, failed, failed.relative_to(self.root).as_posix()
+
+    LINK_GAP = ('real=os.link\ndef hooked(a,b,*x):\n    if str(b).replace(chr(92),"/").endswith(%r):\n'
+                '        Path(b).write_bytes(%r)\n    return real(a,b,*x)\nos.link=hooked')
+
+    def test_tree_write_back_gap_keeps_the_concurrent_file_and_the_snapshot(self):
+        before_tree, failed, rel = self.tree_failure()
+        paths = sorted(before_tree)
+        for index, victim in enumerate((paths[0], paths[-1])):  # 首件与目录中后续文件的碰撞
+            with self.subTest(victim=victim):
+                if index:
+                    self.tearDown(); self.setUp()
+                    before_tree, failed, rel = self.tree_failure()
+                    paths = sorted(before_tree)
+                snapshot_sha = fm.digest(failed / 'before' / victim)
+                other = [p for p in paths if p != victim]
+                code, _, err = self.faulty_cli(self.LINK_GAP % (victim, b'concurrent same-name original'), rel)
+                self.assertNotEqual(0, code)
+                self.assertIn('拒绝覆盖', err); self.assertIn(victim, err)
+                self.assertEqual(b'concurrent same-name original', (self.root / victim).read_bytes())  # 同期字节仍在原位
+                data = self.state(failed)
+                self.assertEqual('failed', data['phase'])
+                tree = data['recovery']['tree']
+                self.assertNotIn(victim, tree['written'])
+                self.assertIn(victim, tree['pending'])
+                self.assertEqual(sorted(paths), sorted(tree['written'] + tree['pending']))  # 已办与余项合起来恰为全部条目
+                self.assertEqual(snapshot_sha, fm.digest(failed / 'before' / victim))  # 上版快照未动
+                for done in tree['written']:  # 相邻已办条目是快照原字节
+                    self.assertEqual(fm.digest(failed / 'before' / done), fm.digest(self.root / done))
+                held = list((self.root / data['recovery']['evidence']).rglob('*'))
+                self.assertTrue(any(h.is_file() for h in held))  # 被移走的事务后值目录副本仍在
+                # 未人工核定前再次恢复被拒（外来内容不被认领为本事务）；核定撤销后可续办
+                before = self.tree()
+                self.assertIn('事务之外', self.cli('recover', '--transaction', rel, ok=False))
+                self.assertEqual(before, self.tree())
+                (self.root / victim).unlink()
+                self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])
+                self.assertEqual(before_tree, fm.scan(self.root, fm.MANAGED))
+                self.assertTrue(self.cli('recover', '--transaction', rel, ok=False))  # 已完成不能重放
+
+    def test_tree_write_back_gap_before_the_existence_check_and_shape_changes(self):
+        before_tree, failed, rel = self.tree_failure()
+        victim = sorted(before_tree)[0]
+        # 存在性检查前同期创建同名对象；对象是目录时同样拒绝覆盖
+        hook = ('real=fm.put_file\ndef hooked(r,rel,*a):\n    if rel==%r:\n        (r/rel).mkdir()\n        (r/rel/"x.txt").write_bytes(b"dir in the gap")\n'
+                '    return real(r,rel,*a)\nfm.put_file=hooked' % victim)
+        code, _, err = self.faulty_cli(hook, rel)
+        self.assertNotEqual(0, code); self.assertIn('拒绝覆盖', err)
+        self.assertEqual(b'dir in the gap', (self.root / victim / 'x.txt').read_bytes())
+        self.assertEqual('failed', self.state(failed)['phase'])
+        self.assertIn(victim, self.state(failed)['recovery']['tree']['pending'])
+
+    def test_file_replaced_by_a_directory_before_being_moved_goes_back_whole(self):
+        _, failed, rel = self.recovery_case()
+        standalone = self.live(cp.STANDALONE_NAME)
+        hook = ('real=os.rename\nseen=[]\ndef hooked(a,b,*x):\n    if not seen and str(a).replace(chr(92),"/").endswith(cp.standalone_rel()):\n'
+                '        seen.append(1); Path(a).unlink(); Path(a).mkdir(); (Path(a)/"inner.txt").write_bytes(b"directory made in the gap")\n'
+                '    return real(a,b,*x)\nos.rename=hooked')
+        code, _, err = self.faulty_cli(hook, rel)
+        self.assertNotEqual(0, code)
+        self.assertIn('已原样驻回原位置', err)
+        self.assertEqual(b'directory made in the gap', (standalone / 'inner.txt').read_bytes())
+        self.assertEqual('failed', self.state(failed)['phase'])
+
+    def test_ordinary_tree_recovery_without_conflict_still_completes_through_the_cli(self):
+        before_tree, failed, rel = self.tree_failure()
+        self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])
+        self.assertEqual(before_tree, fm.scan(self.root, fm.MANAGED))
+        data = self.state(failed)
+        self.assertEqual('recovered', data['phase']); self.assertNotIn('recovery', data)
+        self.assertTrue(self.cli('recover', '--transaction', rel, ok=False))
+
     def test_interrupted_between_taking_and_writing_back_can_be_continued(self):
         baseline, failed, rel = self.recovery_case()
         hook = ('real=fm.put_file\ndef hooked(r,rel,*a):\n    if rel==fm.RECORDS[0]:\n        raise OSError("injected: disk error while writing the ledger back")\n'

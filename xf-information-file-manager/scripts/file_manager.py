@@ -706,7 +706,12 @@ def take_file(root, rel, expected, evidence, taken):
         raise ValueError('恢复途中对象消失，停止恢复（此前已办对象见恢复断点）：' + rel) from None
     if not hold.is_file() or digest(hold) != expected:
         try:
-            os.link(hold, src); hold.unlink()
+            if hold.is_dir() or hold.is_symlink():  # 原位置被同期换成目录或链接：形态不对，整体无覆盖地驻回
+                if src.exists() or src.is_symlink():
+                    raise FileExistsError
+                os.rename(hold, src)
+            else:
+                os.link(hold, src); hold.unlink()
             where = '已原样驻回原位置'
         except FileExistsError:
             where = '原位置已出现同期文件，两份均保留（被移走的一份在 ' + hold.relative_to(root).as_posix() + '）'
@@ -741,7 +746,13 @@ def take_tree(root, prefix, expected, evidence, taken):
 
 def put_file(root, rel, source, evidence):
     """Write back without overwriting an object that appeared in the gap."""
-    target = safe(root, rel); target.parent.mkdir(parents=True, exist_ok=True)
+    target = safe(root, rel)
+    parent = target.parent
+    while parent != Path(root) and Path(root) in parent.parents:
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            raise ValueError('恢复写回的上级路径已不是普通目录，停止，现场保持原位：' + rel)
+        parent = parent.parent
+    target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists() or target.is_symlink():
         raise ValueError('恢复写回位置出现了新对象，拒绝覆盖，新对象保持原位：' + rel)
     temp = evidence / '.写回暂存' / (hashlib.sha256(rel.encode('utf-8')).hexdigest()[:16])
@@ -757,6 +768,34 @@ def put_file(root, rel, source, evidence):
         os.rename(temp, target)
     finally:
         if temp.exists(): temp.unlink()
+
+
+def restore_tree(source, root, evidence, relocations=None, written=None, pending=None):
+    """Recovery-only write-back of the managed snapshot: one entry at a time, never overwriting.
+
+    Directories merge only into real directories; every file is created exclusively, so a same-named object that
+    appeared after the earlier existence check stays in place and the run stops with the written/pending lists."""
+    relocations = relocations or {}
+    entries = []
+    for prefix in MANAGED:
+        folder = safe(source, prefix)
+        for p in [folder] + sorted(folder.rglob('*')):
+            rel = p.relative_to(source).as_posix(); safe(source, rel)
+            entries.append((p, relocated(rel, relocations), p.is_dir()))
+    written = [] if written is None else written
+    if pending is not None:
+        pending[:] = [dest for _, dest, is_dir in entries if not is_dir]
+    for p, dest, is_dir in entries:
+        target = safe(root, dest)
+        if is_dir:
+            if target.is_symlink() or (target.exists() and not target.is_dir()):
+                raise ValueError('经管目录写回位置形态已变（不是普通目录），拒绝覆盖，现有对象保持原位：' + dest)
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            put_file(root, dest, p, evidence)
+            written.append(dest)
+            if pending is not None and dest in pending:
+                pending.remove(dest)
 
 
 def recover(root, rel):
@@ -788,7 +827,7 @@ def recover(root, rel):
     evidence = transaction / ('failed-live-' + datetime.now().strftime('%H%M%S_%f'))
     if observe(root, record) != observed:
         raise ValueError('预检之后现场对象又发生变化，停止恢复且未移动任何对象')
-    taken, done = [], []
+    taken, done, tree_written, tree_pending = [], [], [], []
     books = sorted(set(record.get('book_before', {})) | set(record.get('book_after', {})))
     companion_scope = sorted(set(record.get('companions_before') or {}) | set(record.get('companions_after') or {}))
     pending = (['经管目录'] + books + companion_scope + list(record['records']) + [record['version_note']])
@@ -802,7 +841,7 @@ def recover(root, rel):
                 if safe(root, prefix).exists():
                     raise ValueError('经管目录写回位置出现了新对象，拒绝覆盖：' + prefix)
             reverse = {new: old for old, new in record.get('snapshot_relocations', {}).items()}
-            copy_snapshot(transaction / 'before', root, reverse)
+            restore_tree(transaction / 'before', root, evidence, reverse, tree_written, tree_pending)
         done.append('经管目录')
         for rel in books:
             sha = record.get('book_before', {}).get(rel)
@@ -828,6 +867,7 @@ def recover(root, rel):
         record['recovery'] = {'status': 'partial', 'evidence': evidence.relative_to(root).as_posix(),
                               'done': done, 'pending': [x for x in pending if x not in done],
                               'taken': sorted(set(prior.get('taken', [])) | set(taken)),
+                              'tree': {'written': tree_written, 'pending': tree_pending},
                               'observed': observed, 'error': str(exc),
                               'at': datetime.now().isoformat(timespec='seconds')}
         save(transaction / 'transaction.json', record)
