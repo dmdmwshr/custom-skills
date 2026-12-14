@@ -1642,7 +1642,7 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual('link', fm.shape(place))
         before = self.tree_no_follow()
         message = self.cli('recover', '--transaction', rel, ok=False)
-        self.assertRegex(message, '未移动任何对象|路径越界|链接')
+        self.assertRegex(message, '未移动任何对象|路径越界|拒绝重解析点|链接')
         self.assertEqual('link', fm.shape(place))
         self.assertEqual(b'outside', (target / 'secret.txt').read_bytes())
         self.assertEqual(before, self.tree_no_follow())
@@ -1723,6 +1723,112 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(before_tree, fm.scan(self.root, fm.MANAGED, True))
         self.assertEqual('dir', fm.shape(deep))  # 多层真实空目录保留
         self.assertEqual(sorted(before_tree), sorted(fm.scan(self.root, fm.MANAGED)))  # 严格与普通扫描同序同键
+
+    # ---- 第六次定点修订：事务备份读取入口逐级判形态 ----
+    def move_out_and_link(self, place, label):
+        """合成：把 place 原内容移存到事务外的目录，原位置换成指向它的联接/链接（内容字节原样保留）。"""
+        outside = self.base / label
+        shutil.move(str(place), str(outside))
+        kind = self.make_link(place, outside)
+        if not kind:
+            shutil.move(str(outside), str(place))
+            self.skipTest('本机无法构造链接或联接')
+        return outside
+
+    def reject_case(self, failed, rel, outside, expect):
+        log = self.base / ('probe-%s.log' % outside.name)
+        hook = self.PROBE % {'log': str(log), 'target': str(outside)}
+        snapshot = self.tree_no_follow()
+        txn = (failed / 'transaction.json').read_bytes()
+        listing = sorted(p.name for p in failed.iterdir())
+        outside_before = {p.relative_to(outside).as_posix(): fm.digest(p) for p in outside.rglob('*') if p.is_file()}
+        code, _, err = self.faulty_cli(hook, rel)
+        self.assertNotEqual(0, code)
+        self.assertRegex(err, expect)
+        self.assertEqual('', log.read_text(encoding='utf-8') if log.exists() else '')  # 未枚举、未打开、未摘要目标
+        self.assertEqual(snapshot, self.tree_no_follow())  # 实时现场与事务快照形态、字节均不变（无写回）
+        self.assertEqual(txn, (failed / 'transaction.json').read_bytes())  # 原断点不变
+        self.assertEqual(listing, sorted(p.name for p in failed.iterdir()))  # 无新证据目录
+        self.assertEqual(outside_before, {p.relative_to(outside).as_posix(): fm.digest(p) for p in outside.rglob('*') if p.is_file()})
+        self.assertEqual('failed', self.state(failed)['phase'])
+
+    def test_old_template_snapshot_directory_and_files_are_judged_before_they_are_read(self):
+        live = fm.LIVE
+        for label in ('旧模板目录为联接', '旧模板文件为目录', '旧模板文件为链接', '模板目录的父目录为联接', '旧台账记录备份为联接目录'):
+            with self.subTest(label):
+                self.tearDown(); self.setUp()
+                baseline, failed, rel = self.recovery_case()
+                before = failed / 'before'
+                templates = before / live / cp.TEMPLATE_DIR
+                self.assertTrue(templates.is_dir())
+                if label == '旧模板目录为联接':
+                    outside = self.move_out_and_link(templates, 'ext-templates'); expect = '形态不符'
+                elif label == '旧模板文件为目录':
+                    victim = sorted(templates.iterdir())[0]
+                    data = victim.read_bytes(); victim.unlink(); victim.mkdir(); (victim / 'x.bin').write_bytes(data)
+                    outside = victim; expect = '形态不符'
+                    self.reject_case(failed, rel, outside, expect)
+                    continue
+                elif label == '旧模板文件为链接':
+                    victim = sorted(templates.iterdir())[0]
+                    ext = self.base / 'ext-file.bin'; shutil.move(str(victim), str(ext))
+                    try:
+                        os.symlink(ext, victim)
+                    except (OSError, NotImplementedError):
+                        shutil.move(str(ext), str(victim)); self.skipTest('本机无法构造文件符号链接')
+                    log = self.base / 'probe-file.log'
+                    hook = self.PROBE % {'log': str(log), 'target': str(ext)}
+                    txn = (failed / 'transaction.json').read_bytes()
+                    code, _, err = self.faulty_cli(hook, rel)
+                    self.assertNotEqual(0, code); self.assertIn('形态不符', err)
+                    self.assertEqual('', log.read_text(encoding='utf-8') if log.exists() else '')
+                    self.assertEqual(txn, (failed / 'transaction.json').read_bytes())
+                    continue
+                elif label == '模板目录的父目录为联接':
+                    parent = before / live
+                    outside = self.move_out_and_link(parent, 'ext-live'); expect = '形态不符|拒绝重解析点|路径越界'
+                else:  # 台账记录备份位置：事务 before 下的归档管理目录为联接
+                    outside = self.move_out_and_link(before / fm.MGMT, 'ext-mgmt'); expect = '形态不符|拒绝重解析点|路径越界|备份损坏'
+                self.reject_case(failed, rel, outside, expect)
+
+    def test_pdf_backup_entry_judges_every_level_before_reading(self):
+        baseline, failed, rel = self.recovery_case()
+        pdf_rel = fm.LIVE + '/汇编PDF/汇编.pdf'
+        outside = self.base / 'ext-pdf'; outside.mkdir()
+        (outside / '汇编.pdf').write_bytes(b'%PDF synthetic backup bytes')
+        data = fm.load(failed / 'transaction.json')
+        data['book_before'] = {pdf_rel: fm.sha_bytes(b'%PDF synthetic backup bytes')}
+        fm.save(failed / 'transaction.json', data)
+        holder = failed / 'before' / fm.LIVE
+        if not self.make_link(holder / '汇编PDF', outside):
+            self.skipTest('本机无法构造链接或联接')
+        self.reject_case(failed, rel, outside, '形态不符')
+
+    def test_ordinary_old_template_and_pdf_style_backups_still_restore(self):
+        # 对照：普通旧模板快照目录与文件、普通无冲突恢复正常完成，重放被拒
+        baseline, failed, rel = self.recovery_case()
+        self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])
+        self.assertEqual(baseline, self.snapshot())
+        self.assertTrue(self.cli('recover', '--transaction', rel, ok=False))
+        self.assertTrue(self.cli('verify')['standalone_verified'])
+
+    def test_write_back_source_swapped_after_the_check_is_not_written(self):
+        # 备份文件在写回前的形态重核之后、复制之前被换成内容不同的文件：摘要对不上，不写回，保持 failed 并留断点
+        baseline, failed, rel = self.recovery_case()
+        key = cp.standalone_rel()  # 事务里发生变化的配套成果，写回时才会再次读取其备份
+        victim = failed / 'before' / key
+        hook = ('real=fm.check_backup_path\ncalls=[]\ndef hooked(base,path,kind="file"):\n    out=real(base,path,kind)\n'
+                '    if str(path).replace(chr(92),"/").endswith(%r):\n        calls.append(1)\n'
+                '        if len(calls)==2:\n            Path(path).write_bytes(b"swapped after the shape check")\n    return out\nfm.check_backup_path=hooked' % key)
+        code, _, err = self.faulty_cli(hook, rel)
+        self.assertNotEqual(0, code)
+        self.assertIn('与登记摘要不符', err)
+        live = self.root / key
+        self.assertFalse(live.exists())  # 未把被换掉的字节写回
+        data = self.state(failed)
+        self.assertEqual(('failed', 'partial'), (data['phase'], data['recovery']['status']))
+        self.assertIn(key, data['recovery']['pending'])
+        self.assertEqual(b'swapped after the shape check', victim.read_bytes())  # 被换的备份字节原样保留，供核定
 
     def test_managed_directory_replaced_between_check_and_move_goes_back_whole(self):
         before_tree, failed, rel = self.tree_failure()

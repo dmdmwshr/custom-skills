@@ -1658,7 +1658,8 @@ def check_recoverable(root, transaction, record):
             raise ValueError('发现配套成果事务之外的新改动，停止恢复：' + rel)
     for rel, sha in before.items():
         copy_path = Path(transaction) / 'before' / rel
-        if not copy_path.is_file() or fm.digest(copy_path) != sha:
+        fm.check_backup_path(Path(transaction) / 'before', copy_path)  # 先逐级判形态，再摘要
+        if fm.digest(copy_path) != sha:
             raise ValueError('配套成果恢复备份损坏：' + rel)
 
 
@@ -1673,7 +1674,7 @@ def restore(root, transaction, record, evidence, observed=None, taken=None, done
         if observed.get(rel) != before.get(rel):
             fm.take_file(root, rel, observed.get(rel), Path(evidence), taken)
             if rel in before:
-                fm.put_file(root, rel, Path(transaction) / 'before' / rel, Path(evidence))
+                fm.put_file(root, rel, Path(transaction) / 'before' / rel, Path(evidence), before[rel], Path(transaction) / 'before')
         done.append(rel)
     if (before or after) and scan_live(root, set(before) | set(after)) != before:
         raise ValueError('配套成果恢复后验证失败，保留现场')

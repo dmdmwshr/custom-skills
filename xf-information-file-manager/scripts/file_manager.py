@@ -74,13 +74,13 @@ def safe(root, rel):
     if rel.startswith('/') or '..' in parts or '.' in parts:
         raise ValueError('路径越界：' + rel)
     p = root.joinpath(*parts)
+    cursor = root
+    for part in parts:  # 先逐级 lstat 判链接/重解析点，再做路径解析：解析不会穿过链接去读目标
+        cursor /= part
+        if shape(cursor) == 'link' or cursor.is_symlink() or (hasattr(cursor, 'is_junction') and cursor.is_junction()):
+            raise ValueError('拒绝重解析点：' + rel)
     if not p.resolve().is_relative_to(root.resolve()):
         raise ValueError('路径越界：' + rel)
-    cursor = root
-    for part in parts:
-        cursor /= part
-        if cursor.is_symlink() or (hasattr(cursor, 'is_junction') and cursor.is_junction()):
-            raise ValueError('拒绝重解析点：' + rel)
     return p
 
 
@@ -739,7 +739,7 @@ def preflight_recover(root, transaction, record, tolerate_absent=()):
     after = record.get('records_after')
     legacy = None
     saved = transaction / '版本台账.json'
-    if after is None and saved.is_file():
+    if after is None and shape(saved) == 'file':
         legacy = digest(saved)  # 旧事务无后值：仅在完整成功保存过版本台账时能证明台账归属
     bad, records = [], {}
     for rel, before in record['records'].items():
@@ -838,7 +838,26 @@ def take_tree(root, prefix, expected, evidence, taken):
     taken.append(prefix)
 
 
-def put_file(root, rel, source, evidence):
+def check_backup_path(base, path, kind='file'):
+    """Judge every level from the trusted base down to path with lstat before anything is opened, listed,
+    digested or copied. Links, junctions and other reparse points are never followed."""
+    base, path = Path(base), Path(path)
+    if shape(base) != 'dir':
+        raise ValueError('事务备份根不是普通目录（' + shape(base) + '），未读取、未移动任何对象：' + base.name)
+    current, parts = base, path.relative_to(base).parts
+    if not parts or '..' in parts or '.' in parts:
+        raise ValueError('事务备份路径不规范，未读取、未移动任何对象：' + str(path))
+    for index, part in enumerate(parts):
+        current = current / part
+        want = kind if index == len(parts) - 1 else 'dir'
+        found = shape(current)
+        if found != want:
+            raise ValueError('事务备份路径形态不符（' + found + '，应为' + want + '），未读取、未移动任何对象，不跟随链接：'
+                             + '/'.join(parts[:index + 1]))
+    return path
+
+
+def put_file(root, rel, source, evidence, expected=None, base=None):
     """Write back without overwriting an object that appeared in the gap."""
     target = safe(root, rel)
     parent = target.parent
@@ -851,7 +870,12 @@ def put_file(root, rel, source, evidence):
         raise ValueError('恢复写回位置出现了新对象，拒绝覆盖，新对象保持原位：' + rel)
     temp = evidence / '.写回暂存' / (hashlib.sha256(rel.encode('utf-8')).hexdigest()[:16])
     temp.parent.mkdir(parents=True, exist_ok=True)
+    if base is not None:
+        check_backup_path(base, source)  # 消费快照前逐级重核形态
     shutil.copy2(source, temp)
+    if expected and digest(temp) != expected:
+        temp.unlink()
+        raise ValueError('事务备份内容在读取时与登记摘要不符，未写回，现场保持原位：' + rel)
     try:
         os.link(temp, target)
     except FileExistsError:
@@ -888,7 +912,7 @@ def restore_tree(source, root, evidence, relocations=None, written=None, pending
             if shape(target) != 'dir':
                 raise ValueError('经管目录写回后位置不是普通目录，停止，现有对象保持原位：' + dest)
         else:
-            put_file(root, dest, p, evidence)
+            put_file(root, dest, p, evidence, None, source)
             written.append(dest)
             if pending is not None and dest in pending:
                 pending.remove(dest)
@@ -898,12 +922,18 @@ def recover(root, rel):
     transaction = safe(root, rel)
     if not transaction.is_relative_to(safe(root, MGMT + '/事务')):
         raise ValueError('不是本业务事务目录')
+    if shape(transaction) != 'dir':
+        raise ValueError('事务目录不是普通目录，未读取任何对象')
+    check_backup_path(transaction, transaction / 'transaction.json')
     record = load(transaction / 'transaction.json')
     if record['phase'] != 'failed' or record.get('failed_phase') != 'applying':
         raise ValueError('仅支持恢复已进入写入阶段的失败事务')
     if protected(root, True) != record['protected_files']:
         raise ValueError('固定目录已变化，停止恢复并核对')
-    if scan_snapshot(transaction / 'before', record.get('snapshot_relocations'), True) != record['before']:
+    backup_root = transaction / 'before'
+    if shape(backup_root) != 'dir':
+        raise ValueError('事务备份目录不是普通目录（' + shape(backup_root) + '），备份损坏，未移动任何对象')
+    if scan_snapshot(backup_root, record.get('snapshot_relocations'), True) != record['before']:
         raise ValueError('备份损坏，停止恢复')
     current = scan(root, MANAGED, True)
     for p, h in current.items():
@@ -914,8 +944,14 @@ def recover(root, rel):
         if path.exists() and digest(path) not in (record.get('book_before', {}).get(rel), record.get('book_after', {}).get(rel)):
             raise ValueError('发现PDF事务之外的新改动，停止恢复：' + rel)
     for rel, sha in record.get('book_before', {}).items():
-        if not (transaction / 'before' / rel).is_file() or digest(transaction / 'before' / rel) != sha:
+        check_backup_path(backup_root, backup_root / rel)
+        if digest(backup_root / rel) != sha:
             raise ValueError('PDF恢复备份损坏')
+    for rel, sha in record['records'].items():  # 台账、当前目录、待核实事项的备份来源：任何移动之前先逐级判形态并核摘要
+        if sha:
+            check_backup_path(backup_root, backup_root / rel)
+            if digest(backup_root / rel) != sha:
+                raise ValueError('记录恢复备份损坏，未移动任何对象：' + rel)
     import companions
     companions.check_recoverable(root, transaction, record)
     prior = record.get('recovery') or {}
@@ -943,13 +979,13 @@ def recover(root, rel):
             sha = record.get('book_before', {}).get(rel)
             if observed['book'][rel] != sha:
                 take_file(root, rel, observed['book'][rel], evidence, taken)
-                if sha: put_file(root, rel, transaction / 'before' / rel, evidence)
+                if sha: put_file(root, rel, transaction / 'before' / rel, evidence, sha, transaction / 'before')
             done.append(rel)
         companions.restore(root, transaction, record, evidence, observed['companions'], taken, done)
         for rel, sha in record['records'].items():
             if observed['records'][rel] != sha:
                 take_file(root, rel, observed['records'][rel], evidence, taken)
-                if sha: put_file(root, rel, transaction / 'before' / rel, evidence)
+                if sha: put_file(root, rel, transaction / 'before' / rel, evidence, sha, transaction / 'before')
             done.append(rel)
         note = record['version_note']
         take_file(root, note, observed['note'], evidence / '说明', taken)
