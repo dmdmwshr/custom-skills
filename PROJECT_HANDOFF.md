@@ -6,6 +6,7 @@
 - 变更：独立软件开发简版 Word 作为可选派生成果并入 `compilation_companions`（spec `standalone`、记录 `standalone`），随 prepare-companions、preview、apply、verify、recover 同批处理；无此字段的旧台账、未登记旧简版和旧调用不变。简版按候选 Excel 独立校验标题、顺序、每条文件名、缺项与多项、模板号/文号泄漏、备注列、单表和链接；登记后软件开发表受管内容变化而未同批提供新简版时拒绝，仅手工列变化沿用。新增只读漂移报告（登记/现物摘要、简版部件级差异索引、仅手工列变化、未登记旧版本）、锁文件对象与受阻命令报告、精确确认后再次漂移拦截，以及 `mirror-check`（同步副本延迟为待同步、未知内容为冲突）。
 - 测试：test_companions 由 22 项增至 32 项（含 subprocess 走正常命令入口，覆盖丢一条名称、锁、精确漂移、提交中途失败与恢复后重验、长名称与 60 节点、人工列只变、E 盘延迟回读）；全仓 54 项中 5 项为本机既有环境错误（缺 reportlab、WSL 文件名长度限制），与本次无关且改动前即存在。
 - 边界：只证明结构、名称与链接，不代表版式、分页或整册导出；未对正式业务目录、D/E 盘或已绑定业务任务做任何操作；该技能仅 Windows 受管渠道发布（platforms.json 未声明 WSL 安装），不装 WSL，不改客户端启用状态。独立验收由未参与实施的 Windows Codex 另办。
+- 发布与释放：代码提交 `afa72dd`，Windows 实机运行发现并修复测试路径分隔符问题的提交 `8767bb2`，均已推送并回读 origin/main；仅按 Windows 受管渠道（platforms.json 无 WSL 安装声明）精确发布 xf-information-file-manager：源/发布镜像/安装副本/Codex/Gemini 10 文件逐项 SHA-256 一致，启用开关未变（codex、gemini），新 Codex 进程 skills/list 唯一 enabled、errors 空（无模型回合），Windows 已安装副本 test_companions 32 项通过。库结构 31（Desktop 4.0.49）不在已核验 content_hash 结构内，按脚本保留旧值未写入，cc_switch_control verify 的 db_hash_match=false 如实保留，待 CC Switch 协调升级核验后处理。恢复点 C:\Users\12070\.cc-switch\skill-backups\20261215-032108-241-custom-skills-before-sync 与 20261215-032218-114-custom-skills-before-sync。本批占用已释放；独立验收由未参与的 Windows Codex 另办，证据目录见上。
 
 ## 2026-10-28 用户直接指令：飞书多维表格填报 Skill（FEISHU-CASE-20261028 v1 / B02）
 
