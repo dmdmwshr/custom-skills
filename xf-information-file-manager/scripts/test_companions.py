@@ -1,6 +1,7 @@
 """Registration, impact, drift, manual-value and recovery tests for live companion outputs."""
 import copy
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -918,7 +919,7 @@ class CompanionTests(unittest.TestCase):
         _, manifest = self.prepare(self.stand_spec(rows=changed, nodes=nodes))
         original = Path.rename; hits = []
         def flaky(self_path, target):
-            if str(self_path).endswith('stage/' + cp.standalone_rel()):
+            if str(self_path).replace('\\', '/').endswith('stage/' + cp.standalone_rel()):
                 hits.append(str(self_path)); raise OSError('injected failure on the second managed Word')
             return original(self_path, target)
         with patch.object(Path, 'rename', flaky):
@@ -954,8 +955,9 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(before, self.snapshot())
 
     def cli(self, *args, ok=True):
-        run = subprocess.run([sys.executable, str(Path(fm.__file__)), '--root', str(self.root), *map(str, args)],
-                             capture_output=True, text=True, encoding='utf-8', env={'PYTHONUTF8': '1', 'PATH': ''})
+        run = subprocess.run([sys.executable, '-B', str(Path(fm.__file__)), '--root', str(self.root), *map(str, args)],
+                             capture_output=True, text=True, encoding='utf-8',
+                             env=dict(os.environ, PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1'))
         self.assertEqual(ok, run.returncode == 0, run.stderr or run.stdout)
         return json.loads(run.stdout) if ok else run.stderr
 
