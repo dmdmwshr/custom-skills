@@ -23,6 +23,7 @@ PROFILE = 'it-guidelines-companions-20261207-v1'
 WORD_NAME = '网络安全和信息化工作文件汇编（含附件和流程表，目录跳转版）.docx'
 SHEET_NAME = '信息化项目建设流程表格（材料及依据索引版）.xlsx'
 TEMPLATE_DIR = '文件模板'
+STANDALONE_NAME = '信息化项目建设流程表（软件开发）.docx'
 CODE = re.compile(r'(?<![A-Za-z0-9/])T\d{3}(?![0-9])')
 FILE_CODE = re.compile(r'^(T\d{3})[_\-、 ]')
 SOURCE_CODE = re.compile(r'(?<![A-Za-z0-9/])F\d{3}(?![0-9])')
@@ -56,6 +57,10 @@ def sheet_rel():
 
 def template_root():
     return _fm().LIVE + '/' + TEMPLATE_DIR
+
+
+def standalone_rel():
+    return _fm().LIVE + '/' + STANDALONE_NAME
 
 
 # ---------------------------------------------------------------- basis / impact
@@ -98,6 +103,7 @@ def target_index(manifest, template_files=()):
         index[pdf['path']] = {'kind': 'pdf'}
     index[word_rel()] = {'kind': 'word'}
     index[sheet_rel()] = {'kind': 'sheet'}
+    index[standalone_rel()] = {'kind': 'standalone'}
     for rel in template_files:
         index[rel] = {'kind': 'template'}
     return index
@@ -604,21 +610,210 @@ def validate_word(info, coverage, sections, manifest, layout):
     return normalized, file_links, web
 
 
+# ---------------------------------------------------------------- standalone Word (optional derived output)
+
+STANDALONE_FORBIDDEN = re.compile(r'(?<![A-Za-z0-9])[TF]\d{3}(?![0-9])|[〔〕]')
+
+
+def standalone_config(spec, previous=None):
+    """Normalise the optional standalone-Word config; a registered one is reused as is."""
+    if not spec or not spec.get('source'):
+        if previous:
+            return copy.deepcopy(previous['config'])
+        raise ValueError('首次登记独立简版Word必须提供候选source')
+    for key in ('sheet', 'first_row', 'order_column', 'title_column', 'material_column'):
+        if spec.get(key) in (None, ''):
+            raise ValueError('独立简版Word配置缺少' + key)
+    config = {'sheet': spec['sheet'], 'first_row': int(spec['first_row']), 'order_column': spec['order_column'],
+              'title_column': spec['title_column'], 'material_column': spec['material_column'],
+              'name_cut': spec.get('name_cut', '〔'),
+              'columns': copy.deepcopy(spec.get('columns') or {spec['order_column']: 0, spec['title_column']: 1}),
+              'forbid_headers': list(spec.get('forbid_headers') or ['备注'])}
+    if previous and previous['config'] != config:
+        raise ValueError('改变独立简版Word取数规则须先停用并说明，不得随候选静默更改')
+    return config
+
+
+def _cell_lines(tc):
+    lines = []
+    for paragraph in tc.iter(W + 'p'):
+        current = ''
+        for e in paragraph.iter():
+            if e.tag == W + 't':
+                current += e.text or ''
+            elif e.tag == W + 'br':
+                lines.append(current); current = ''
+        lines.append(current)
+    return [x.strip() for x in lines if x.strip()]
+
+
+def read_standalone(path):
+    try:
+        z = zipfile.ZipFile(path)
+    except zipfile.BadZipFile as exc:
+        raise ValueError('独立简版Word不是有效的docx：' + str(path)) from exc
+    with z:
+        if 'word/document.xml' not in z.namelist():
+            raise ValueError('独立简版Word缺少正文：' + str(path))
+        root = ET.fromstring(z.read('word/document.xml'))
+    body = root.find(W + 'body')
+    tables = body.findall(W + 'tbl') if body is not None else []
+    rows = [[_cell_lines(tc) for tc in tr.findall(W + 'tc')] for t in tables[:1] for tr in t.findall(W + 'tr')]
+    return {'tables': len(tables), 'rows': rows}
+
+
+def docx_parts(path):
+    """Per-part content digests: a read-only index of what differs between two saves of one document."""
+    with zipfile.ZipFile(path) as z:
+        return {n: hashlib.sha256(z.read(n)).hexdigest() for n in sorted(z.namelist()) if not n.endswith('/')}
+
+
+def part_diff(path, registered):
+    try:
+        now = docx_parts(path)
+    except (zipfile.BadZipFile, OSError):
+        return None
+    return sorted(n for n in set(now) | set(registered or {}) if now.get(n) != (registered or {}).get(n))
+
+
+def expected_nodes(book, config):
+    """Nodes, order, titles and material file names derived from the process sheet itself."""
+    sheet = book['sheets'].get(config['sheet'])
+    if sheet is None:
+        raise ValueError('独立简版Word取数工作表不存在：' + config['sheet'])
+    cells, cut = sheet['cells'], config.get('name_cut')
+    nodes = []
+    for r in sorted({_row(ref) for ref in cells if _row(ref) >= config['first_row']}):
+        title = cells.get(config['title_column'] + str(r), '').strip()
+        if not title:
+            continue
+        names = []
+        for line in cells.get(config['material_column'] + str(r), '').split('\n'):
+            line = line.strip()
+            if not line:
+                continue
+            name = line.split(cut)[0].strip() if cut else line
+            if not name:
+                raise ValueError('材料行缺少文件名：' + config['sheet'] + '!' + config['material_column'] + str(r))
+            names.append(name)
+        if not names:
+            raise ValueError('流程节点缺少应备材料：' + config['sheet'] + '!' + config['material_column'] + str(r))
+        nodes.append({'row': r, 'order': cells.get(config['order_column'] + str(r), '').strip(), 'title': title,
+                      'names': names,
+                      'cols': {c: cells.get(c + str(r), '').replace('\n', '').strip() for c in config['columns']}})
+    if not nodes:
+        raise ValueError('独立简版Word取数工作表没有流程节点：' + config['sheet'])
+    return nodes
+
+
+def validate_standalone(path, nodes, config, layout):
+    """Independent check: title, order, per-node file names, missing items, links; no generator involved."""
+    info = read_standalone(path)
+    if info['tables'] != 1:
+        raise ValueError('独立简版Word须恰有一张流程表，实际' + str(info['tables']) + '张')
+    rows = info['rows']
+    width = max(list(config['columns'].values()) + [1]) + 2
+    if not rows or any(len(r) < width for r in rows):
+        raise ValueError('独立简版Word表格列数不足，应含' + str(width) + '列及末列应备文件')
+    problems = []
+    header = ''.join(''.join(c) for c in rows[0])
+    for forbidden in config.get('forbid_headers') or []:
+        if forbidden in header:
+            problems.append('简版表头不得含「' + forbidden + '」列')
+    body = rows[1:]
+    word_keys = [(''.join(r[config['columns'].get(config['order_column'], 0)]),
+                  ''.join(r[config['columns'].get(config['title_column'], 1)])) for r in body]
+    exp_keys = [(n['order'], n['title']) for n in nodes]
+    missing = [k for k in exp_keys if k not in word_keys]; extra = [k for k in word_keys if k not in exp_keys]
+    if missing:
+        problems.append('缺少节点：' + '、'.join(f'{a}「{b}」' for a, b in missing[:6]))
+    if extra:
+        problems.append('多出或标题不符的节点：' + '、'.join(f'{a}「{b}」' for a, b in extra[:6]))
+    if not missing and not extra and word_keys != exp_keys:
+        problems.append('节点顺序与流程表不一致')
+    if not missing and not extra and len(body) != len(nodes):
+        problems.append(f'节点行数{len(body)}与流程表{len(nodes)}不符（含重复行）')
+    total = 0
+    if word_keys == exp_keys and len(body) == len(nodes):
+        for node, row in zip(nodes, body):
+            names = row[-1]; total += len(node['names']); tag = f"{node['order']}「{node['title']}」"
+            for col, index in config['columns'].items():
+                if ''.join(row[index]) != node['cols'][col]:
+                    problems.append(f'{tag}第{index + 1}列与流程表{col}列不一致')
+            lost = list(node['names']); extras = []
+            for name in names:
+                if name in lost:
+                    lost.remove(name)
+                else:
+                    extras.append(name)
+            if lost:
+                problems.append(f'{tag}缺少文件名：' + '、'.join(lost))
+            if extras:
+                problems.append(f'{tag}多出文件名：' + '、'.join(extras))
+            if not lost and not extras and names != node['names']:
+                problems.append(f'{tag}文件名顺序与流程表不一致')
+            for name in names:
+                if STANDALONE_FORBIDDEN.search(name):
+                    problems.append(f'{tag}文件名含模板号、文号或说明符号：' + name)
+    docx = read_docx(path)
+    for name in docx['anchors'] + docx['refs']:
+        if name and name not in docx['bookmarks']:
+            problems.append('内部链接指向不存在的书签：' + name)
+    for target in docx['files']:
+        try:
+            _check_file_link(target, layout, '独立简版Word')
+        except ValueError as exc:
+            problems.append(str(exc))
+    if problems:
+        raise ValueError('独立简版Word校验未通过（共' + str(len(problems)) + '项）：' + '；'.join(problems[:10]))
+    return {'nodes': len(nodes), 'names': total, 'columns': len(rows[0]),
+            'file_links': len(docx['files']), 'internal_links': len(docx['anchors'])}
+
+
 # ---------------------------------------------------------------- live scope
 
-def check_locks(root):
+def _lock_labels(root, record):
     fm = _fm()
+    labels = {WORD_NAME: '完整Word', SHEET_NAME: '流程表', STANDALONE_NAME: '独立简版Word'}
+    folder = fm.safe(root, template_root())
+    if folder.is_dir():
+        for p in folder.iterdir():
+            if p.is_file() and not p.name.startswith('~$'):
+                labels.setdefault(p.name, '编号模板')
+    return labels
+
+
+def lock_report(root, record=None):
+    """Every Office owner file with the object it most likely holds and what it blocks."""
+    fm = _fm(); labels = _lock_labels(root, record); found = []
     for rel in (fm.LIVE, template_root()):
         folder = fm.safe(root, rel)
-        if folder.is_dir():
-            for p in folder.iterdir():
-                if p.is_file():
-                    fm.reject_office_owner_file(p)
+        if not folder.is_dir():
+            continue
+        for p in sorted(folder.iterdir()):
+            if p.is_file() and p.name.startswith('~$') and p.suffix.lower() in fm.OFFICE_SUFFIXES:
+                body = p.name[2:]
+                target = next((n for n in labels if n.endswith(body)), None)
+                found.append({'lock': rel + '/' + p.name, 'object': (rel + '/' + target) if target else None,
+                              'role': labels.get(target, '实时目录内其他Office文件')})
+    return found
 
 
-def scan_live(root):
+def check_locks(root, record=None):
+    locks = lock_report(root, record)
+    if locks:
+        listed = '；'.join(f"{x['lock']}（疑似占用{x['role']}" + (f"：{x['object']}" if x['object'] else '') + '）'
+                          for x in locks)
+        raise ValueError('检测到 Office 临时锁文件，请保存并关闭对应文档后重试，不删锁、不绕过；位置 ' + listed
+                         + '。受阻命令：prepare-companions、preview、verify、apply；候选加工可继续在业务根之外完成，'
+                         '正式提交前再次复查。锁消失后若对象摘要已变，须按漂移报告以accept_drift精确确认再继续')
+
+
+def scan_live(root, scope=()):
+    """Registered-scope companion files; the optional standalone Word is only scanned when in ``scope``."""
     fm = _fm(); found = {}
-    for rel in (word_rel(), sheet_rel()):
+    wanted = [word_rel(), sheet_rel()] + ([standalone_rel()] if standalone_rel() in set(scope) else [])
+    for rel in wanted:
         p = fm.safe(root, rel)
         if p.exists():
             if not p.is_file():
@@ -643,6 +838,7 @@ def inventory(root, ledger=None):
     present = {rel: fm.safe(root, rel).is_file() for rel in (word_rel(), sheet_rel())}
     folder = fm.safe(root, template_root())
     names = sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+    standalone_present = fm.safe(root, standalone_rel()).is_file()
     if not enabled and not record and not any(present.values()) and not folder.exists():
         return None
     result = {'enabled': enabled, 'registered': bool(record), 'word': present[word_rel()],
@@ -650,7 +846,10 @@ def inventory(root, ledger=None):
               'template_files': len(names),
               'numbered_templates': sorted({m.group(1) for n in names for m in [FILE_CODE.match(n)] if m}),
               'locks': [n for n in names if n.startswith('~$')]}
+    if standalone_present or (record or {}).get('standalone'):
+        result['standalone'] = {'present': standalone_present, 'registered': bool((record or {}).get('standalone'))}
     if record:
+        result['drift'] = drift_report(root, record)
         registered = {i['code']: i['file'] if 'file' in i else posixpath.basename(i['path'])
                       for i in record['templates']['items']}
         files = {posixpath.basename(i['path']) for i in record['templates']['items']}
@@ -661,6 +860,83 @@ def inventory(root, ledger=None):
             missing_outputs=[posixpath.basename(r) for r, ok in present.items() if not ok],
             source_codes=len(((record['sheet'].get('source_index') or {}).get('codes') or {})))
     return result
+
+
+def _roles(record):
+    roles = {record['word']['path']: '完整Word', record['sheet']['path']: '流程表'}
+    if record.get('standalone'):
+        roles[record['standalone']['path']] = '独立简版Word'
+    for item in record['templates']['items']:
+        roles[item['path']] = '编号模板'
+    return roles
+
+
+def drift_report(root, record):
+    """Read-only: registered vs live digests per object, with part-level index for the standalone Word."""
+    fm = _fm(); roles = _roles(record); registered = record_files(record); out = []
+    for rel, sha in registered.items():
+        path = fm.safe(root, rel)
+        if not path.is_file():
+            out.append({'path': rel, 'role': roles[rel], 'state': '缺失', 'registered_sha256': sha, 'live_sha256': None})
+            continue
+        live = fm.digest(path)
+        if live == sha:
+            continue
+        item = {'path': rel, 'role': roles[rel], 'state': '被修改', 'registered_sha256': sha, 'live_sha256': live}
+        if rel == (record.get('standalone') or {}).get('path'):
+            item['changed_parts'] = part_diff(path, record['standalone'].get('parts'))
+        if rel == record['sheet']['path']:
+            try:
+                same = managed_digest(read_xlsx(path), record['sheet']['config'].get('manual_columns')) \
+                    == record['sheet']['managed_sha256']
+                item['state'] = '仅手工列变化（受管内容未变）' if same else '受管内容被修改'
+            except (ValueError, KeyError, OSError):
+                item['state'] = '无法解析'
+        out.append(item)
+    folder = fm.safe(root, template_root())
+    if folder.is_dir():
+        for p in sorted(folder.iterdir()):
+            rel = template_root() + '/' + p.name
+            if p.is_file() and rel not in registered and not p.name.startswith('~$'):
+                out.append({'path': rel, 'role': '编号模板', 'state': '出现未登记文件', 'registered_sha256': None,
+                            'live_sha256': fm.digest(p)})
+    legacy = fm.safe(root, standalone_rel())
+    if not record.get('standalone') and legacy.is_file():
+        out.append({'path': standalone_rel(), 'role': '独立简版Word', 'state': '未登记旧版本（仅提示，不强制补登）',
+                    'registered_sha256': None, 'live_sha256': fm.digest(legacy)})
+    return out
+
+
+def mirror_check(root, mirror, ledger):
+    """Read-only comparison with the delayed sync mirror: lag is pending, an unknown digest is a conflict."""
+    fm = _fm(); mirror = Path(mirror)
+    record = ledger.get('compilation_companions')
+    if not record:
+        raise ValueError('台账未登记配套成果，无需核对同步副本')
+    previous = {}; prior_ledger = None
+    transaction = root / ledger['transaction'] / 'transaction.json'
+    if transaction.is_file():
+        data = fm.load(transaction)
+        previous = data.get('companions_before') or {}
+        prior_ledger = (data.get('records') or {}).get(fm.RECORDS[0])
+    wanted = dict(record_files(record)); wanted[fm.RECORDS[0]] = fm.digest(root / fm.RECORDS[0])
+    old = dict(previous); old[fm.RECORDS[0]] = prior_ledger
+    matched, pending, conflict = 0, [], []
+    for rel, sha in sorted(wanted.items()):
+        path = mirror.joinpath(*rel.split('/'))
+        if not path.is_file():
+            pending.append({'path': rel, 'reason': '同步副本尚无此文件'}); continue
+        live = fm.digest(path)
+        if live == sha:
+            matched += 1
+        elif old.get(rel) is not None and live == old[rel]:
+            pending.append({'path': rel, 'reason': '同步副本仍为上一版，等待同步'})
+        else:
+            conflict.append({'path': rel, 'mirror_sha256': live, 'expected_sha256': sha})
+    if conflict:
+        raise ValueError('同步副本出现既非新版也非上一版的内容，保留现场并核对冲突：'
+                         + '；'.join(c['path'] for c in conflict[:6]))
+    return {'complete': not pending, 'checked': len(wanted), 'matched': matched, 'pending': pending}
 
 
 def template_sources(item):
@@ -683,6 +959,8 @@ def record_files(record):
     if not record:
         return {}
     files = {record['word']['path']: record['word']['sha256'], record['sheet']['path']: record['sheet']['sha256']}
+    if record.get('standalone'):
+        files[record['standalone']['path']] = record['standalone']['sha256']
     for item in record['templates']['items']:
         files[item['path']] = item['sha256']
     return files
@@ -818,7 +1096,8 @@ def _drift(root, previous, live, accepted):
                                  'reason': entry['reason']})
             continue
         state = '缺失' if rel not in live else ('未登记同名文件' if rel not in registered else '被修改')
-        raise ValueError('正式配套成果' + state + '，须核对后以accept_drift确认：' + rel)
+        raise ValueError('正式配套成果' + state + '，须核对后以accept_drift确认（路径、sha256现物与原因缺一不可，确认后再变须重新确认）：'
+                         + rel + '；现物摘要 ' + str(live.get(rel))[:16] + '，登记摘要 ' + str(registered.get(rel))[:16])
     return accepted_out
 
 
@@ -831,7 +1110,9 @@ def prepare_record(root, manifest, old, spec):
     if (old or {}).get('compilation_companions_required') and not previous:
         raise ValueError('正式台账已启用配套成果但缺少登记，停止核对')
     check_locks(root)
-    live = scan_live(root)
+    st_spec = spec.get('standalone')
+    prev_st = (previous or {}).get('standalone')
+    live = scan_live(root, [standalone_rel()] if (st_spec or prev_st) else [])
     accepted = {}
     for entry in spec.get('accept_drift', []):
         fm.safe(root, entry['path']); accepted[entry['path']] = entry
@@ -939,6 +1220,43 @@ def prepare_record(root, manifest, old, spec):
             outside = sorted(n for n, d in per_sheet.items()
                              if n not in consumed and previous['sheet']['managed_sheets'].get(n) != d)
     word_managed = managed_digest(book, config.get('manual_columns'), consumed)
+    standalone, standalone_action, standalone_state = None, None, None
+    if st_spec or prev_st:
+        st_config = standalone_config(st_spec, prev_st)
+        st_managed = managed_digest(book, config.get('manual_columns'), [st_config['sheet']])
+        if st_spec and st_spec.get('source'):
+            st_path = _source_file(root, st_spec['source'], '独立简版Word')
+            if st_spec.get('built_from_sheet_sha256') != fm.digest(sheet_path):
+                raise ValueError('独立简版Word须基于最终流程表制作（built_from_sheet_sha256不一致）')
+        else:
+            if prev_st['sheet_managed_sha256'] != st_managed:
+                raise ValueError('软件开发节点、材料名称或链接的受管内容变化，独立简版Word须与Excel、完整Word同批重新制作（'
+                                 '在spec.standalone提供新候选）')
+            st_path = fm.safe(root, prev_st['path'])
+        st_summary = validate_standalone(st_path, expected_nodes(book, st_config), st_config, layout)
+        st_sha = fm.digest(st_path)
+        standalone_action = 'create' if not prev_st else (
+            'reuse' if prev_st['sha256'] == st_sha and live.get(standalone_rel()) == st_sha else 'update')
+        if standalone_action != 'reuse' and st_spec and st_spec.get('source'):
+            sources[standalone_rel()] = str(st_path)
+        standalone = {'path': standalone_rel(), 'sha256': st_sha, 'config': st_config, 'sheet_managed_sha256': st_managed,
+                      'built_from_sheet_sha256': (st_spec or {}).get('built_from_sheet_sha256')
+                      if standalone_action != 'reuse' else prev_st.get('built_from_sheet_sha256'),
+                      'parts': docx_parts(st_path), **st_summary}
+        standalone_state = {'registered': True, 'action': standalone_action, **st_summary}
+    else:
+        legacy = fm.safe(root, standalone_rel())
+        standalone_state = {'registered': False, 'legacy_unregistered_present': legacy.is_file(),
+                            'legacy_sha256': fm.digest(legacy) if legacy.is_file() else None,
+                            'note': '未登记，沿用历史行为；需要时随spec.standalone补登'}
+    effect['standalone'] = dict(
+        standalone_state, requested=bool(st_spec),
+        sheet=(standalone or {}).get('config', {}).get('sheet'),
+        rebuild_required=bool(prev_st and prev_st['sheet_managed_sha256'] != (standalone or {}).get('sheet_managed_sha256')))
+    old_refs = (previous or {}).get('sheet', {}).get('template_refs') or {}
+    effect['sheet_template_refs_changed'] = sorted(c for c in set(old_refs) | set(sheet_info['template_refs'])
+                                                   if old_refs.get(c) != sheet_info['template_refs'].get(c)) \
+        if previous else []
     info = read_docx(word_path)
     coverage, file_links, web = validate_word(info, coverage, sections, manifest, layout)
     word_sha = fm.digest(word_path)
@@ -970,11 +1288,15 @@ def prepare_record(root, manifest, old, spec):
         record['word']['sheets'] = consumed
     if source_index is not None:
         record['sheet']['source_index'] = source_index
+    if standalone is not None:
+        record['standalone'] = standalone
     actions = {'word': word_action, 'sheet': sheet_action, 'templates': template_action}
+    if standalone is not None:
+        actions['standalone'] = standalone_action
     if previous and _same(record, previous):
         record = copy.deepcopy(previous)
     return {'record': record, 'sources': sources, 'live_before': live, 'actions': actions, 'impact': effect,
-            'manual_edits': manual_edits,
+            'manual_edits': manual_edits, 'standalone_state': standalone_state,
             'word_scope': {'sheets': consumed, 'outside_sheet_changes': outside}}
 
 
@@ -999,7 +1321,8 @@ def prepare(root, manifest_path, spec_path):
             'sheet_template_refs': sum(len(v) for v in record['sheet']['template_refs'].values()),
             'sheet_source_links': len(record['sheet']['source_links']),
             'preserved_manual_values': record['sheet'].get('preserved_manual_values', 0),
-            'word_scope': candidate['word_scope'], 'new_files': sorted(candidate['sources'])}
+            'word_scope': candidate['word_scope'], 'standalone': candidate['standalone_state'],
+            'new_files': sorted(candidate['sources'])}
 
 
 # ---------------------------------------------------------------- transaction hooks
@@ -1023,18 +1346,22 @@ def transition(root, manifest, old=None):
             effect = impact(manifest, previous)
             raise ValueError('入编文书变化影响完整Word、流程表或模板，须先运行prepare-companions：'
                              + json.dumps(effect, ensure_ascii=False))
-        live = scan_live(root)
+        live = scan_live(root, record_files(previous))
         _drift(root, previous, live, {})
         verify_live(root, manifest, previous, live)
+        reuse = {'word': 'reuse', 'sheet': 'reuse', 'templates': 'reuse'}
+        if previous.get('standalone'):
+            reuse['standalone'] = 'reuse'
         return {'action': 'reuse', 'record': copy.deepcopy(previous), 'before': live, 'after': live, 'sources': {},
-                'actions': {'word': 'reuse', 'sheet': 'reuse', 'templates': 'reuse'}}
+                'actions': reuse}
     record = candidate['record']
     if record.get('profile') != PROFILE or record['documents_basis'] != total:
         raise ValueError('配套成果候选不是基于当前候选台账准备，须重新运行prepare-companions')
     check_locks(root)
-    live = scan_live(root)
+    live = scan_live(root, set(candidate['live_before']) | set(record_files(record)))
     if live != candidate['live_before']:
-        raise ValueError('准备候选后正式配套成果发生变化，须重新核对')
+        changed = sorted(r for r in set(live) | set(candidate['live_before']) if live.get(r) != candidate['live_before'].get(r))
+        raise ValueError('准备候选后正式配套成果发生变化（精确确认后再次漂移），须重新核对：' + '、'.join(changed[:6]))
     after = record_files(record)
     for rel, source in candidate['sources'].items():
         path = Path(source)
@@ -1095,7 +1422,7 @@ def check_recoverable(root, transaction, record):
     before, after = record.get('companions_before') or {}, record.get('companions_after') or {}
     if not before and not after:
         return
-    for rel, sha in scan_live(root).items():
+    for rel, sha in scan_live(root, set(before) | set(after)).items():
         if sha not in (before.get(rel), after.get(rel)):
             raise ValueError('发现配套成果事务之外的新改动，停止恢复：' + rel)
     for rel, sha in before.items():
@@ -1114,7 +1441,7 @@ def restore(root, transaction, record, evidence):
         if rel in before:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(Path(transaction) / 'before' / rel, target)
-    if (before or after) and scan_live(root) != before:
+    if (before or after) and scan_live(root, set(before) | set(after)) != before:
         raise ValueError('配套成果恢复后验证失败，保留现场')
 
 
@@ -1128,6 +1455,8 @@ def note_line(plan):
     retired = [r for r in record['templates']['retired'] if r.get('revision') == record['revision']]
     if retired:
         line += f"，停用{len(retired)}份"
+    if 'standalone' in actions:
+        line += f"；独立简版Word{words[actions['standalone']]}"
     return line + '。\n'
 
 
@@ -1150,6 +1479,9 @@ def verify_live(root, manifest, record, live):
         raise ValueError('正式流程表受管内容（含材料列或链接）被修改')
     info = read_docx(fm.safe(root, record['word']['path']))
     validate_word(info, record['word']['coverage'], record['word'].get('sections'), manifest, layout)
+    if record.get('standalone'):
+        st = record['standalone']
+        validate_standalone(fm.safe(root, st['path']), expected_nodes(book, st['config']), st['config'], layout)
     return manual
 
 
@@ -1164,17 +1496,21 @@ def verify(root, manifest):
     total, _ = basis(manifest)
     if record['documents_basis'] != total or record['word']['basis'] != total:
         raise ValueError('完整Word、流程表或模板落后于当前台账，须prepare-companions后提交')
-    check_locks(root)
-    live = scan_live(root); registered = record_files(record)
+    check_locks(root, record)
+    registered = record_files(record); live = scan_live(root, registered)
     for rel in sorted(set(live) | set(registered)):
         if live.get(rel) != registered.get(rel) and not (rel == record['sheet']['path'] and rel in live):
             state = '缺失' if rel not in live else ('出现未登记文件' if rel not in registered else '被修改')
-            raise ValueError('配套成果' + state + '：' + rel)
+            raise ValueError('配套成果' + state + '：' + rel + '；现物摘要 ' + str(live.get(rel))[:16]
+                             + '，登记摘要 ' + str(registered.get(rel))[:16])
     manual = verify_live(root, manifest, record, live)
     for item in record['templates']['items']:
         for source in template_sources(item):
             doc = next((d for d in manifest['documents'] if d['id'] == source['doc_id']), None)
             if doc is None or not any(m['sha256'] == source['member_sha256'] for m in doc['members']):
                 raise ValueError('模板登记来源不在台账中：' + item['code'] + ' ' + source['doc_id'])
-    return {'companions_verified': True, 'word_documents': len(record['word']['coverage']),
-            'templates': len(record['templates']['items']), 'sheet_manual_edits': manual}
+    result = {'companions_verified': True, 'word_documents': len(record['word']['coverage']),
+              'templates': len(record['templates']['items']), 'sheet_manual_edits': manual}
+    if record.get('standalone'):
+        result['standalone_verified'] = {'nodes': record['standalone']['nodes'], 'names': record['standalone']['names']}
+    return result

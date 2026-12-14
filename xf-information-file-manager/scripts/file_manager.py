@@ -73,7 +73,8 @@ def safe(root, rel):
 
 def reject_office_owner_file(path):
     if path.name.startswith('~$') and path.suffix.lower() in OFFICE_SUFFIXES:
-        raise ValueError('检测到 Office 临时锁文件，请保存并关闭对应文档后重试，位置 ' + str(path))
+        raise ValueError('检测到 Office 临时锁文件，请保存并关闭对应文档后重试，位置 ' + str(path)
+                         + '；受阻命令：prepare、preview、verify、apply，候选加工可在业务根外继续，不删锁、不绕过')
 
 
 def scan(root, prefixes):
@@ -565,7 +566,8 @@ def apply(root, manifest):
                     raise ValueError('执行前PDF被其他进程修改')
             if companion_plan:
                 companions.check_locks(root)
-                if companions.scan_live(root) != record['companions_before']:
+                if companions.scan_live(root, set(record['companions_before']) | set(record['companions_after'])) \
+                        != record['companions_before']:
                     raise ValueError('执行前完整Word、流程表或模板被其他进程修改')
             record['phase'] = 'applying'; save(transaction / 'transaction.json', record)
             for prefix in MANAGED:
@@ -688,6 +690,7 @@ def main():
     companion_parser.add_argument('--spec', required=True)
     sub.add_parser('impact').add_argument('--manifest', required=True)
     sub.add_parser('recover').add_argument('--transaction', required=True)
+    sub.add_parser('mirror-check').add_argument('--mirror', required=True)
     storage = sub.add_parser('migrate-storage')
     storage.add_argument('--transaction', required=True)
     storage.add_argument('--relocations', required=True)
@@ -704,6 +707,9 @@ def main():
         manifest = load(root / RECORDS[0]); result = check(root, manifest, manifest.get('protected_files'))
     elif args.command == 'recover':
         result = recover(root, args.transaction)
+    elif args.command == 'mirror-check':
+        import companions
+        result = companions.mirror_check(root, Path(args.mirror), load(root / RECORDS[0]))
     elif args.command == 'migrate-storage':
         result = migrate_storage(root, args.transaction, load(args.relocations))
     elif args.command == 'prepare-book':
@@ -738,6 +744,8 @@ def main():
                   'issues': out.get('issues', []), 'directory': directory(out),
                   'pdf': {'action': book_plan['action'], 'path': book_plan['record']['path']} if book_plan else None,
                   'companions': companion_view}
+        if (old or {}).get('compilation_companions'):
+            result['companions_drift'] = companions.drift_report(root, old['compilation_companions'])
     else:
         result = apply(root, load(args.manifest))
     print(json.dumps(result, ensure_ascii=False, indent=2))
