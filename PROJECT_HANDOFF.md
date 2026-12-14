@@ -7,6 +7,7 @@
 - 测试：test_companions 由 22 项增至 32 项（含 subprocess 走正常命令入口，覆盖丢一条名称、锁、精确漂移、提交中途失败与恢复后重验、长名称与 60 节点、人工列只变、E 盘延迟回读）；全仓 54 项中 5 项为本机既有环境错误（缺 reportlab、WSL 文件名长度限制），与本次无关且改动前即存在。
 - 边界：只证明结构、名称与链接，不代表版式、分页或整册导出；未对正式业务目录、D/E 盘或已绑定业务任务做任何操作；该技能仅 Windows 受管渠道发布（platforms.json 未声明 WSL 安装），不装 WSL，不改客户端启用状态。独立验收由未参与实施的 Windows Codex 另办。
 - 发布与释放：代码提交 `afa72dd`，Windows 实机运行发现并修复测试路径分隔符问题的提交 `8767bb2`，均已推送并回读 origin/main；仅按 Windows 受管渠道（platforms.json 无 WSL 安装声明）精确发布 xf-information-file-manager：源/发布镜像/安装副本/Codex/Gemini 10 文件逐项 SHA-256 一致，启用开关未变（codex、gemini），新 Codex 进程 skills/list 唯一 enabled、errors 空（无模型回合），Windows 已安装副本 test_companions 32 项通过。库结构 31（Desktop 4.0.49）不在已核验 content_hash 结构内，按脚本保留旧值未写入，cc_switch_control verify 的 db_hash_match=false 如实保留，待 CC Switch 协调升级核验后处理。恢复点 C:\Users\12070\.cc-switch\skill-backups\20261215-032108-241-custom-skills-before-sync 与 20261215-032218-114-custom-skills-before-sync。本批占用已释放；独立验收由未参与的 Windows Codex 另办，证据目录见上。
+- 独验返工（task_eecec5349873，2026-12-15）：独验报告 5 项失败已修——晚期失败恢复先预检再搬动（records_after 后值证据、旧事务保守兼容、预检后变化即停）、人工列按登记快照、七列表头/格式精确合同（自定义须授权）、链接片段与外部材料绑定、preview 明示历史锁。test_companions 41 项（WSL 与 Windows 已安装副本均通过）；全仓 63 项仅余 5 个既有环境错误。提交 `c8877d3` 已推送并经 CC Switch 受管发布（备份 `skill-backups\20261215-034120-355-custom-skills-before-sync`，四处 10/10 摘要一致，新进程发现 enabled、errors=[]）。CC Switch schema 31 摘要未验（db_hash_match=false）与旧 Pillow 仅作影响核对，未处理。限制与证据见仓外 `技能续办\独验返工\返工实施报告.md`；由原独验员增量复测。
 
 ## 2026-10-28 用户直接指令：飞书多维表格填报 Skill（FEISHU-CASE-20261028 v1 / B02）
 
