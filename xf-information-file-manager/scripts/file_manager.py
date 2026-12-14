@@ -90,30 +90,62 @@ def reject_office_owner_file(path):
                          + '；受阻命令：prepare、preview、verify、apply，候选加工可在业务根外继续，不删锁、不绕过')
 
 
-def scan(root, prefixes):
+def walk_entries(root, folder):
+    """Recovery-only traversal: the shape of every entry is judged with lstat before anything below it is opened,
+    so a junction, other reparse point, symlink or special object is refused in place and its target is never
+    listed or read. Returns (path, is_dir) sorted like the Path-wise order of the old rglob scan."""
+    found, stack = [], [Path(folder)]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as entries:
+            names = [entry.path for entry in entries]
+        for name in names:
+            kind = shape(name)
+            where = Path(name).relative_to(root).as_posix()
+            if kind == 'dir':
+                found.append((Path(name), True)); stack.append(Path(name))
+            elif kind == 'file':
+                found.append((Path(name), False))
+            else:
+                raise ValueError('经管目录内含不支持的对象（' + kind + '：链接、联接等重解析点或特殊对象），在打开前拒绝，'
+                                 '未移动任何对象、不读取其目标，受管位置：' + where)
+    return sorted(found, key=lambda item: item[0])
+
+
+def scan(root, prefixes, strict=False):
+    """Digest every file below the prefixes. strict (recovery): judge each entry's shape before descending."""
     files = {}
     for prefix in prefixes:
         folder = safe(root, prefix)
-        if not folder.exists():
-            continue
-        for p in sorted(folder.rglob('*')):
+        if strict:
+            kind = shape(folder)
+            if kind == 'missing':
+                continue
+            if kind != 'dir':
+                raise ValueError('受管位置被不明对象占用（' + kind + '），未移动任何对象，该对象保持原位，须人工核定：' + prefix)
+            walked = walk_entries(root, folder)
+        else:
+            if not folder.exists():
+                continue
+            walked = [(p, p.is_dir()) for p in sorted(folder.rglob('*'))]
+        for p, is_dir in walked:
             rel = p.relative_to(root).as_posix()
             safe(root, rel)
-            if p.is_file():
+            if not is_dir and p.is_file():
                 reject_office_owner_file(p)
                 files[rel] = digest(p)
     return files
 
 
-def protected(root):
+def protected(root, strict=False):
     paths = []
     collection = safe(root, COLLECTION)
     if collection.exists():
         paths += [p.relative_to(root).as_posix() for p in collection.iterdir()
-                  if p.is_dir() and p.name != '0、文件汇编实时更新版本']
+                  if (shape(p) in ('dir', 'link') if strict else p.is_dir()) and p.name != '0、文件汇编实时更新版本']
     paths += [p.relative_to(root).as_posix() for p in root.iterdir()
-              if p.is_dir() and p.name.startswith('9、')]
-    return scan(root, paths)
+              if (shape(p) in ('dir', 'link') if strict else p.is_dir()) and p.name.startswith('9、')]
+    return scan(root, paths, strict)
 
 
 def verify_protected_history(root, recorded, current, relocations=None):
@@ -388,10 +420,10 @@ def copy_snapshot(source, target, relocations=None):
                 shutil.copy2(p, destination)
 
 
-def scan_snapshot(snapshot, relocations=None):
+def scan_snapshot(snapshot, relocations=None, strict=False):
     reverse = {new: old for old, new in (relocations or {}).items()}
     logical = {}
-    for physical, sha in scan(snapshot, MANAGED).items():
+    for physical, sha in scan(snapshot, MANAGED, strict).items():
         rel = relocated(physical, reverse)
         if rel in logical:
             raise ValueError('备份逻辑路径重复：' + rel)
@@ -735,7 +767,7 @@ def preflight_recover(root, transaction, record, tolerate_absent=()):
 def observe(root, record):
     import companions
     observed = {'records': {rel: _present(root, rel) for rel in record['records']},
-                'note': _present(root, record['version_note']), 'managed': scan(root, MANAGED),
+                'note': _present(root, record['version_note']), 'managed': scan(root, MANAGED, True),
                 'shapes': prefix_shapes(root),
                 'book': {rel: _present(root, rel) for rel in set(record.get('book_before', {})) | set(record.get('book_after', {}))}}
     scope = set(record.get('companions_before') or {}) | set(record.get('companions_after') or {})
@@ -796,7 +828,7 @@ def take_tree(root, prefix, expected, evidence, taken):
         os.rename(src, hold)
     except FileNotFoundError:
         raise ValueError('恢复途中经管目录消失，停止恢复：' + prefix) from None
-    if shape(hold) != 'dir' or tree_anomalies(hold) or scan(evidence, [prefix]) != expected:
+    if shape(hold) != 'dir' or tree_anomalies(hold) or scan(evidence, [prefix], True) != expected:
         try:
             if shape(src) != 'missing': raise FileExistsError
             os.rename(hold, src); where = '已原样驻回原位置'
@@ -841,9 +873,9 @@ def restore_tree(source, root, evidence, relocations=None, written=None, pending
     entries = []
     for prefix in MANAGED:
         folder = safe(source, prefix)
-        for p in [folder] + sorted(folder.rglob('*')):
+        for p in [folder] + [item for item, _ in walk_entries(source, folder)]:
             rel = p.relative_to(source).as_posix(); safe(source, rel)
-            entries.append((p, relocated(rel, relocations), p.is_dir()))
+            entries.append((p, relocated(rel, relocations), shape(p) == 'dir'))
     written = [] if written is None else written
     if pending is not None:
         pending[:] = [dest for _, dest, is_dir in entries if not is_dir]
@@ -869,11 +901,11 @@ def recover(root, rel):
     record = load(transaction / 'transaction.json')
     if record['phase'] != 'failed' or record.get('failed_phase') != 'applying':
         raise ValueError('仅支持恢复已进入写入阶段的失败事务')
-    if protected(root) != record['protected_files']:
+    if protected(root, True) != record['protected_files']:
         raise ValueError('固定目录已变化，停止恢复并核对')
-    if scan_snapshot(transaction / 'before', record.get('snapshot_relocations')) != record['before']:
+    if scan_snapshot(transaction / 'before', record.get('snapshot_relocations'), True) != record['before']:
         raise ValueError('备份损坏，停止恢复')
-    current = scan(root, MANAGED)
+    current = scan(root, MANAGED, True)
     for p, h in current.items():
         if h not in (record['before'].get(p), record['after'].get(p)):
             raise ValueError('发现事务之外的新改动，停止恢复：' + p)
@@ -922,7 +954,7 @@ def recover(root, rel):
         note = record['version_note']
         take_file(root, note, observed['note'], evidence / '说明', taken)
         done.append(note)
-        if scan(root, MANAGED) != record['before'] or record_snapshot(root) != record['records']:
+        if scan(root, MANAGED, True) != record['before'] or record_snapshot(root) != record['records']:
             raise ValueError('恢复后验证失败，保留现场')
         bad_shape = {k: v for k, v in prefix_shapes(root).items() if v not in ('dir', 'missing')}
         if bad_shape:

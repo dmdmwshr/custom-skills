@@ -1656,6 +1656,74 @@ class CompanionTests(unittest.TestCase):
                 found[p.relative_to(self.root).as_posix()] = fm.digest(p) if fm.shape(p) == 'file' else fm.shape(p)
         return found
 
+    # ---- 第五次定点修订：先判形态再下钻，不枚举联接目标 ----
+    PROBE = ('import builtins\nlog=open(%(log)r,"a",encoding="utf-8")\ntarget=os.path.normcase(os.path.abspath(%(target)r))\n'
+             'def hit(p,name):\n    try:\n        q=os.path.normcase(os.path.abspath(os.fspath(p)))\n    except Exception:\n        return False\n'
+             '    if name=="stat" and q==target:\n        return False  # 链接路径自身的元数据（路径解析），不是枚举或读取目标内容\n'
+             '    return q==target or q.startswith(target+os.sep)\n'
+             'def wrap(name,mod):\n    real=getattr(mod,name)\n    def w(p=".",*a,**k):\n        if isinstance(p,(str,bytes,os.PathLike)) and hit(p,name):\n'
+             '            log.write(name+" "+str(p)+"\\n"); log.flush()\n        return real(p,*a,**k)\n    setattr(mod,name,w)\n'
+             'for n in ("scandir","listdir","stat"):\n    wrap(n,os)\n'
+             'wrap("open",builtins)\nwrap("open",os)\n')
+
+    def make_link(self, place, target):
+        try:
+            os.symlink(target, place, target_is_directory=True)
+            return 'symlink'
+        except (OSError, NotImplementedError):
+            pass
+        if os.name == 'nt':
+            run = subprocess.run(['cmd', '/c', 'mklink', '/J', str(place), str(target)], capture_output=True)
+            if run.returncode == 0:
+                return 'junction'
+        return None
+
+    def test_links_at_any_depth_are_refused_before_the_target_is_listed_or_read(self):
+        cases = (('受管目录本身', ()), ('受管目录内第1层', ('a', 'link')), ('受管目录内第3层', ('a', 'b', 'c', 'link')))
+        for label, parts in cases:
+            for where in ('业务根内受管树外', '业务根外'):
+                with self.subTest(label=label, target=where):
+                    self.tearDown(); self.setUp()
+                    before_tree, failed, rel = self.tree_failure()
+                    target = (self.root / '链接目标') if where == '业务根内受管树外' else (self.base / '外部目标')
+                    target.mkdir(); (target / 'sentinel.txt').write_bytes(b'synthetic target file')
+                    (target / 'deep').mkdir(); (target / 'deep' / 'inner.txt').write_bytes(b'deeper synthetic file')
+                    prefix = self.root / fm.MANAGED[0]
+                    if parts:
+                        container = prefix.joinpath(*parts[:-1]); container.mkdir(parents=True, exist_ok=True)
+                        place = container / parts[-1]
+                    else:
+                        shutil.rmtree(prefix); place = prefix
+                    kind = self.make_link(place, target)
+                    if not kind:
+                        self.skipTest('本机无法构造链接或联接')
+                    log = self.base / 'probe.log'
+                    hook = self.PROBE % {'log': str(log), 'target': str(target)}
+                    snapshot = self.tree_no_follow()
+                    txn = (failed / 'transaction.json').read_bytes()
+                    evidence = sorted(p.name for p in failed.iterdir())
+                    code, _, err = self.faulty_cli(hook, rel)
+                    self.assertNotEqual(0, code)
+                    self.assertRegex(err, '未移动任何对象|拒绝重解析点|路径越界')
+                    self.assertEqual('', log.read_text(encoding='utf-8') if log.exists() else '')  # 零次枚举、零次读取目标
+                    self.assertEqual(snapshot, self.tree_no_follow())  # 两边字节与形态均不变
+                    self.assertEqual(b'synthetic target file', (target / 'sentinel.txt').read_bytes())
+                    self.assertEqual(txn, (failed / 'transaction.json').read_bytes())  # 事务与断点不变
+                    self.assertEqual(evidence, sorted(p.name for p in failed.iterdir()))  # 未生成证据目录
+                    self.assertEqual('failed', self.state(failed)['phase'])
+                    if parts and '未移动任何对象' in err:
+                        self.assertIn('link', err)  # 报出可定位的受管位置
+
+    def test_normal_multilevel_empty_and_missing_directories_still_recover(self):
+        deep = self.root / fm.MANAGED[0] / '甲' / '乙' / '丙'
+        deep.mkdir(parents=True)  # 多层空目录（只含目录，不新增文件，不改变台账）
+        before_tree, failed, rel = self.tree_failure()
+        self.assertGreater(len([p for p in before_tree if '/' in p]), 2)  # 原有多层文件目录
+        self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])
+        self.assertEqual(before_tree, fm.scan(self.root, fm.MANAGED, True))
+        self.assertEqual('dir', fm.shape(deep))  # 多层真实空目录保留
+        self.assertEqual(sorted(before_tree), sorted(fm.scan(self.root, fm.MANAGED)))  # 严格与普通扫描同序同键
+
     def test_managed_directory_replaced_between_check_and_move_goes_back_whole(self):
         before_tree, failed, rel = self.tree_failure()
         prefix = fm.MANAGED[0]

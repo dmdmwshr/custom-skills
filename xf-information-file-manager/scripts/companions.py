@@ -1018,9 +1018,14 @@ def scan_live(root, scope=()):
                 raise ValueError('配套成果位置不是文件：' + rel)
             found[rel] = fm.digest(p)
     folder = fm.safe(root, template_root())
-    if folder.exists():
+    kind = fm.shape(folder)
+    if kind not in ('missing', 'dir'):
+        raise ValueError('文件模板位置被不明对象占用（' + kind + '），不读取其目标：' + template_root())
+    if kind == 'dir':
         for p in sorted(folder.iterdir()):
             rel = template_root() + '/' + p.name; fm.safe(root, rel)
+            if fm.shape(p) in ('link', 'other'):
+                raise ValueError('文件模板目录含链接、联接或特殊对象，拒绝：' + rel)
             if not p.is_file():
                 raise ValueError('文件模板目录不得包含子目录：' + rel)
             fm.reject_office_owner_file(p)
