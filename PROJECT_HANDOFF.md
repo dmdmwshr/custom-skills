@@ -14,6 +14,11 @@
 - 第五次定点修订（task_b41d3c7819b4，2026-12-15）：只修第四次复验的受管目录内部联接先被枚举——recover 链路的 scan/protected/scan_snapshot 增 strict 参数并改用 walk_entries（os.scandir 逐项 lstat 判形态，真实目录才下钻，联接/符号链接/重解析点/特殊对象在打开前拒绝并报位置，不列目录、不读目标），observe、take_tree、写回快照遍历、文件模板目录同用；非恢复调用保持原遍历。提交 `55b861f` 已推送并经 CC Switch 受管仅发布本技能（备份 `20261215-043620-526-custom-skills-before-sync`，四处 10/10 一致，新进程发现 enabled、errors=[]）；Windows NTFS 联接（mklink /J）探针验证 6 组位置/目标组合零枚举零读取，Windows 源码与已安装副本 85 项 OK。限制与证据见仓外 `技能续办\第五次修订\第五次修订实施报告.md`，由原 Windows 独验员增量复验。
 - 第六次定点修订（task_30f93a2c45dc，2026-12-15）：只修第五次复验的旧模板快照联接被读取——recover 对事务目录、transaction.json、before 备份根下旧模板/配套成果/PDF/台账记录备份先用 check_backup_path 逐级 lstat 判形态（中间须目录、末级须文件，联接/符号链接/重解析点不跟随）再摘要或复制，所有备份来源在任何移动前先核形态与摘要，写回前再核并校验复制摘要；safe() 改为先判链接再 resolve。提交 `6ba074e` 已推送并经 CC Switch 受管仅发布本技能（备份 `20261215-044915-198-custom-skills-before-sync`，四处 10/10 一致，新进程发现 enabled、errors=[]）；Windows 源码与已安装副本 89 项 OK（1 项 Windows 文件符号链接 skip）。限制与证据见仓外 `技能续办\第六次修订\第六次修订实施报告.md`，由原 Windows 验收员独立复验。
 
+## 2026-12-14 信息化归档技能第七次修订（恢复对象的写回前校验）
+
+- 提交 354d3cff（基线 6ba074e）：recover 对经管快照文件在暂存处按事务清单摘要校验后才发布；所有备份来源预检记录文件标识，写回时同一句柄核对身份，摘要相同的另一物理文件、无文件标识平台均保守失败。
+- 已发布 Windows 受管副本（恢复备份 20261215-050348-599-custom-skills-before-sync），待原 Windows 独立验收员独验；报告见原任务目录 技能续办/第七次修订/第七次修订实施报告.md。
+
 ## 2026-10-28 用户直接指令：飞书多维表格填报 Skill（FEISHU-CASE-20261028 v1 / B02）
 
 - 来源：用户直接指令，Codex 派发给 Claude（Sonnet 5.5）实施；基线 main `0c90cec38eaef090176a0f41e852ca46b71844cd`。写入范围仅 `feishu-bitable/`（新）、`platforms.json` 对应新项、`cloud-docs/SKILL.md` 一行指向、本节。
