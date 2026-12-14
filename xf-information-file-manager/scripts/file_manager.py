@@ -861,45 +861,97 @@ def _identity_key(path):
     return os.path.normcase(os.fspath(path))
 
 
-def source_identity(path):
-    """(volume, file id) of a regular file judged by lstat (never followed). A platform or file system that
-    cannot supply a file id cannot prove the source identity: refuse conservatively."""
-    if shape(path) != 'file':
-        raise ValueError('备份来源不是普通文件，无法确认身份：' + str(path))
-    info = os.lstat(path)
-    if not info.st_ino:
-        raise ValueError('本平台或文件系统不能提供文件标识，无法证明备份来源身份，保守拒绝恢复：' + str(path))
-    return (info.st_dev, info.st_ino)
+def open_source(path):
+    """Open a backup source once and judge the object that was actually opened.
+
+    Returns (fd, (volume, file id)). The form (regular file) and the identity come from the open handle itself and
+    must equal what lstat says about the path at that moment, so the path cannot have been swapped between the
+    form check and the open. A platform or file system that cannot supply a file id cannot prove the source
+    identity: refuse conservatively. The caller owns the descriptor."""
+    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    handle = os.open(path, flags)
+    try:
+        info = os.fstat(handle)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('备份来源打开后不是普通文件，无法确认身份：' + str(path))
+        if not info.st_ino:
+            raise ValueError('本平台或文件系统不能提供文件标识，无法证明备份来源身份，保守拒绝恢复：' + str(path))
+        named = os.lstat(path)
+        if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
+            raise ValueError('备份来源在打开的瞬间被换成了另一个对象，保守拒绝：' + str(path))
+    except BaseException:
+        os.close(handle)
+        raise
+    return handle, (info.st_dev, info.st_ino)
 
 
-def capture_identities(backup_root, record):
-    """Identity of every backup source recover may read, taken during the pre-check before anything moves."""
+def bind_source(path, expected):
+    """Pre-check binding: the digest and the identity come from the same opened object, never from two path looks."""
+    handle, identity = open_source(path)
+    with os.fdopen(handle, 'rb') as reader:
+        found = hashlib.file_digest(reader, 'sha256').hexdigest()
+    if found != expected:
+        raise ValueError('备份来源在预检读取时与登记摘要不符，未移动任何对象：' + str(path))
+    return identity
+
+
+def capture_identities(backup_root, record, relocations=None):
+    """Bind every backup source recover may read, before anything moves: one handle per source yields its registered
+    digest check and its (volume, file id). This is the only pre-check result recover later relies on; the earlier
+    path-based digests and scans are quick screens that bind nothing."""
     found = {}
-    def add(path):
-        found[_identity_key(path)] = source_identity(path)
-    backup_root = Path(backup_root)
+    backup_root = Path(backup_root); relocations = relocations or {}
+    def add(path, sha):
+        found[_identity_key(path)] = bind_source(path, sha)
     for rel, sha in record['records'].items():
         if sha:
-            add(backup_root / rel)
-    for rel in record.get('book_before', {}):
-        add(backup_root / rel)
-    for rel in (record.get('companions_before') or {}):
-        add(backup_root / rel)
+            add(backup_root / rel, sha)
+    for rel, sha in record.get('book_before', {}).items():
+        add(backup_root / rel, sha)
+    for rel, sha in (record.get('companions_before') or {}).items():
+        add(backup_root / rel, sha)
     for prefix in MANAGED:
         folder = safe(backup_root, prefix)
         if shape(folder) == 'dir':
             for p, is_dir in walk_entries(backup_root, folder):
                 if not is_dir:
-                    add(p)
+                    logical = relocated(p.relative_to(backup_root).as_posix(), relocations)
+                    sha = record['before'].get(logical)
+                    if not sha:
+                        raise ValueError('快照条目不在事务清单内，未移动任何对象：' + logical)
+                    add(p, sha)
     return found
+
+
+def _create_staging(temp):
+    """Create the staging file exclusively and keep it protected until it is published or discarded.
+
+    Windows: the handle is opened with share mode FILE_SHARE_READ only, so while it is held no other process can
+    open the file for writing, rename it or delete it (the system refuses with a sharing violation). Other
+    platforms: created exclusively with owner-only permission; same-user writers are not blocked there."""
+    if os.name != 'nt':
+        return os.fdopen(os.open(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), 'r+b')
+    import ctypes, msvcrt
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                   wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    GENERIC_READ, GENERIC_WRITE, FILE_SHARE_READ, CREATE_NEW, NORMAL = 0x80000000, 0x40000000, 0x1, 1, 0x80
+    raw = kernel.CreateFileW(os.fspath(temp), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, None, CREATE_NEW, NORMAL, None)
+    if raw in (None, wintypes.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return os.fdopen(msvcrt.open_osfhandle(raw, os.O_RDWR | os.O_BINARY), 'r+b')
 
 
 def put_file(root, rel, source, evidence, expected=None, base=None, identities=None):
     """Write back without overwriting an object that appeared in the gap.
 
-    The source is opened once; the opened object's identity and form are compared with the identity taken in the
-    pre-check (not a second look at the same path), its bytes are read from that same handle into staging, and the
-    staged bytes are checked against the registered digest before the live path is created exclusively."""
+    Source: opened once; the opened object's form and identity must equal the pre-check binding, and its bytes are
+    read from that handle into staging. Staging: created exclusively and held open (on Windows with a share mode
+    that refuses other writers, renames and deletes) from creation through digest check, hard-link publication and
+    discard, and the digest is taken from that same held handle, so the verified bytes are the published object.
+    Protection covers this operation only; after success the file is an ordinary file."""
     target = safe(root, rel)
     parent = target.parent
     while parent != Path(root) and Path(root) in parent.parents:
@@ -913,38 +965,55 @@ def put_file(root, rel, source, evidence, expected=None, base=None, identities=N
     temp.parent.mkdir(parents=True, exist_ok=True)
     if base is not None:
         check_backup_path(base, source)  # 消费快照前逐级重核形态
-    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
-    handle = os.open(source, flags)
+    if shape(temp) != 'missing':  # 上次失败遗留的暂存件：清掉后再独占创建，被占用则明确失败
+        try:
+            temp.unlink()
+        except OSError:
+            raise ValueError('恢复暂存位置被占用，无法独占创建，未写回，现场保持原位：' + rel) from None
     try:
-        info = os.fstat(handle)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError('备份来源打开后不是普通文件，未写回，现场保持原位：' + rel)
-        if identities is not None:
-            want = identities.get(_identity_key(source))
-            if want is None or not info.st_ino or want != (info.st_dev, info.st_ino):
-                raise ValueError('备份来源实际打开的对象与预检时确认的身份不一致（即使摘要相同也不接受），未写回，'
-                                 '现场保持原位：' + rel)
-        with os.fdopen(handle, 'rb') as reader:
-            handle = None
-            with open(temp, 'wb') as writer:
-                shutil.copyfileobj(reader, writer)
-        os.utime(temp, ns=(info.st_atime_ns, info.st_mtime_ns))
-    finally:
-        if handle is not None:
-            os.close(handle)
-    if expected and digest(temp) != expected:
-        temp.unlink()
-        raise ValueError('事务备份内容在读取时与登记摘要不符，未写回，现场保持原位：' + rel)
-    try:
-        os.link(temp, target)
+        stage = _create_staging(temp)
     except FileExistsError:
-        raise ValueError('恢复写回位置出现了新对象，拒绝覆盖，新对象保持原位：' + rel) from None
-    except OSError:
-        if target.exists():
+        raise ValueError('恢复暂存位置被占用，无法独占创建，未写回，现场保持原位：' + rel) from None
+    keep = False
+    try:
+        handle, identity = open_source(source)
+        try:
+            info = os.fstat(handle)
+            if identities is not None:
+                want = identities.get(_identity_key(source))
+                if want is None or want != identity:
+                    raise ValueError('备份来源实际打开的对象与预检时确认的身份不一致（即使摘要相同也不接受），未写回，'
+                                     '现场保持原位：' + rel)
+            with os.fdopen(handle, 'rb') as reader:
+                handle = None
+                shutil.copyfileobj(reader, stage)
+        finally:
+            if handle is not None:
+                os.close(handle)
+        stage.flush()
+        stage.seek(0)
+        if expected and hashlib.file_digest(stage, 'sha256').hexdigest() != expected:
+            raise ValueError('事务备份内容在读取时与登记摘要不符，未写回，现场保持原位：' + rel)
+        try:
+            os.link(temp, target)
+        except FileExistsError:
             raise ValueError('恢复写回位置出现了新对象，拒绝覆盖，新对象保持原位：' + rel) from None
-        os.rename(temp, target)
+        except OSError as exc:
+            if os.name == 'nt':
+                raise ValueError('本文件系统不能不覆盖发布暂存文件，未写回，现场保持原位：' + rel + '（' + str(exc) + '）') from None
+            if target.exists():
+                raise ValueError('恢复写回位置出现了新对象，拒绝覆盖，新对象保持原位：' + rel) from None
+            stage.close(); os.rename(temp, target); keep = True
+        else:
+            try:
+                os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+            except OSError:
+                pass
     finally:
-        if temp.exists(): temp.unlink()
+        stage.close()
+        if not keep and temp.exists():
+            try: temp.unlink()
+            except OSError: pass
 
 
 def restore_tree(source, root, evidence, relocations=None, written=None, pending=None, expected=None, identities=None):
@@ -1018,7 +1087,7 @@ def recover(root, rel):
                 raise ValueError('记录恢复备份损坏，未移动任何对象：' + rel)
     import companions
     companions.check_recoverable(root, transaction, record)
-    identities = capture_identities(backup_root, record)  # 预检阶段确认各备份来源的物理身份
+    identities = capture_identities(backup_root, record, {new: old for old, new in record.get('snapshot_relocations', {}).items()})  # 预检：摘要与身份取自同一句柄
     prior = record.get('recovery') or {}
     observed = preflight_recover(root, transaction, record, set(prior.get('taken', [])))
     evidence = transaction / ('failed-live-' + datetime.now().strftime('%H%M%S_%f'))

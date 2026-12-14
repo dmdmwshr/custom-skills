@@ -1893,13 +1893,95 @@ class CompanionTests(unittest.TestCase):
 
     def test_identity_cannot_be_proven_without_a_file_id_and_conservative_failure_is_reported(self):
         plain = self.base / 'identity.bin'; plain.write_bytes(b'x')
-        real = os.lstat
+        real = os.fstat
         class Info:
-            st_mode = real(plain).st_mode; st_ino = 0; st_dev = 1
-        with patch.object(os, 'lstat', lambda p, *a, **k: Info if str(p) == str(plain) else real(p, *a, **k)):
+            st_mode = os.stat(plain).st_mode; st_ino = 0; st_dev = 1
+        with patch.object(os, 'fstat', lambda h: Info):
             with self.assertRaisesRegex(ValueError, '不能提供文件标识|无法证明'):
-                fm.source_identity(plain)
-        self.assertEqual(2, len(fm.source_identity(plain)))
+                fm.bind_source(plain, fm.digest(plain))
+        self.assertEqual(2, len(fm.bind_source(plain, fm.digest(plain))))
+
+    def test_precheck_digest_and_identity_come_from_the_same_opened_object(self):
+        plain = self.base / 'bound.bin'; plain.write_bytes(b'bound bytes')
+        seen = []
+        real_open, real_fstat = fm.open_source, os.fstat
+        def spy(path):
+            handle, identity = real_open(path); seen.append((handle, identity)); return handle, identity
+        with patch.object(fm, 'open_source', spy):
+            identity = fm.bind_source(plain, fm.digest(plain))
+        self.assertEqual(1, len(seen)); self.assertEqual(identity, seen[0][1])  # 一次打开，摘要与身份同源
+        # 路径在“打开”与“按路径看形态”之间被换成另一个对象：拒绝，不采信
+        real_lstat = os.lstat
+        class Other:
+            def __init__(self, info): self.__dict__.update(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino + 1)
+        with patch.object(os, 'lstat', lambda p, *a, **k: Other(real_lstat(p, *a, **k)) if str(p) == str(plain) else real_lstat(p, *a, **k)):
+            with self.assertRaisesRegex(ValueError, '被换成了另一个对象'):
+                fm.bind_source(plain, fm.digest(plain))
+        with self.assertRaisesRegex(ValueError, '与登记摘要不符'):
+            fm.bind_source(plain, '0' * 64)
+
+    def test_preflight_swap_between_digest_and_capture_is_rejected_at_write_back(self):
+        # 旧反例：预检读完原文件后、采集身份前换入同字节新文件。现在摘要与身份同取自一个句柄，换入者身份不符
+        baseline, failed, rel = self.recovery_case()
+        victim = cp.standalone_rel()
+        source = failed / 'before' / victim
+        hook = ('real=fm.bind_source\nseen=[]\ndef hooked(path,expected):\n    out=real(path,expected)\n'
+                '    if not seen and str(path).replace(chr(92),"/").endswith(%r):\n        seen.append(1)\n'
+                '        data=Path(path).read_bytes(); old=Path(str(path)+".原件")\n        Path(path).rename(old); Path(path).write_bytes(data)\n'
+                '    return out\nfm.bind_source=hooked' % victim)
+        code, _, err = self.faulty_cli(hook, rel)
+        self.assertNotEqual(0, code, err)
+        self.assertIn('身份不一致', err)
+        self.assertFalse((self.root / victim).exists())
+        self.assertEqual('failed', self.state(failed)['phase'])
+        self.assertTrue(Path(str(source) + '.原件').exists())
+
+    STAGE_PROBE = ('import os as _os, json as _json\nreal=_os.link\nrep=[]\n'
+                   'def probe(path):\n    out={}\n'
+                   '    for name,act in (("写入",lambda: open(path,"r+b").write(b"X")),("追加",lambda: open(path,"ab").write(b"X")),'
+                   '("删除",lambda: _os.remove(path)),("改名",lambda: _os.rename(path,str(path)+".moved")),'
+                   '("覆盖替换",lambda: (open(str(path)+".new","wb").write(b"swapped"), _os.replace(str(path)+".new",path)))):\n'
+                   '        try:\n            act(); out[name]="成功"\n        except OSError as e:\n            out[name]="拒绝:"+type(e).__name__+":"+str(getattr(e,"winerror",None) or e.errno)\n'
+                   '    return out\n'
+                   'def hooked(a,b,*x):\n    if str(b).replace(chr(92),"/").endswith(%r):\n'
+                   '        open(%r,"w",encoding="utf-8").write(_json.dumps(probe(a),ensure_ascii=False))\n'
+                   '    return real(a,b,*x)\n_os.link=hooked')
+
+    def test_staged_bytes_are_protected_from_verification_to_publication_on_windows(self):
+        if os.name != 'nt':
+            self.skipTest('暂存期写保护按 Windows 共享模式实测；其他平台不作保证')
+        before_tree, failed, rel = self.tree_failure()
+        victim = sorted(before_tree)[0]
+        report = self.base / 'stage-probe.json'
+        code, _, err = self.faulty_cli(self.STAGE_PROBE % (victim, str(report)), rel)
+        self.assertEqual(0, code, err)
+        probe = json.loads(report.read_text(encoding='utf-8'))
+        for name in ('写入', '追加', '删除', '改名', '覆盖替换'):
+            self.assertTrue(probe[name].startswith('拒绝'), (name, probe))  # 系统阻挡，而非事后发现
+        self.assertEqual(before_tree[victim], fm.digest(self.root / victim))  # 成位的正是被验证字节
+        self.assertEqual('recovered', self.state(failed)['phase'])
+        (self.root / victim).write_bytes(b'edited after success')  # 保护只覆盖本次操作时段，成功后外部编辑照常
+        self.assertEqual(b'edited after success', (self.root / victim).read_bytes())
+        self.assertEqual([], [x.name for x in failed.parent.rglob('.写回暂存/*') if not x.name.endswith('.new')])  # 暂存件已清理（探测自留的 .new 除外）
+
+    def test_occupied_staging_place_fails_cleanly_and_retry_succeeds(self):
+        before_tree, failed, rel = self.tree_failure()
+        victim = sorted(before_tree)[0]
+        hook = ('real=fm.put_file\nhold=[]\ndef hooked(r,rel,source,evidence,*a,**k):\n    if rel==%r and not hold:\n'
+                '        import hashlib\n        t=Path(evidence)/".写回暂存"/hashlib.sha256(rel.encode("utf-8")).hexdigest()[:16]\n'
+                '        t.parent.mkdir(parents=True,exist_ok=True); hold.append(open(t,"wb")); hold[0].write(b"occupied")\n'
+                '    return real(r,rel,source,evidence,*a,**k)\nfm.put_file=hooked' % victim)
+        code, _, err = self.faulty_cli(hook, rel)
+        if os.name == 'nt':
+            self.assertNotEqual(0, code, err); self.assertIn('暂存位置被占用', err)
+            self.assertFalse((self.root / victim).exists())
+            data = self.state(failed)
+            self.assertEqual('partial', data['recovery']['status']); self.assertIn(victim, data['recovery']['tree']['pending'])
+        else:
+            self.assertEqual(0, code, err)  # 非 Windows 上占位文件可被清掉，不作阻挡保证
+        if os.name == 'nt':
+            self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])  # 占位释放后同一事务重试
+        self.assertEqual(before_tree[victim], fm.digest(self.root / victim))
 
     def test_managed_directory_replaced_between_check_and_move_goes_back_whole(self):
         before_tree, failed, rel = self.tree_failure()
