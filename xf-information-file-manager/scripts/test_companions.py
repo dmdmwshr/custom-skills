@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1476,7 +1477,7 @@ class CompanionTests(unittest.TestCase):
                 '        (Path(a)/"途中新增.txt").write_bytes(b"new in managed dir")\n    return real(a,b,*x)\nos.rename=hooked' % prefix)
         code, _, err = self.faulty_cli(hook, rel)
         self.assertNotEqual(0, code)
-        self.assertIn('经管目录内容与观察值不符', err); self.assertIn('已原样驻回原位置', err)
+        self.assertIn('经管目录形态或内容与观察值不符', err); self.assertIn('已原样驻回原位置', err)
         self.assertEqual(b'new in managed dir', (self.root / prefix / '途中新增.txt').read_bytes())
         self.assertEqual('failed', self.state(failed)['phase'])
         # 管理员核定后撤销外来文件，同一事务继续并完成
@@ -1565,6 +1566,110 @@ class CompanionTests(unittest.TestCase):
         data = self.state(failed)
         self.assertEqual('recovered', data['phase']); self.assertNotIn('recovery', data)
         self.assertTrue(self.cli('recover', '--transaction', rel, ok=False))
+
+    # ---- 第四次定点修订：受管目录本身被不明对象占位 ----
+    PREFIX_FILE = ('real=fm.restore_tree\ndef hooked(*a,**k):\n    p=root/fm.MANAGED[0]\n    p.write_bytes(b"unknown plain file at the managed directory")\n'
+                   '    return real(*a,**k)\nfm.restore_tree=hooked')
+
+    def prefix_case(self):
+        before_tree, failed, rel = self.tree_failure()
+        code, _, err = self.faulty_cli(self.PREFIX_FILE, rel)
+        self.assertNotEqual(0, code)
+        place = self.root / fm.MANAGED[0]
+        self.assertEqual(b'unknown plain file at the managed directory', place.read_bytes())
+        return before_tree, failed, rel, place
+
+    def test_unknown_file_at_the_managed_directory_stays_put_across_unreviewed_retries(self):
+        before_tree, failed, rel, place = self.prefix_case()
+        first = self.state(failed)
+        self.assertEqual(('failed', 'partial'), (first['phase'], first['recovery']['status']))
+        evidence = self.root / first['recovery']['evidence']
+        snapshot = {p.relative_to(failed / 'before').as_posix(): fm.digest(p) for p in (failed / 'before').rglob('*') if p.is_file()}
+        held = {p.relative_to(evidence).as_posix(): fm.digest(p) for p in evidence.rglob('*') if p.is_file()}
+        for attempt in range(2):  # 未经核定的重复重试：均拒绝，未知文件始终在原路径且内容不变
+            before = self.tree()
+            message = self.cli('recover', '--transaction', rel, ok=False)
+            self.assertIn('未移动任何对象', message); self.assertIn(fm.MANAGED[0], message)
+            self.assertEqual(before, self.tree())
+            self.assertEqual(b'unknown plain file at the managed directory', place.read_bytes())
+            self.assertTrue(place.is_file() and not place.is_symlink())
+            data = self.state(failed)
+            self.assertEqual(('failed', 'partial'), (data['phase'], data['recovery']['status']))
+            self.assertEqual(first['recovery'], data['recovery'])  # 可信断点不被改写
+        self.assertEqual(held, {p.relative_to(evidence).as_posix(): fm.digest(p) for p in evidence.rglob('*') if p.is_file()})
+        self.assertEqual(snapshot, {p.relative_to(failed / 'before').as_posix(): fm.digest(p) for p in (failed / 'before').rglob('*') if p.is_file()})
+        # 人工核定：把未知文件移存到事务外，再续办 → recovered，verify 与重放拒绝
+        saved = self.base / '人工核定移存.bin'
+        shutil.move(str(place), str(saved))
+        self.assertEqual(b'unknown plain file at the managed directory', saved.read_bytes())
+        self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])
+        self.assertEqual(before_tree, fm.scan(self.root, fm.MANAGED))
+        self.assertTrue(place.is_dir())
+        self.assertTrue(self.cli('verify')['verified'])
+        self.assertTrue(self.cli('recover', '--transaction', rel, ok=False))
+
+    def test_managed_directory_shapes_missing_empty_dir_and_links(self):
+        # 真实空目录与合法缺失都是合法形态：不当作未知对象
+        self.assertEqual('dir', fm.shape(self.root / fm.MANAGED[0]))
+        empty = self.base / 'empty-dir'; empty.mkdir()
+        self.assertEqual('dir', fm.shape(empty)); self.assertEqual('missing', fm.shape(self.base / 'nothing'))
+        plain = self.base / 'plain.txt'; plain.write_bytes(b'x')
+        self.assertEqual('file', fm.shape(plain))
+        before_tree, failed, rel = self.tree_failure()
+        gone = self.root / fm.MANAGED[-1]  # 事务进行中某个经管目录缺失（合法缺失）：恢复仍可完成
+        if gone.exists() and not any(gone.rglob('*')):
+            gone.rmdir()
+            self.assertEqual('missing', fm.shape(gone))
+        self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])
+        self.assertEqual(before_tree, fm.scan(self.root, fm.MANAGED))
+        for prefix in fm.MANAGED:
+            self.assertEqual('dir', fm.shape(self.root / prefix))
+
+    def test_link_or_junction_at_the_managed_directory_is_refused_without_following_it(self):
+        before_tree, failed, rel = self.tree_failure()
+        target = self.base / '链接目标'; target.mkdir(); (target / 'secret.txt').write_bytes(b'outside')
+        place = self.root / fm.MANAGED[0]
+        shutil.rmtree(place)  # 合成：把受管目录位置换成链接/联接（不是后值也不是前值，属不明对象）
+        made = None
+        try:
+            os.symlink(target, place, target_is_directory=True); made = 'symlink'
+        except (OSError, NotImplementedError):
+            if os.name == 'nt':
+                run = subprocess.run(['cmd', '/c', 'mklink', '/J', str(place), str(target)], capture_output=True)
+                made = 'junction' if run.returncode == 0 else None
+        if not made:
+            self.skipTest('本机无法构造链接或联接')
+        self.assertEqual('link', fm.shape(place))
+        before = self.tree_no_follow()
+        message = self.cli('recover', '--transaction', rel, ok=False)
+        self.assertRegex(message, '未移动任何对象|路径越界|链接')
+        self.assertEqual('link', fm.shape(place))
+        self.assertEqual(b'outside', (target / 'secret.txt').read_bytes())
+        self.assertEqual(before, self.tree_no_follow())
+        self.assertEqual('failed', self.state(failed)['phase'])
+
+    def tree_no_follow(self):
+        found = {}
+        for d, dirs, files in os.walk(self.root, followlinks=False):
+            for n in files + dirs:
+                p = Path(d) / n
+                found[p.relative_to(self.root).as_posix()] = fm.digest(p) if fm.shape(p) == 'file' else fm.shape(p)
+        return found
+
+    def test_managed_directory_replaced_between_check_and_move_goes_back_whole(self):
+        before_tree, failed, rel = self.tree_failure()
+        prefix = fm.MANAGED[0]
+        hook = ('real=os.rename\nseen=[]\ndef hooked(a,b,*x):\n    if not seen and str(a).replace(chr(92),"/").endswith(%r):\n'
+                '        seen.append(1)\n        import shutil; shutil.rmtree(a); Path(a).write_bytes(b"file made between the check and the move")\n'
+                '    return real(a,b,*x)\nos.rename=hooked' % prefix)
+        code, _, err = self.faulty_cli(hook, rel)
+        self.assertNotEqual(0, code)
+        self.assertIn('已原样驻回原位置', err)
+        self.assertEqual(b'file made between the check and the move', (self.root / prefix).read_bytes())
+        self.assertEqual('failed', self.state(failed)['phase'])
+        before = self.tree()
+        self.assertIn('未移动任何对象', self.cli('recover', '--transaction', rel, ok=False))
+        self.assertEqual(before, self.tree())
 
     def test_interrupted_between_taking_and_writing_back_can_be_continued(self):
         baseline, failed, rel = self.recovery_case()

@@ -12,6 +12,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import sys
 from datetime import datetime
 
@@ -639,12 +640,65 @@ def apply(root, manifest):
         lock.unlink()
 
 
+def shape(path):
+    """missing / dir / file / link / other. Links and reparse points (Windows junctions included) are judged
+    first and never followed: lstat only."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return 'missing'
+    except OSError:
+        return 'other'
+    if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+        return 'link'
+    if stat.S_ISDIR(info.st_mode):
+        return 'dir'
+    if stat.S_ISREG(info.st_mode):
+        return 'file'
+    return 'other'
+
+
+def tree_anomalies(path):
+    """Entries inside a managed directory that are links, reparse points or special files (not followed)."""
+    found, stack = [], [Path(path)]
+    while stack:
+        folder = stack.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    kind = shape(entry.path)
+                    if kind == 'dir':
+                        stack.append(Path(entry.path))
+                    elif kind in ('link', 'other'):
+                        found.append(entry.path)
+        except OSError:
+            found.append(str(folder))
+    return sorted(found)
+
+
+def prefix_shapes(root):
+    return {prefix: shape(safe(root, prefix)) for prefix in MANAGED}
+
+
+def check_prefix_shapes(root, shapes=None):
+    """Managed directory positions must be missing or a real directory (an empty one is legitimate)."""
+    bad = {prefix: kind for prefix, kind in (shapes or prefix_shapes(root)).items() if kind not in ('missing', 'dir')}
+    if bad:
+        raise ValueError('经管目录位置被不明对象占用（' + '；'.join(f'{k}={v}' for k, v in bad.items())
+                         + '），未移动任何对象，该对象保持原位，须人工核定后再恢复')
+    for prefix in MANAGED:
+        found = tree_anomalies(safe(root, prefix)) if shape(safe(root, prefix)) == 'dir' else []
+        if found:
+            raise ValueError('经管目录内含链接、重解析点或特殊对象，未移动任何对象，须人工核定：' + '；'.join(found[:5]))
+
+
 def _present(root, rel):
     path = safe(root, rel)
-    if not path.exists():
+    kind = shape(path)
+    if kind == 'missing':
         return None
-    if not path.is_file():
-        raise ValueError('记录位置不是文件，停止恢复：' + rel)
+    if kind != 'file':
+        raise ValueError('记录位置不是普通文件（' + kind + '），停止恢复：' + rel)
     return digest(path)
 
 
@@ -674,6 +728,7 @@ def preflight_recover(root, transaction, record, tolerate_absent=()):
     if bad:
         raise ValueError('现有记录不能证明属于本事务（' + ('旧事务缺少后值证据，保守拒绝' if after is None else '含事务之外的改动')
                          + '），未移动任何对象，现存文件保持原位：' + '；'.join(bad))
+    check_prefix_shapes(root)
     return observe(root, record) | {'records': records, 'note': note}
 
 
@@ -681,6 +736,7 @@ def observe(root, record):
     import companions
     observed = {'records': {rel: _present(root, rel) for rel in record['records']},
                 'note': _present(root, record['version_note']), 'managed': scan(root, MANAGED),
+                'shapes': prefix_shapes(root),
                 'book': {rel: _present(root, rel) for rel in set(record.get('book_before', {})) | set(record.get('book_after', {}))}}
     scope = set(record.get('companions_before') or {}) | set(record.get('companions_after') or {})
     observed['companions'] = companions.scan_live(root, scope) if scope else {}
@@ -697,6 +753,9 @@ def take_file(root, rel, expected, evidence, taken):
         if src.exists() or src.is_symlink():
             raise ValueError('观察时不存在的对象出现了新内容，停止恢复，新内容仍在原位置：' + rel)
         return
+    kind = shape(src)
+    if kind not in ('file', 'missing'):
+        raise ValueError('恢复途中对象形态已变（' + kind + '），未移动，保持原位：' + rel)
     hold = evidence / rel; hold.parent.mkdir(parents=True, exist_ok=True)
     if hold.exists():
         raise ValueError('证据位置已被占用，停止恢复：' + rel)
@@ -704,10 +763,10 @@ def take_file(root, rel, expected, evidence, taken):
         os.rename(src, hold)
     except FileNotFoundError:
         raise ValueError('恢复途中对象消失，停止恢复（此前已办对象见恢复断点）：' + rel) from None
-    if not hold.is_file() or digest(hold) != expected:
+    if shape(hold) != 'file' or digest(hold) != expected:
         try:
-            if hold.is_dir() or hold.is_symlink():  # 原位置被同期换成目录或链接：形态不对，整体无覆盖地驻回
-                if src.exists() or src.is_symlink():
+            if shape(hold) != 'file':  # 原位置被同期换成目录、链接或特殊对象：形态不对，整体无覆盖地驻回
+                if shape(src) != 'missing':
                     raise FileExistsError
                 os.rename(hold, src)
             else:
@@ -723,10 +782,13 @@ def take_file(root, rel, expected, evidence, taken):
 
 def take_tree(root, prefix, expected, evidence, taken):
     src = safe(root, prefix)
-    if not src.exists():
+    kind = shape(src)
+    if kind == 'missing':
         if expected:
             raise ValueError('恢复途中经管目录消失，停止恢复：' + prefix)
         return
+    if kind != 'dir':
+        raise ValueError('经管目录位置被不明对象占用（' + kind + '），未移动，该对象保持原位：' + prefix)
     hold = evidence / prefix; hold.parent.mkdir(parents=True, exist_ok=True)
     if hold.exists():
         raise ValueError('证据位置已被占用，停止恢复：' + prefix)
@@ -734,13 +796,13 @@ def take_tree(root, prefix, expected, evidence, taken):
         os.rename(src, hold)
     except FileNotFoundError:
         raise ValueError('恢复途中经管目录消失，停止恢复：' + prefix) from None
-    if scan(evidence, [prefix]) != expected:
+    if shape(hold) != 'dir' or tree_anomalies(hold) or scan(evidence, [prefix]) != expected:
         try:
-            if src.exists(): raise FileExistsError
+            if shape(src) != 'missing': raise FileExistsError
             os.rename(hold, src); where = '已原样驻回原位置'
         except OSError:
             where = '原位置已出现同期对象或驻回失败，被移走的一份保留在 ' + hold.relative_to(root).as_posix()
-        raise ValueError('恢复途中经管目录内容与观察值不符，停止恢复，' + where + '：' + prefix)
+        raise ValueError('恢复途中经管目录形态或内容与观察值不符，停止恢复，' + where + '：' + prefix)
     taken.append(prefix)
 
 
@@ -749,11 +811,11 @@ def put_file(root, rel, source, evidence):
     target = safe(root, rel)
     parent = target.parent
     while parent != Path(root) and Path(root) in parent.parents:
-        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+        if shape(parent) not in ('dir', 'missing'):
             raise ValueError('恢复写回的上级路径已不是普通目录，停止，现场保持原位：' + rel)
         parent = parent.parent
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists() or target.is_symlink():
+    if shape(target) != 'missing':
         raise ValueError('恢复写回位置出现了新对象，拒绝覆盖，新对象保持原位：' + rel)
     temp = evidence / '.写回暂存' / (hashlib.sha256(rel.encode('utf-8')).hexdigest()[:16])
     temp.parent.mkdir(parents=True, exist_ok=True)
@@ -788,9 +850,11 @@ def restore_tree(source, root, evidence, relocations=None, written=None, pending
     for p, dest, is_dir in entries:
         target = safe(root, dest)
         if is_dir:
-            if target.is_symlink() or (target.exists() and not target.is_dir()):
+            if shape(target) not in ('dir', 'missing'):
                 raise ValueError('经管目录写回位置形态已变（不是普通目录），拒绝覆盖，现有对象保持原位：' + dest)
             target.mkdir(parents=True, exist_ok=True)
+            if shape(target) != 'dir':
+                raise ValueError('经管目录写回后位置不是普通目录，停止，现有对象保持原位：' + dest)
         else:
             put_file(root, dest, p, evidence)
             written.append(dest)
@@ -860,6 +924,9 @@ def recover(root, rel):
         done.append(note)
         if scan(root, MANAGED) != record['before'] or record_snapshot(root) != record['records']:
             raise ValueError('恢复后验证失败，保留现场')
+        bad_shape = {k: v for k, v in prefix_shapes(root).items() if v not in ('dir', 'missing')}
+        if bad_shape:
+            raise ValueError('恢复后经管目录位置不是普通目录，保留现场：' + str(bad_shape))
         if any(digest(safe(root, rel)) != sha for rel, sha in record.get('book_before', {}).items()):
             raise ValueError('恢复后PDF验证失败，保留现场')
     except Exception as exc:
