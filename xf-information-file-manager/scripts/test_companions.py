@@ -71,22 +71,35 @@ def make_xlsx(path, sheets):
 
 
 def make_standalone(path, rows, header=('序号', '流程名称', '流程进度', '应备文件'), files=(), anchors=(), tables=1,
-                    rel_noise=False):
-    """Synthetic stand-alone process Word: one table, names of each node on separate lines of the last cell."""
+                    rel_noise=False, cell_links=None):
+    """Synthetic stand-alone process Word: one table, names of each node on separate lines of the last cell.
+
+    rows: tuples of cell strings followed by the list of material names; cell_links: {(row index, name): target}."""
+    rels, counter = [], [10]
+    def link(target, text):
+        counter[0] += 1; rid = f'rId{counter[0]}'
+        if target.startswith('#') and not target.startswith('#!'):
+            pass
+        rels.append(f'<Relationship Id="{rid}" Type="{LINK}" Target={quoteattr(target)} TargetMode="External"/>')
+        return f'<w:hyperlink r:id="{rid}"><w:r><w:t>{escape(text)}</w:t></w:r></w:hyperlink>'
     def cell(lines):
         runs = '<w:br/>'.join(f'<w:r><w:t>{escape(x)}</w:t></w:r>' for x in lines)
         return f'<w:tc><w:p>{runs}</w:p></w:tc>'
+    def names_cell(index, names):
+        parts = []
+        for name in names:
+            target = (cell_links or {}).get((index, name))
+            parts.append(link(target, name) if target else f'<w:r><w:t>{escape(name)}</w:t></w:r>')
+        return '<w:tc><w:p>' + '<w:r><w:br/></w:r>'.join(parts) + '</w:p></w:tc>'
     def table():
         out = ['<w:tbl><w:tr>' + ''.join(cell([h]) for h in header) + '</w:tr>']
-        for order, title, progress, names in rows:
-            out.append('<w:tr>' + cell([order]) + cell([title]) + cell([progress] if progress else [])
-                       + cell(list(names)) + '</w:tr>')
+        for index, row in enumerate(rows):
+            *first, names = row
+            out.append('<w:tr>' + ''.join(cell([x] if x else []) for x in first) + names_cell(index, list(names)) + '</w:tr>')
         return ''.join(out) + '</w:tbl>'
     body = '<w:p><w:r><w:t>软件开发流程</w:t></w:r></w:p>' + table() * tables
-    rels = []
     for i, target in enumerate(files):
-        body += f'<w:p><w:hyperlink r:id="rId{i + 10}"><w:r><w:t>源</w:t></w:r></w:hyperlink></w:p>'
-        rels.append(f'<Relationship Id="rId{i + 10}" Type="{LINK}" Target={quoteattr(target)} TargetMode="External"/>')
+        body += f'<w:p>{link(target, "源")}</w:p>'
     for name in anchors:
         body += f'<w:p><w:hyperlink w:anchor={quoteattr(name)}><w:r><w:t>跳</w:t></w:r></w:hyperlink></w:p>'
     if rel_noise:
@@ -731,13 +744,17 @@ class CompanionTests(unittest.TestCase):
                   'A3': '验收', 'B3': '组织验收', 'H3': '验收报告〔T002；自编参考〕\n第三方测评报告〔外部出具〕'}
     STAND_NODES = [('立项', '编制方案', ['立项申请表', '论证记录']), ('验收', '组织验收', ['验收报告', '第三方测评报告'])]
 
-    def stand_spec(self, nodes=None, rows=None, manual=None, **doc):
+    def stand_spec(self, nodes=None, rows=None, manual=None, standalone_extra=None, **doc):
         spec = self.candidate(rows=rows or self.STAND_ROWS, manual=manual)
         folder = Path(spec['sheet']['source']).parent
-        path = make_standalone(folder / cp.STANDALONE_NAME, [(o, t, '', n) for o, t, n in (nodes or self.STAND_NODES)], **doc)
+        progress = lambda i: (manual or {}).get(f'E{i + 2}', '')
+        path = make_standalone(folder / cp.STANDALONE_NAME,
+                               [(o, t, progress(i), n) for i, (o, t, n) in enumerate(nodes or self.STAND_NODES)], **doc)
         spec['standalone'] = dict(source=str(path), built_from_sheet_sha256=fm.digest(Path(spec['sheet']['source'])),
                                   sheet='立项验收流程', first_row=2, order_column='A', title_column='B',
-                                  material_column='H')
+                                  material_column='H', columns={'A': 0, 'B': 1, 'E': 2},
+                                  headers=['序号', '流程名称', '流程进度'], format_authorization='测试自定义合成格式')
+        spec['standalone'].update(standalone_extra or {})
         return spec
 
     def register_standalone(self, **kwargs):
@@ -1015,6 +1032,314 @@ class CompanionTests(unittest.TestCase):
         mirror.joinpath(*cp.standalone_rel().split('/')).write_bytes(b'conflicting edit on the mirror')
         with self.assertRaisesRegex(ValueError, '既非新版也非上一版'):
             cp.mirror_check(self.root, mirror, self.ledger())
+
+    # ------------------------------------------------------------ 独验返工：恢复、人工列、格式、链接、预览锁
+
+    SEVEN_ROWS = {'A2': '1', 'B2': '编制方案', 'F2': '业务部门', 'H2': STAND_ROWS['H2'],
+                  'A3': '2', 'B3': '组织验收', 'F3': '信息化科', 'H3': STAND_ROWS['H3']}
+    SEVEN_HEADER = ['序号', '流程名称', '流程开始时间', '完成时间（预计最快完成时间）', '流程进度', '牵头部门',
+                    '应备文件（按适用路径选用，详见同目录《信息化项目建设流程表格（材料及依据索引版）》）']
+
+    def seven_spec(self, manual=None, rows=None, nodes=None, extra=None, cell_links=None, header=None):
+        """七列现行格式：A序号 B流程名称 C开始 D完成 E进度 F牵头部门 + 应备文件；C/D/E为人工列。"""
+        cells = dict(rows or self.SEVEN_ROWS); manual = manual or {}
+        spec = self.candidate(rows=cells, manual=manual)
+        spec['sheet']['manual_columns'] = {'立项验收流程': ['C', 'D', 'E']}
+        folder = Path(spec['sheet']['source']).parent
+        out = []
+        for i, (order, title, names) in enumerate(nodes or self.STAND_NODES):
+            r = i + 2
+            out.append((cells[f'A{r}'], cells[f'B{r}'], manual.get(f'C{r}', ''), manual.get(f'D{r}', ''),
+                        manual.get(f'E{r}', ''), cells[f'F{r}'], names))
+        path = make_standalone(folder / cp.STANDALONE_NAME, out, header=header or self.SEVEN_HEADER, cell_links=cell_links)
+        spec['standalone'] = dict(source=str(path), built_from_sheet_sha256=fm.digest(Path(spec['sheet']['source'])),
+                                  header_profile='seven-column', sheet='立项验收流程', first_row=2)
+        spec['standalone'].update(extra or {})
+        return spec
+
+    def tree(self):
+        return {p.relative_to(self.root).as_posix(): fm.digest(p) for p in sorted(self.root.rglob('*')) if p.is_file()}
+
+    def failed_transactions(self):
+        return [p for p in (self.root / fm.MGMT / '事务').iterdir() if fm.load(p / 'transaction.json')['phase'] == 'failed']
+
+    def late_failure(self, spec):
+        """Apply through the real function, failing while the record lists are written (after ledger + current directory)."""
+        _, manifest = self.prepare(spec)
+        real = fm.txt; seen = []
+        def faulty(path, value):
+            seen.append(Path(path).name)
+            if Path(path).name == '待核实事项.txt':
+                raise OSError('injected fault at the issues list')
+            return real(path, value)
+        with patch.object(fm, 'txt', faulty):
+            with self.assertRaisesRegex(RuntimeError, '执行失败'):
+                fm.apply(self.root, manifest)
+        self.assertIn('当前目录.txt', seen)
+        return self.failed_transactions()[-1]
+
+    def test_late_failure_recover_refuses_foreign_ledger_edit_and_moves_nothing(self):
+        self.register_standalone()
+        baseline = self.snapshot()
+        changed = dict(self.STAND_ROWS, H3=self.STAND_ROWS['H3'] + '\n整改闭环记录〔内部填报〕')
+        nodes = [self.STAND_NODES[0], ('验收', '组织验收', ['验收报告', '第三方测评报告', '整改闭环记录'])]
+        failed = self.late_failure(self.stand_spec(rows=changed, nodes=nodes))
+        rel = failed.relative_to(self.root).as_posix()
+        late = fm.load(failed / 'transaction.json')
+        self.assertEqual(4, len(late['records_after']))
+        ledger = self.root / fm.RECORDS[0]
+        self.assertNotEqual(baseline[1][fm.RECORDS[0]], fm.digest(ledger))  # 台账与当前目录已写入新值
+        ledger.write_bytes(ledger.read_bytes() + '\n{"同期人工记录": "用户追加"}\n'.encode('utf-8'))
+        before = self.tree()
+        message = self.cli('recover', '--transaction', rel, ok=False)
+        self.assertIn('未移动任何对象', message)
+        self.assertIn(fm.RECORDS[0], message)
+        self.assertEqual(before, self.tree())  # 每个对象的位置与摘要逐件未变（含失败现场）
+        # 去掉追加，现值回到事务后值：证明属于本事务，可正常恢复
+        ledger.write_bytes(ledger.read_bytes().replace('\n{"同期人工记录": "用户追加"}\n'.encode('utf-8'), b''))
+        self.assertEqual(late['records_after'][fm.RECORDS[0]], fm.digest(ledger))
+        self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])
+        self.assertEqual(baseline, self.snapshot())
+        self.assertTrue(self.cli('recover', '--transaction', rel, ok=False))  # 已恢复事务拒绝重放
+        _, manifest = self.prepare(self.stand_spec(rows=changed, nodes=nodes))  # 恢复后可重新办理
+        self.assertEqual({'nodes': 2, 'names': 5}, fm.apply(self.root, manifest)['standalone_verified'])
+        self.assertTrue(self.cli('verify')['standalone_verified'])
+
+    def test_late_failure_with_foreign_note_or_list_and_legacy_transactions_are_conservative(self):
+        self.register_standalone()
+        baseline = self.snapshot()
+        changed = dict(self.STAND_ROWS, H3=self.STAND_ROWS['H3'] + '\n整改闭环记录〔内部填报〕')
+        nodes = [self.STAND_NODES[0], ('验收', '组织验收', ['验收报告', '第三方测评报告', '整改闭环记录'])]
+        failed = self.late_failure(self.stand_spec(rows=changed, nodes=nodes))
+        rel = failed.relative_to(self.root).as_posix()
+        listing = self.root / fm.RECORDS[1]; original = listing.read_bytes()
+        listing.write_bytes(original + b'manual line\n')
+        before = self.tree()
+        self.assertIn('未移动任何对象', self.cli('recover', '--transaction', rel, ok=False))
+        self.assertEqual(before, self.tree())
+        listing.write_bytes(original)
+        # 旧事务（无records_after）：现值不是原值也无法证明属于本事务 → 保守拒绝；现场不动
+        data = fm.load(failed / 'transaction.json'); after = data.pop('records_after')
+        fm.save(failed / 'transaction.json', data)
+        before = self.tree()
+        message = self.cli('recover', '--transaction', rel, ok=False)
+        self.assertIn('旧事务缺少后值证据', message)
+        self.assertEqual(before, self.tree())
+        # 旧事务但记录仍是原值（中途失败形态）：可恢复
+        for r, sha in fm.load(failed / 'transaction.json')['records'].items():
+            shutil_copy = (failed / 'before' / r)
+            if shutil_copy.exists():
+                (self.root / r).write_bytes(shutil_copy.read_bytes())
+        note = self.root / fm.load(failed / 'transaction.json')['version_note']
+        if note.exists():
+            note.unlink()
+        self.assertTrue(self.cli('recover', '--transaction', rel)['recovered'])
+        self.assertEqual(baseline, self.snapshot())
+
+    def test_change_between_preflight_and_move_stops_recovery(self):
+        self.register_standalone()
+        failed = self.late_failure(self.stand_spec(rows=dict(self.STAND_ROWS, H3=self.STAND_ROWS['H3'] + '\n补充记录〔内部填报〕'),
+                                                   nodes=[self.STAND_NODES[0], ('验收', '组织验收', ['验收报告', '第三方测评报告', '补充记录'])]))
+        rel = failed.relative_to(self.root).as_posix()
+        real = fm.observe; calls = []
+        def racing(root, record):
+            calls.append(1)
+            if len(calls) == 2:
+                (root / fm.RECORDS[2]).write_bytes(b'someone wrote this after the preflight')
+            return real(root, record)
+        before_ledger = fm.digest(self.root / fm.RECORDS[0])
+        with patch.object(fm, 'observe', racing):
+            with self.assertRaisesRegex(ValueError, '预检之后'):
+                fm.recover(self.root, rel)
+        self.assertEqual(before_ledger, fm.digest(self.root / fm.RECORDS[0]))
+        self.assertEqual(b'someone wrote this after the preflight', (self.root / fm.RECORDS[2]).read_bytes())
+
+    def test_manual_columns_follow_registered_snapshot_not_independent_excel_edits(self):
+        spec = self.seven_spec()
+        result, manifest = self.prepare(spec)
+        self.assertEqual('create', result['actions']['standalone'])
+        fm.apply(self.root, manifest)
+        registered = self.ledger()['compilation_companions']['standalone']
+        self.assertEqual('seven-column', registered['config']['format'])
+        self.assertEqual([{'C': '', 'D': '', 'E': ''}] * 2, registered['manual_snapshot'])
+        word_before = fm.digest(self.live(cp.STANDALONE_NAME))
+        # 用户在Excel独立填写开始、完成日期与进度：简版沿用，核验通过，不被误判结构异常
+        filled = {'C2': '2026-12-01', 'D2': '2026-12-20', 'E2': '进行中'}
+        live_sheet = self.live(cp.SHEET_NAME)
+        live_sheet.write_bytes(Path(self.candidate(rows=self.SEVEN_ROWS, manual=filled)['sheet']['source']).read_bytes())
+        checked = fm.check(self.root, self.ledger(), self.ledger()['protected_files'])
+        self.assertTrue(checked['sheet_manual_edits'])
+        self.assertEqual({'nodes': 2, 'names': 4}, checked['standalone_verified'])
+        # 沿用路径提交不要求简版更新；Excel人工值保护仍在：候选丢失人工值被拒
+        reuse = self.candidate(rows=self.SEVEN_ROWS, manual=filled)
+        reuse['sheet']['manual_columns'] = {'立项验收流程': ['C', 'D', 'E']}
+        reuse['word'] = dict(source=None); reuse['templates'] = dict(source_dir=None)
+        reuse['sheet']['base_sha256'] = fm.digest(live_sheet)
+        self.assertEqual('reuse', self.prepare(reuse)[0]['actions']['standalone'])
+        lost = self.candidate(rows=self.SEVEN_ROWS, manual={'C2': '2026-12-01'})
+        lost['sheet']['manual_columns'] = {'立项验收流程': ['C', 'D', 'E']}
+        lost['word'] = dict(source=None); lost['templates'] = dict(source_dir=None)
+        with self.assertRaisesRegex(ValueError, '未保留正式表手工填写'):
+            self.prepare(lost)
+        # 同批新简版：人工格须与候选Excel同批一致，否则拒绝；一致则登记新快照
+        spec = self.seven_spec(manual=filled)
+        spec['sheet']['base_sha256'] = fm.digest(live_sheet)
+        spec['standalone']['source'] = str(make_standalone(
+            Path(spec['standalone']['source']).parent / 'x.docx',
+            [('1', '编制方案', '2026-12-01', '', '进行中', '业务部门', self.STAND_NODES[0][2]),
+             ('2', '组织验收', '', '', '', '信息化科', self.STAND_NODES[1][2])], header=self.SEVEN_HEADER))
+        spec['standalone']['built_from_sheet_sha256'] = fm.digest(Path(spec['sheet']['source']))
+        with self.assertRaisesRegex(ValueError, '节点1「编制方案」第4列与流程表D列不一致'.replace('节点1', '1')):
+            self.prepare(spec)
+        spec = self.seven_spec(manual=filled)
+        spec['sheet']['base_sha256'] = fm.digest(live_sheet)
+        result, manifest = self.prepare(spec)
+        self.assertNotEqual(word_before, fm.digest(Path(spec['standalone']['source'])))
+        self.assertEqual('update', result['actions']['standalone'])
+        fm.apply(self.root, manifest)
+        self.assertEqual('进行中', self.ledger()['compilation_companions']['standalone']['manual_snapshot'][0]['E'])
+        # 受管列变化（材料名）而只改人工列映射/删列绕不过：改变取数规则被拒
+        wrong = self.seven_spec(manual=filled)
+        wrong['sheet']['base_sha256'] = fm.digest(self.live(cp.SHEET_NAME))
+        wrong['standalone']['columns'] = {'A': 0, 'B': 1}
+        wrong['standalone'].pop('header_profile'); wrong['standalone']['headers'] = ['序号', '流程名称']
+        wrong['standalone']['format_authorization'] = '试图删去人工列'
+        wrong['standalone'].update(order_column='A', title_column='B', material_column='H')
+        with self.assertRaisesRegex(ValueError, '取数规则'):
+            self.prepare(wrong)
+
+    def test_header_contract_known_custom_legacy_and_pseudo_formats(self):
+        with self.assertRaisesRegex(ValueError, '须指定header_profile'):
+            self.prepare(self.stand_spec(standalone_extra=dict(headers=None, format_authorization=None, columns=None)))
+        spec = self.stand_spec(standalone_extra=dict(format_authorization=''))
+        with self.assertRaisesRegex(ValueError, 'format_authorization'):
+            self.prepare(spec)
+        with self.assertRaisesRegex(ValueError, '表头与登记格式不符'):
+            self.prepare(self.stand_spec(header=('甲', '乙', '丙', '丁')))  # 伪标题
+        with self.assertRaisesRegex(ValueError, '列数不符'):
+            self.prepare(self.stand_spec(header=('序号', '流程名称', '流程进度', '多余列', '应备文件')))
+        with self.assertRaisesRegex(ValueError, '须以「应备文件」开头'):
+            self.prepare(self.stand_spec(header=('序号', '流程名称', '流程进度', '材料')))
+        with self.assertRaisesRegex(ValueError, '表头与登记格式不符'):
+            self.prepare(self.seven_spec(header=['序号', '流程名称', '流程开始时间', '完成时间', '流程进度', '牵头部门',
+                                                '应备文件（按适用路径选用）']))
+        with self.assertRaisesRegex(ValueError, '不可改写'):
+            self.prepare(self.seven_spec(extra=dict(columns={'A': 0, 'B': 1})))
+        with self.assertRaisesRegex(ValueError, '未知的简版格式'):
+            self.prepare(self.seven_spec(extra=dict(header_profile='eight-column')))
+        _, manifest = self.prepare(self.seven_spec())
+        fm.apply(self.root, manifest)
+        self.assertEqual({'present': True, 'registered': True}, self.cli('inventory')['companions']['standalone'])
+        # 旧登记（无表头契约、无链接绑定）仍可核验，但明确记为未覆盖；改版须明确授权格式
+        data = self.ledger()
+        config = data['compilation_companions']['standalone']['config']
+        for key in ('headers', 'format', 'link_binding', 'material_targets'):
+            config.pop(key, None)
+        data['compilation_companions']['standalone'].pop('manual_snapshot', None)
+        data['compilation_companions']['standalone']['config']['columns'] = {'A': 0, 'B': 1}
+        fm.save(self.root / fm.RECORDS[0], data)
+        # 旧登记的Word是七列简版；旧契约列映射只核序号与标题，表头不核
+        result = cp.verify(self.root, self.ledger())
+        self.assertEqual('uncovered-legacy', result['standalone_uncovered']['link_binding'])
+        self.assertEqual('legacy-unspecified', result['standalone_uncovered']['format'])
+        spec = self.seven_spec(); spec['sheet']['base_sha256'] = fm.digest(self.live(cp.SHEET_NAME))
+        spec['standalone'].pop('header_profile')
+        with self.assertRaisesRegex(ValueError, '须指定header_profile'):
+            self.prepare(spec)
+
+    def test_link_targets_are_bound_to_known_materials_and_external_credentials(self):
+        tpl = '文件模板/T001_立项申请表.docx'
+        ok = self.stand_spec(cell_links={(0, '立项申请表'): tpl})
+        self.assertEqual('create', self.prepare(ok)[0]['actions']['standalone'])  # 模板编号→已知索引目标
+        cases = [
+            ('未授权目标.*外部出具', {(1, '第三方测评报告'): tpl}),                  # 第三方测评空来源误绑内部表
+            ('未授权目标', {(0, '论证记录'): tpl}),                                  # 只换标签仍指向原内部文件
+            ('未授权目标', {(1, '验收报告'): tpl}),                                  # T002材料绑到T001文件
+            ('链接文字不是该节点材料文件名', None),
+            ('关系片段指向不存在的书签', {(0, '立项申请表'): '#missing-bookmark'}),
+        ]
+        for message, links in cases:
+            if links is None:
+                spec = self.stand_spec(cell_links={(0, '立项申请表'): tpl})
+                make_standalone(Path(spec['standalone']['source']), [('立项', '编制方案', '', ['立项申请表', '论证记录']),
+                                                                   ('验收', '组织验收', '', ['验收报告', '第三方测评报告'])],
+                                header=('序号', '流程名称', '流程进度', '应备文件'), files=[], cell_links={(0, '立项申请表'): tpl})
+                import xml.etree.ElementTree as ET
+                with zipfile.ZipFile(spec['standalone']['source']) as z:
+                    parts = {n: z.read(n) for n in z.namelist()}
+                parts['word/document.xml'] = parts['word/document.xml'].replace('<w:t>立项申请表</w:t></w:r></w:hyperlink>'.encode(),
+                                                                                  '<w:t>别的名称</w:t></w:r></w:hyperlink>'.encode())
+                with zipfile.ZipFile(spec['standalone']['source'], 'w') as z:
+                    for n, raw in parts.items():
+                        z.writestr(n, raw)
+                spec['standalone']['built_from_sheet_sha256'] = fm.digest(Path(spec['sheet']['source']))
+            else:
+                spec = self.stand_spec(cell_links=links)
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                self.prepare(spec)
+        # 合法外部凭据：显式绑定https出具凭据后接受；未知或内部目标绑定被拒
+        cert = 'https://example.invalid/third-party-report'
+        spec = self.stand_spec(cell_links={(1, '第三方测评报告'): cert},
+                               standalone_extra=dict(material_targets={'第三方测评报告': [cert]}))
+        self.assertEqual('create', self.prepare(spec)[0]['actions']['standalone'])
+        with self.assertRaisesRegex(ValueError, '材料绑定目标不是已知索引'):
+            self.prepare(self.stand_spec(standalone_extra=dict(material_targets={'第三方测评报告': ['文件模板/T404.docx']})))
+        # 旧合约无绑定：不能视为已验
+        _, manifest = self.prepare(ok); fm.apply(self.root, manifest)
+        data = self.ledger()
+        data['compilation_companions']['standalone']['config'].pop('link_binding')
+        fm.save(self.root / fm.RECORDS[0], data)
+        self.assertEqual(1, cp.verify(self.root, self.ledger())['standalone_uncovered']['unbound_cell_links'])
+
+    def test_full_word_relationship_fragment_must_hit_a_bookmark(self):
+        spec = self.candidate(word_files=['#missing-bookmark'])
+        with self.assertRaisesRegex(ValueError, '关系片段指向不存在的书签'):
+            self.prepare(spec)
+        spec = self.candidate(word_files=['#flow_tables'])
+        self.assertEqual('create', self.prepare(spec)[0]['actions']['word'])
+
+    def test_external_issued_templates_cannot_be_relabelled_internal_files(self):
+        self.register()
+        spec = self.candidate(templates={'T001': ('T001_立项申请表.docx', '原附件', 'D1'),
+                                         'T002': ('T002_验收报告参考.docx', '外部出具', None)})
+        spec['sheet']['base_sha256'] = fm.digest(self.live(cp.SHEET_NAME))
+        spec['templates']['items'][1]['issuer'] = '某第三方测评机构'
+        with self.assertRaisesRegex(ValueError, '须在kind_changes写明原因'):
+            self.prepare(spec)
+        spec['templates']['kind_changes'] = [{'code': 'T002', 'reason': '改由第三方出具'}]
+        with self.assertRaisesRegex(ValueError, '只更换类型标签'):
+            self.prepare(spec)
+        (Path(spec['templates']['source_dir']) / 'T002_验收报告参考.docx').write_bytes(b'issued by the third party')
+        self.assertEqual('update', self.prepare(spec)[0]['actions']['templates'])
+        new = self.candidate(templates={'T001': ('T001_立项申请表.docx', '原附件', 'D1'),
+                                        'T002': ('T002_验收报告参考.docx', '外部出具', None)})
+        new['sheet']['base_sha256'] = fm.digest(self.live(cp.SHEET_NAME))
+        new['templates']['items'][1]['issuer'] = '某第三方测评机构'
+        new['templates']['kind_changes'] = [{'code': 'T002', 'reason': '改由第三方出具'}]
+        (Path(new['templates']['source_dir']) / 'T002_验收报告参考.docx').write_bytes(
+            (Path(new['templates']['source_dir']) / 'T001_立项申请表.docx').read_bytes())
+        with self.assertRaisesRegex(ValueError, '不得与内部文件字节相同'):
+            self.prepare(new)
+        stray = self.candidate(); stray['templates']['kind_changes'] = [{'code': 'T001', 'reason': '无变化'}]
+        stray['sheet']['base_sha256'] = fm.digest(self.live(cp.SHEET_NAME))
+        with self.assertRaisesRegex(ValueError, 'kind_changes仅用于'):
+            self.prepare(stray)
+
+    def test_preview_names_protected_history_lock_while_outside_candidate_work_continues(self):
+        self.register_standalone()
+        lock = self.root / fm.COLLECTION / '固定专项' / '~$历史专项.xlsx'
+        lock.write_bytes(b'owner')
+        manifest = self.ledger(); fm.save(self.base / 'preview-manifest.json', manifest)
+        preview = self.cli('preview', '--manifest', self.base / 'preview-manifest.json')
+        self.assertIn('~$历史专项.xlsx', preview['protected_history_blocked'])
+        self.assertIn('受阻命令', preview['protected_history_blocked'])
+        self.assertIn('~$历史专项.xlsx', self.cli('verify', ok=False))
+        self.assertIn('~$历史专项.xlsx', self.cli('apply', '--manifest', self.base / 'preview-manifest.json', ok=False))
+        # 仓外候选准备不受影响
+        prepared, _ = self.prepare(self.stand_spec())
+        self.assertEqual('reuse', prepared['actions']['standalone'])
+        lock.unlink()
+        self.assertNotIn('protected_history_blocked', self.cli('preview', '--manifest', self.base / 'preview-manifest.json'))
 
     def test_old_ledger_without_companions_stays_compatible(self):
         saved = self.ledger()

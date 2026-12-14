@@ -45,13 +45,25 @@ def load(p):
 def save(p, value):
     p = Path(p); p.parent.mkdir(parents=True, exist_ok=True)
     temp = p.with_name(p.name + '.tmp')
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    temp.write_bytes(json_bytes(value))
     os.replace(temp, p)
 
 
 def txt(p, value):
     p = Path(p); p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(value, encoding='utf-8-sig')
+    p.write_bytes(txt_bytes(value))
+
+
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+
+
+def txt_bytes(value):
+    return b'\xef\xbb\xbf' + value.encode('utf-8')
+
+
+def sha_bytes(raw):
+    return hashlib.sha256(raw).hexdigest()
 
 
 def safe(root, rel):
@@ -597,9 +609,7 @@ def apply(root, manifest):
             out.pop('protected_relocations', None)
             out.pop('snapshot_relocations', None)
             result = check(root, out, frozen)
-            save(root / RECORDS[0], out)
-            txt(root / RECORDS[1], directory(out))
-            txt(root / RECORDS[2], '\n'.join(readable_issues(out) or ['无']) + '\n')
+            issues_text = '\n'.join(readable_issues(out) or ['无']) + '\n'
             note = report(out, plan, version, out['previous_version'], old)
             if book_plan:
                 action = {'create': '新增', 'update': '更新', 'reuse': '正文未变，沿用'}[book_plan['action']]
@@ -608,6 +618,15 @@ def apply(root, manifest):
             if companion_plan:
                 line = companions.note_line(companion_plan) + '\n'
                 note = note.replace('最新文件目录', line + '最新文件目录', 1)
+            # 先把将要写入的记录后值登记进事务，恢复时才能证明现值属于本事务
+            record['records_after'] = {RECORDS[0]: sha_bytes(json_bytes(out)),
+                                       RECORDS[1]: sha_bytes(txt_bytes(directory(out))),
+                                       RECORDS[2]: sha_bytes(txt_bytes(issues_text)),
+                                       record['version_note']: sha_bytes(txt_bytes(note))}
+            save(transaction / 'transaction.json', record)
+            save(root / RECORDS[0], out)
+            txt(root / RECORDS[1], directory(out))
+            txt(root / RECORDS[2], issues_text)
             txt(root / record['version_note'], note)
             save(transaction / '版本台账.json', out)
             record.update(phase='committed', result=result); save(transaction / 'transaction.json', record)
@@ -618,6 +637,52 @@ def apply(root, manifest):
             raise RuntimeError('执行失败，保留现场：' + str(transaction) + '；' + str(exc)) from exc
     finally:
         lock.unlink()
+
+
+def _present(root, rel):
+    path = safe(root, rel)
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ValueError('记录位置不是文件，停止恢复：' + rel)
+    return digest(path)
+
+
+def preflight_recover(root, transaction, record):
+    """Prove every record/note about to be moved belongs to this transaction before touching anything."""
+    after = record.get('records_after')
+    legacy = None
+    saved = transaction / '版本台账.json'
+    if after is None and saved.is_file():
+        legacy = digest(saved)  # 旧事务无后值：仅在完整成功保存过版本台账时能证明台账归属
+    bad, records = [], {}
+    for rel, before in record['records'].items():
+        now = _present(root, rel); records[rel] = now
+        allowed = {before}
+        if after is not None:
+            allowed.add(after.get(rel))
+        elif rel == RECORDS[0] and legacy:
+            allowed.add(legacy)
+        if now not in allowed:
+            bad.append(rel)
+    note = _present(root, record['version_note'])
+    allowed = {None} | ({after.get(record['version_note'])} if after is not None else set())
+    if note not in allowed:
+        bad.append(record['version_note'])
+    if bad:
+        raise ValueError('现有记录不能证明属于本事务（' + ('旧事务缺少后值证据，保守拒绝' if after is None else '含事务之外的改动')
+                         + '），未移动任何对象，现存文件保持原位：' + '；'.join(bad))
+    return observe(root, record) | {'records': records, 'note': note}
+
+
+def observe(root, record):
+    import companions
+    observed = {'records': {rel: _present(root, rel) for rel in record['records']},
+                'note': _present(root, record['version_note']), 'managed': scan(root, MANAGED),
+                'book': {rel: _present(root, rel) for rel in set(record.get('book_before', {})) | set(record.get('book_after', {}))}}
+    scope = set(record.get('companions_before') or {}) | set(record.get('companions_after') or {})
+    observed['companions'] = companions.scan_live(root, scope) if scope else {}
+    return observed
 
 
 def recover(root, rel):
@@ -644,7 +709,10 @@ def recover(root, rel):
             raise ValueError('PDF恢复备份损坏')
     import companions
     companions.check_recoverable(root, transaction, record)
+    observed = preflight_recover(root, transaction, record)
     evidence = transaction / ('failed-live-' + datetime.now().strftime('%H%M%S_%f'))
+    if observe(root, record) != observed:
+        raise ValueError('预检之后现场对象又发生变化，停止恢复且未移动任何对象')
     for prefix in MANAGED:
         target = safe(root, prefix)
         if target.exists():
@@ -661,10 +729,14 @@ def recover(root, rel):
     for rel, sha in record['records'].items():
         target = safe(root, rel)
         if target.exists():
+            if digest(target) != observed['records'][rel]:
+                raise ValueError('恢复途中记录被改动，保留现场：' + rel)
             hold = evidence / rel; hold.parent.mkdir(parents=True, exist_ok=True); target.rename(hold)
         if sha: shutil.copy2(transaction / 'before' / rel, target)
     note = safe(root, record['version_note'])
     if note.exists():
+        if digest(note) != observed['note']:
+            raise ValueError('恢复途中版本说明被改动，保留现场')
         (evidence / '说明').mkdir(parents=True, exist_ok=True); note.rename(evidence / '说明' / note.name)
     if scan(root, MANAGED) != record['before'] or record_snapshot(root) != record['records']:
         raise ValueError('恢复后验证失败，保留现场')
@@ -746,6 +818,10 @@ def main():
                   'companions': companion_view}
         if (old or {}).get('compilation_companions'):
             result['companions_drift'] = companions.drift_report(root, old['compilation_companions'])
+        try:
+            protected(root)
+        except ValueError as exc:
+            result['protected_history_blocked'] = str(exc)  # 受保护历史（含Excel）锁：preview明示阻断，仓外候选准备不受影响
     else:
         result = apply(root, load(args.manifest))
     print(json.dumps(result, ensure_ascii=False, indent=2))

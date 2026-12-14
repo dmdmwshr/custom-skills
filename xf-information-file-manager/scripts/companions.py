@@ -602,6 +602,8 @@ def validate_word(info, coverage, sections, manifest, layout):
     file_links, web = [], 0
     for target in info['files']:
         kind, value = _check_file_link(target, layout, '完整Word')
+        if kind == 'internal' and value and value not in info['bookmarks']:
+            raise ValueError('完整Word关系片段指向不存在的书签：' + target)
         if kind == 'web':
             web += 1
         elif kind == 'file':
@@ -613,24 +615,61 @@ def validate_word(info, coverage, sections, manifest, layout):
 # ---------------------------------------------------------------- standalone Word (optional derived output)
 
 STANDALONE_FORBIDDEN = re.compile(r'(?<![A-Za-z0-9])[TF]\d{3}(?![0-9])|[〔〕]')
+LAST_HEADER_PREFIX = '应备文件'
+PROFILES = {
+    # 现行目标七列：序号、流程名称、开始、完成、进度、牵头部门 + 应备文件（逐行只列文件名）
+    'seven-column': {'sheet': '软件开发', 'first_row': 6, 'order_column': 'A', 'title_column': 'B', 'material_column': 'H',
+                     'columns': {'A': 0, 'B': 1, 'C': 2, 'D': 3, 'E': 4, 'F': 5},
+                     'headers': ['序号', '流程名称', '流程开始时间', '完成时间（预计最快完成时间）', '流程进度', '牵头部门']},
+}
+CORE_KEYS = ('sheet', 'first_row', 'order_column', 'title_column', 'material_column', 'name_cut', 'columns', 'forbid_headers')
 
 
 def standalone_config(spec, previous=None):
-    """Normalise the optional standalone-Word config; a registered one is reused as is."""
+    """Normalise the optional standalone-Word contract; a registered contract is reused as is."""
     if not spec or not spec.get('source'):
         if previous:
             return copy.deepcopy(previous['config'])
         raise ValueError('首次登记独立简版Word必须提供候选source')
-    for key in ('sheet', 'first_row', 'order_column', 'title_column', 'material_column'):
-        if spec.get(key) in (None, ''):
-            raise ValueError('独立简版Word配置缺少' + key)
-    config = {'sheet': spec['sheet'], 'first_row': int(spec['first_row']), 'order_column': spec['order_column'],
-              'title_column': spec['title_column'], 'material_column': spec['material_column'],
-              'name_cut': spec.get('name_cut', '〔'),
-              'columns': copy.deepcopy(spec.get('columns') or {spec['order_column']: 0, spec['title_column']: 1}),
-              'forbid_headers': list(spec.get('forbid_headers') or ['备注'])}
-    if previous and previous['config'] != config:
-        raise ValueError('改变独立简版Word取数规则须先停用并说明，不得随候选静默更改')
+    profile, custom = spec.get('header_profile'), spec.get('headers')
+    if profile and custom:
+        raise ValueError('header_profile与自定义headers不能同时给出')
+    if profile:
+        if profile not in PROFILES:
+            raise ValueError('未知的简版格式配置：' + str(profile))
+        base = copy.deepcopy(PROFILES[profile]); base['format'] = profile
+        base.update({k: spec[k] for k in ('sheet', 'first_row', 'order_column', 'title_column', 'material_column',
+                                          'name_cut', 'forbid_headers') if spec.get(k) not in (None, '')})
+        base.setdefault('name_cut', '〔'); base.setdefault('forbid_headers', ['备注'])
+        if spec.get('columns') and {k: int(v) for k, v in spec['columns'].items()} != base['columns']:
+            raise ValueError('已知格式的列映射不可改写；需要不同列请用经授权的自定义headers')
+        config = base
+    elif custom:
+        if not str(spec.get('format_authorization') or '').strip():
+            raise ValueError('自定义简版表头须在format_authorization写明授权依据，任意表头不得进入现行格式')
+        if not isinstance(custom, list) or not custom or any(not str(h).strip() for h in custom):
+            raise ValueError('自定义headers须为非空表头列表（不含末列应备文件）')
+        for key in ('sheet', 'first_row', 'order_column', 'title_column', 'material_column'):
+            if spec.get(key) in (None, ''):
+                raise ValueError('独立简版Word配置缺少' + key)
+        config = {'format': 'custom', 'authorization': spec['format_authorization'], 'headers': list(custom),
+                  'sheet': spec['sheet'], 'first_row': spec['first_row'], 'order_column': spec['order_column'],
+                  'title_column': spec['title_column'], 'material_column': spec['material_column'],
+                  'name_cut': spec.get('name_cut', '〔'),
+                  'columns': copy.deepcopy(spec.get('columns') or {spec['order_column']: 0, spec['title_column']: 1}),
+                  'forbid_headers': list(spec.get('forbid_headers') or ['备注'])}
+    else:
+        raise ValueError('须指定header_profile（如seven-column）或带授权的自定义headers；旧版本改版也须明确授权格式')
+    config['first_row'] = int(config['first_row'])
+    config['columns'] = {k: int(v) for k, v in config['columns'].items()}
+    config['link_binding'] = True
+    config['material_targets'] = copy.deepcopy(spec.get('material_targets') or {})
+    if previous:
+        old = previous['config']
+        if any(old.get(k) != config.get(k) for k in CORE_KEYS):
+            raise ValueError('改变独立简版Word取数规则须先停用并说明，不得随候选静默更改')
+        if old.get('headers') and old['headers'] != config['headers'] and not str(spec.get('format_authorization') or '').strip():
+            raise ValueError('改变已登记的简版表头须写明format_authorization')
     return config
 
 
@@ -647,6 +686,17 @@ def _cell_lines(tc):
     return [x.strip() for x in lines if x.strip()]
 
 
+def _cell_links(tc, rels):
+    links = []
+    for h in tc.iter(W + 'hyperlink'):
+        text = ''.join(t.text or '' for t in h.iter(W + 't')).strip()
+        if h.get(W + 'anchor'):
+            links.append({'text': text, 'target': '#' + h.get(W + 'anchor')})
+        elif h.get(R + 'id') in rels:
+            links.append({'text': text, 'target': rels[h.get(R + 'id')][0]})
+    return links
+
+
 def read_standalone(path):
     try:
         z = zipfile.ZipFile(path)
@@ -656,10 +706,15 @@ def read_standalone(path):
         if 'word/document.xml' not in z.namelist():
             raise ValueError('独立简版Word缺少正文：' + str(path))
         root = ET.fromstring(z.read('word/document.xml'))
+        rels = _rels(z, 'word/document.xml')
     body = root.find(W + 'body')
     tables = body.findall(W + 'tbl') if body is not None else []
-    rows = [[_cell_lines(tc) for tc in tr.findall(W + 'tc')] for t in tables[:1] for tr in t.findall(W + 'tr')]
-    return {'tables': len(tables), 'rows': rows}
+    rows, links = [], []
+    for t in tables[:1]:
+        for tr in t.findall(W + 'tr'):
+            cells = tr.findall(W + 'tc')
+            rows.append([_cell_lines(tc) for tc in cells]); links.append([_cell_links(tc, rels) for tc in cells])
+    return {'tables': len(tables), 'rows': rows, 'links': links}
 
 
 def docx_parts(path):
@@ -677,7 +732,7 @@ def part_diff(path, registered):
 
 
 def expected_nodes(book, config):
-    """Nodes, order, titles and material file names derived from the process sheet itself."""
+    """Nodes, order, titles, material file names and their declared basis, derived from the process sheet."""
     sheet = book['sheets'].get(config['sheet'])
     if sheet is None:
         raise ValueError('独立简版Word取数工作表不存在：' + config['sheet'])
@@ -687,7 +742,7 @@ def expected_nodes(book, config):
         title = cells.get(config['title_column'] + str(r), '').strip()
         if not title:
             continue
-        names = []
+        names, meta = [], {}
         for line in cells.get(config['material_column'] + str(r), '').split('\n'):
             line = line.strip()
             if not line:
@@ -695,32 +750,67 @@ def expected_nodes(book, config):
             name = line.split(cut)[0].strip() if cut else line
             if not name:
                 raise ValueError('材料行缺少文件名：' + config['sheet'] + '!' + config['material_column'] + str(r))
+            rest = line[len(line.split(cut)[0]):] if cut else ''
             names.append(name)
+            meta[name] = {'templates': sorted(set(CODE.findall(rest))), 'sources': sorted(set(SOURCE_CODE.findall(rest))),
+                          'external': '外部出具' in rest}
         if not names:
             raise ValueError('流程节点缺少应备材料：' + config['sheet'] + '!' + config['material_column'] + str(r))
         nodes.append({'row': r, 'order': cells.get(config['order_column'] + str(r), '').strip(), 'title': title,
-                      'names': names,
+                      'names': names, 'meta': meta,
                       'cols': {c: cells.get(c + str(r), '').replace('\n', '').strip() for c in config['columns']}})
     if not nodes:
         raise ValueError('独立简版Word取数工作表没有流程节点：' + config['sheet'])
     return nodes
 
 
-def validate_standalone(path, nodes, config, layout):
-    """Independent check: title, order, per-node file names, missing items, links; no generator involved."""
+def manual_snapshot(nodes, manual):
+    return [{c: n['cols'][c] for c in sorted(manual) if c in n['cols']} for n in nodes]
+
+
+def _allowed_targets(config, node, name, templates, sources):
+    info = node['meta'].get(name) or {}
+    allowed = {templates[c] for c in info.get('templates', []) if c in templates}
+    allowed |= {sources[c] for c in info.get('sources', []) if c in sources}
+    allowed |= set((config.get('material_targets') or {}).get(name, []))
+    return allowed
+
+
+def check_material_targets(config, layout):
+    """Bound targets must be known live members or https credentials; nothing is guessed."""
+    for name, targets in (config.get('material_targets') or {}).items():
+        if not isinstance(targets, list) or not targets:
+            raise ValueError('material_targets须为非空目标列表：' + name)
+        for target in targets:
+            if str(target).lower().startswith('https://'):
+                continue
+            if target not in layout or layout[target].get('kind') not in ('template', 'compilation_path', 'archive_path'):
+                raise ValueError('材料绑定目标不是已知索引内的成员或https凭据：' + name + ' -> ' + str(target))
+
+
+def validate_standalone(path, nodes, config, layout, manual=(), fresh=True, snapshot=None, templates=None, sources=None):
+    """Independent check: header contract, title, order, per-node names, manual-column semantics, link bindings."""
     info = read_standalone(path)
     if info['tables'] != 1:
         raise ValueError('独立简版Word须恰有一张流程表，实际' + str(info['tables']) + '张')
-    rows = info['rows']
-    width = max(list(config['columns'].values()) + [1]) + 2
-    if not rows or any(len(r) < width for r in rows):
-        raise ValueError('独立简版Word表格列数不足，应含' + str(width) + '列及末列应备文件')
+    rows, links = info['rows'], info['links']
+    templates, sources = templates or {}, sources or {}
+    contract = config.get('headers')
+    width = (len(contract) + 1) if contract else max(list(config['columns'].values()) + [1]) + 2
+    if not rows or any(len(r) < width for r in rows) or (contract and any(len(r) != width for r in rows)):
+        raise ValueError('独立简版Word表格列数不符，应' + ('恰为' if contract else '至少') + str(width) + '列且末列为应备文件')
     problems = []
-    header = ''.join(''.join(c) for c in rows[0])
+    header_cells = [''.join(c) for c in rows[0]]
+    header = ''.join(header_cells)
+    if contract:
+        if header_cells[:-1] != contract:
+            problems.append('表头与登记格式不符：应为' + '｜'.join(contract) + '，实际' + '｜'.join(header_cells[:-1]))
+        if not header_cells[-1].startswith(LAST_HEADER_PREFIX):
+            problems.append('末列表头须以「' + LAST_HEADER_PREFIX + '」开头')
     for forbidden in config.get('forbid_headers') or []:
         if forbidden in header:
             problems.append('简版表头不得含「' + forbidden + '」列')
-    body = rows[1:]
+    body = rows[1:]; body_links = links[1:]
     word_keys = [(''.join(r[config['columns'].get(config['order_column'], 0)]),
                   ''.join(r[config['columns'].get(config['title_column'], 1)])) for r in body]
     exp_keys = [(n['order'], n['title']) for n in nodes]
@@ -733,13 +823,25 @@ def validate_standalone(path, nodes, config, layout):
         problems.append('节点顺序与流程表不一致')
     if not missing and not extra and len(body) != len(nodes):
         problems.append(f'节点行数{len(body)}与流程表{len(nodes)}不符（含重复行）')
-    total = 0
+    total, unbound = 0, 0
+    manual = set(manual)
     if word_keys == exp_keys and len(body) == len(nodes):
-        for node, row in zip(nodes, body):
+        for index, (node, row, row_links) in enumerate(zip(nodes, body, body_links)):
             names = row[-1]; total += len(node['names']); tag = f"{node['order']}「{node['title']}」"
-            for col, index in config['columns'].items():
-                if ''.join(row[index]) != node['cols'][col]:
-                    problems.append(f'{tag}第{index + 1}列与流程表{col}列不一致')
+            for col, position in config['columns'].items():
+                actual = ''.join(row[position])
+                if col in manual:
+                    # 人工列：新候选须与候选Excel现值同批一致；沿用旧简版则只核登记快照，不随Excel独立人工更改而失败
+                    if fresh:
+                        want = node['cols'][col]
+                    elif snapshot is not None and index < len(snapshot) and col in snapshot[index]:
+                        want = snapshot[index][col]
+                    else:
+                        continue
+                else:
+                    want = node['cols'][col]
+                if actual != want:
+                    problems.append(f'{tag}第{position + 1}列与' + ('登记快照' if col in manual and not fresh else '流程表') + f'{col}列不一致')
             lost = list(node['names']); extras = []
             for name in names:
                 if name in lost:
@@ -755,19 +857,39 @@ def validate_standalone(path, nodes, config, layout):
             for name in names:
                 if STANDALONE_FORBIDDEN.search(name):
                     problems.append(f'{tag}文件名含模板号、文号或说明符号：' + name)
+            for link in row_links[-1]:
+                if link['text'] not in node['names']:
+                    problems.append(f"{tag}链接文字不是该节点材料文件名：{link['text']}")
+                    continue
+                if not config.get('link_binding'):
+                    unbound += 1; continue
+                try:
+                    kind, value = resolve_link(link['target'])
+                except ValueError as exc:
+                    problems.append(f"{tag}「{link['text']}」{exc}"); continue
+                if kind == 'internal':
+                    continue  # 书签是否存在由下方文档级检查核对
+                if value not in _allowed_targets(config, node, link['text'], templates, sources):
+                    problems.append(f"{tag}材料「{link['text']}」链接指向未授权目标：{link['target']}"
+                                    + ('（该材料为外部出具，无绑定的出具凭据）' if node['meta'].get(link['text'], {}).get('external') else ''))
     docx = read_docx(path)
     for name in docx['anchors'] + docx['refs']:
         if name and name not in docx['bookmarks']:
             problems.append('内部链接指向不存在的书签：' + name)
     for target in docx['files']:
         try:
-            _check_file_link(target, layout, '独立简版Word')
+            kind, value = _check_file_link(target, layout, '独立简版Word')
+            if kind == 'internal' and value and value not in docx['bookmarks']:
+                problems.append('关系片段指向不存在的书签：' + target)
         except ValueError as exc:
             problems.append(str(exc))
     if problems:
         raise ValueError('独立简版Word校验未通过（共' + str(len(problems)) + '项）：' + '；'.join(problems[:10]))
     return {'nodes': len(nodes), 'names': total, 'columns': len(rows[0]),
-            'file_links': len(docx['files']), 'internal_links': len(docx['anchors'])}
+            'file_links': len(docx['files']), 'internal_links': len(docx['anchors']),
+            'format': config.get('format', 'legacy-unspecified'),
+            'link_binding': 'bound' if config.get('link_binding') else 'uncovered-legacy',
+            'unbound_cell_links': unbound}
 
 
 # ---------------------------------------------------------------- live scope
@@ -1062,6 +1184,22 @@ def _templates(root, spec, previous, manifest, live, revision):
     extra = sorted(set(present) - {i['file'] for i in items})
     if extra:
         raise ValueError('模板候选目录含未登记文件：' + '、'.join(extra))
+    internal_bytes = {i['sha256']: i['code'] for i in items if i['kind'] != '外部出具'}
+    for item in items:
+        if item['kind'] == '外部出具' and item['sha256'] in internal_bytes:
+            raise ValueError('外部出具模板不得与内部文件字节相同（只换标签不构成外部出具）：' + item['code']
+                             + ' 与 ' + internal_bytes[item['sha256']])
+    changes = {c.get('code'): c for c in spec.get('kind_changes') or []}
+    for old in prev['items']:
+        now = next((i for i in items if i['code'] == old['code']), None)
+        if now is None or now['kind'] == old['kind'] or '外部出具' not in (now['kind'], old['kind']):
+            continue
+        if not str((changes.pop(old['code'], None) or {}).get('reason', '')).strip():
+            raise ValueError('模板类型由「' + old['kind'] + '」改为「' + now['kind'] + '」须在kind_changes写明原因：' + old['code'])
+        if now['sha256'] == old['sha256']:
+            raise ValueError('只更换类型标签而文件字节未变，不予接受：' + old['code'])
+    if changes:
+        raise ValueError('kind_changes仅用于内部/外部出具互转，含未登记或不适用的编号：' + '、'.join(sorted(map(str, changes))))
     requested = {}
     for r in spec.get('retired', []):
         if not str(r.get('reason', '')).strip():
@@ -1233,7 +1371,15 @@ def prepare_record(root, manifest, old, spec):
                 raise ValueError('软件开发节点、材料名称或链接的受管内容变化，独立简版Word须与Excel、完整Word同批重新制作（'
                                  '在spec.standalone提供新候选）')
             st_path = fm.safe(root, prev_st['path'])
-        st_summary = validate_standalone(st_path, expected_nodes(book, st_config), st_config, layout)
+        fresh = bool(st_spec and st_spec.get('source'))
+        check_material_targets(st_config, layout)
+        st_manual = set((config.get('manual_columns') or {}).get(st_config['sheet'], [])) & set(st_config['columns'])
+        st_nodes = expected_nodes(book, st_config)
+        st_summary = validate_standalone(
+            st_path, st_nodes, st_config, layout, manual=st_manual, fresh=fresh,
+            snapshot=None if fresh else prev_st.get('manual_snapshot'),
+            templates={i['code']: i['path'] for i in items},
+            sources={c: v['target'] for c, v in ((source_index or {}).get('codes') or {}).items()})
         st_sha = fm.digest(st_path)
         standalone_action = 'create' if not prev_st else (
             'reuse' if prev_st['sha256'] == st_sha and live.get(standalone_rel()) == st_sha else 'update')
@@ -1242,7 +1388,10 @@ def prepare_record(root, manifest, old, spec):
         standalone = {'path': standalone_rel(), 'sha256': st_sha, 'config': st_config, 'sheet_managed_sha256': st_managed,
                       'built_from_sheet_sha256': (st_spec or {}).get('built_from_sheet_sha256')
                       if standalone_action != 'reuse' else prev_st.get('built_from_sheet_sha256'),
-                      'parts': docx_parts(st_path), **st_summary}
+                      'parts': docx_parts(st_path), **st_summary,
+                      'manual_snapshot': manual_snapshot(st_nodes, st_manual) if fresh else prev_st.get('manual_snapshot')}
+        if standalone['manual_snapshot'] is None:
+            del standalone['manual_snapshot']
         standalone_state = {'registered': True, 'action': standalone_action, **st_summary}
     else:
         legacy = fm.safe(root, standalone_rel())
@@ -1462,7 +1611,7 @@ def note_line(plan):
 
 # ---------------------------------------------------------------- verify
 
-def verify_live(root, manifest, record, live):
+def verify_live(root, manifest, record, live, summary=None):
     """Re-check links, references and coverage of the registered files against the current ledger."""
     fm = _fm()
     items = record['templates']['items']
@@ -1481,7 +1630,15 @@ def verify_live(root, manifest, record, live):
     validate_word(info, record['word']['coverage'], record['word'].get('sections'), manifest, layout)
     if record.get('standalone'):
         st = record['standalone']
-        validate_standalone(fm.safe(root, st['path']), expected_nodes(book, st['config']), st['config'], layout)
+        st_manual = set((record['sheet']['config'].get('manual_columns') or {}).get(st['config']['sheet'], [])) \
+            & set(st['config']['columns'])
+        verified = validate_standalone(
+            fm.safe(root, st['path']), expected_nodes(book, st['config']), st['config'], layout, manual=st_manual,
+            fresh=False, snapshot=st.get('manual_snapshot'),
+            templates={i['code']: i['path'] for i in items},
+            sources={c: v['target'] for c, v in ((record['sheet'].get('source_index') or {}).get('codes') or {}).items()})
+        if summary is not None:
+            summary['standalone'] = verified
     return manual
 
 
@@ -1503,7 +1660,8 @@ def verify(root, manifest):
             state = '缺失' if rel not in live else ('出现未登记文件' if rel not in registered else '被修改')
             raise ValueError('配套成果' + state + '：' + rel + '；现物摘要 ' + str(live.get(rel))[:16]
                              + '，登记摘要 ' + str(registered.get(rel))[:16])
-    manual = verify_live(root, manifest, record, live)
+    detail = {}
+    manual = verify_live(root, manifest, record, live, detail)
     for item in record['templates']['items']:
         for source in template_sources(item):
             doc = next((d for d in manifest['documents'] if d['id'] == source['doc_id']), None)
@@ -1513,4 +1671,8 @@ def verify(root, manifest):
               'templates': len(record['templates']['items']), 'sheet_manual_edits': manual}
     if record.get('standalone'):
         result['standalone_verified'] = {'nodes': record['standalone']['nodes'], 'names': record['standalone']['names']}
+        verified = detail.get('standalone') or {}
+        if verified.get('link_binding') == 'uncovered-legacy' or verified.get('format') == 'legacy-unspecified':
+            result['standalone_uncovered'] = {'format': verified.get('format'), 'link_binding': verified.get('link_binding'),
+                                              'unbound_cell_links': verified.get('unbound_cell_links', 0)}
     return result
