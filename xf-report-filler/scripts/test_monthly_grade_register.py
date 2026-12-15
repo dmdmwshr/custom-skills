@@ -462,6 +462,20 @@ class MonthlyGradeRegisterMonthTests(unittest.TestCase):
             self.assertEqual(record["ignored_yellow_errors"][0]["description"], "卷内应有的某文书缺失（私账问题）")
             self.assertNotIn("私账问题", mgr.product_office_text(record))
 
+    def test_pending_register_roles_do_not_become_person_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "产品巡查底册.docx"
+            doc = Document()
+            for line in ("大队：宜兴大队", "题名：测试案卷", "编号：3202", "立卷人：待核对", "检查人：李四"):
+                doc.add_paragraph(line)
+            doc.save(path)
+
+            record, = mgr.parse_product_register(path)
+
+        self.assertFalse(record["no_case"])
+        self.assertEqual(record["立卷人"], "")
+        self.assertEqual(record["检查人"], "李四")
+
     def test_product_archive_review_date_uses_bulletin_month(self):
         batch = mgr.build_product_batch(
             [

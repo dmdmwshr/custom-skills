@@ -207,6 +207,10 @@ def plan(year, month, args, today=None):
     step("qa-baseline", [*base, "qa", "baseline", *ym, *context, "--qa-dir", str(qa_dir)], "必须在生成之前；冻结实际使用的脚本、配置、模板、名册、快照、覆盖文件。", windows_only=True)
     step("grade-apply", [*base, "run", "--stage", "grade", *ym, *context, "--apply"], "写 Word/Excel，需在用户交互桌面会话。", windows_only=True)
     step("root-apply", [*base, "run", "--stage", "root", *ym, *context, "--apply"], f"模式：{'pending（待补）' if mode == 'pending' else 'pending；定稿另用 root --mode final-audit'}", windows_only=True)
+    nxt.append({
+        "step": "qa-problem-photo-archive",
+        "note": "在成绩月份的错误照片留档中逐条回查有效扣分项及对应原页。核对案卷角色来源，记录未覆盖的照片和待核人员。参见 references/monthly/common_case_scoring.md。",
+    })
     nxt.append({"step": "qa-render-and-look", "note": "导出 PDF/PNG 逐页看图，把 inspection 里的 unknown 改成 passed/not_applicable/failed，再 qa finalize、qa verify（同一 --qa-dir）。"})
     return {
         "year": year, "month": month, "scoreYear": where["score_year"], "scoreMonth": where["score_month"],

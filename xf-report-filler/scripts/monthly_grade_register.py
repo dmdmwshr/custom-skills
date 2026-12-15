@@ -627,10 +627,10 @@ def parse_product_register(path):
                 record["题名"] = line.split("：", 1)[1].strip()
             elif line.startswith("编号："):
                 record["编号"] = line.split("：", 1)[1].strip()
-            elif line.startswith("立卷人："):
-                record["立卷人"] = line.split("：", 1)[1].strip()
-            elif line.startswith("检查人："):
-                record["检查人"] = line.split("：", 1)[1].strip()
+            elif line.startswith(("立卷人：", "检查人：")):
+                role, name = line.split("：", 1)
+                name = name.strip()
+                record[role] = "" if name == PERSONAL_RULES.get("mismatch_marker", "待核对") else name
             elif line == "错误" or re.fullmatch(r"\d+\s*[、.．]?", line):
                 continue
             elif line.startswith("扣分"):

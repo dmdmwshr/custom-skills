@@ -69,6 +69,29 @@ def existing_status(path):
     return {"path": str(path), "exists": path.exists(), "is_dir": path.is_dir() if path.exists() else False}
 
 
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp"}
+
+
+def error_photo_status(directory, product_records):
+    status = existing_status(directory)
+    paths = sorted(
+        path.name
+        for path in directory.iterdir()
+        if not path.name.startswith(("~$", "."))
+        and path.suffix.lower() in IMAGE_SUFFIXES
+        and path.is_file()
+        and path.stat().st_size > 0
+    ) if status["is_dir"] else []
+    status["image_count"] = len(paths)
+    status["images"] = paths
+    status["effective_deduction_count"] = (
+        sum(len(record["deductions"]) for record in product_records)
+        if product_records is not None else None
+    )
+    # The number of images alone cannot establish the evidence coverage of individual findings.
+    return status
+
+
 def scan_pending_text(path, marker="【待补】"):
     path = Path(path)
     if not path.exists() or path.is_dir():
@@ -251,6 +274,7 @@ def run(args):
 
     product_detail_leaks = []
     person_match_issues = []
+    product_records = None
     if product_register and Path(product_register).exists():
         try:
             product_records = grade_register.parse_product_register(product_register)
@@ -265,6 +289,31 @@ def run(args):
             warnings.append({"message": "审计产品/个人统计风险时失败", "error": str(exc)})
     warnings.extend(product_detail_leaks)
     warnings.extend(person_match_issues)
+    for record in product_records or []:
+        missing_roles = [role for role in ("立卷人", "检查人") if not record[role]]
+        if not record["no_case"] and missing_roles:
+            warnings.append({
+                "type": "product_case_roles_missing",
+                "message": "按备考表或同案明确载明相同角色的记录核对人员；未证实的字段保留待核。",
+                "大队": record["大队"],
+                "项目编号": record["编号"],
+                "missing_roles": missing_roles,
+            })
+
+    photo_name = workflow.score_subdir_map(args.score_year, args.score_month, config)["error_photo_archive"]
+    error_photos = error_photo_status(score_dir / photo_name, product_records)
+    if score_dir.is_dir() and not error_photos["is_dir"]:
+        warnings.append({
+            "type": "error_photo_archive_missing",
+            "message": "成绩月份的错误照片留档目录缺失或路径被文件占用。",
+            "path": error_photos["path"],
+        })
+    elif error_photos["effective_deduction_count"] and not error_photos["image_count"]:
+        warnings.append({
+            "type": "error_photo_archive_empty",
+            "message": "底册有有效扣分项，照片目录中未见可盘点的非空图片文件。",
+            "path": error_photos["path"],
+        })
 
     staff_report, staff_blockers, staff_warnings = staff_roster_consistency(args, config, template_result, bulletin_dir)
     # Roster problems are reported here as warnings; the root stage itself refuses to write column B without a clean roster.
@@ -292,6 +341,7 @@ def run(args):
                 "base_info": str(base_info) if base_info else None,
             },
             "outputs": grade_outputs,
+            "error_photo_archive": error_photos,
         },
         "staff_roster": staff_report,
         "data_sources": {

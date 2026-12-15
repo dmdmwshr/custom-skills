@@ -111,6 +111,24 @@ class MonthlyWorkflowAuditTests(unittest.TestCase):
         self.assertTrue(result["ok"], result["blockers"])
         self.assertEqual(result["score"]["input_files"]["product_register"].split("\\")[-1], "2026年6月产品巡查底册（不发）.docx")
         self.assertIn("monthly_report", result["score"]["outputs"])
+        self.assertTrue(result["score"]["error_photo_archive"]["path"].endswith("2026年6月错误照片留档"))
+        self.assertIn("error_photo_archive_missing", [warning.get("type") for warning in result["warnings"]])
+
+    def test_error_photo_audit_counts_images_not_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "2026年11月错误照片留档"
+            product_records = [{"deductions": [{}, {}]}]
+            self.assertFalse(audit.error_photo_status(directory, product_records)["is_dir"])
+            self.assertFalse(directory.exists())
+            directory.mkdir()
+            (directory / "记录.txt").write_text("来源", encoding="utf-8")
+            (directory / "未保存.png").touch()
+            (directory / "惠山1.PNG").write_bytes(b"example image file")
+            result = audit.error_photo_status(directory, product_records)
+            self.assertEqual(result["images"], ["惠山1.PNG"])
+            self.assertEqual(result["image_count"], 1)
+            self.assertEqual(result["effective_deduction_count"], 2)
+            self.assertIsNone(audit.error_photo_status(directory, None)["effective_deduction_count"])
 
     def audit_with_case_source(self, prepare):
         from test_feishu_case_source import standard
