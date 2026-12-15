@@ -34,6 +34,8 @@
 
 ## 验收点
 
+- 当批包含 AI 评审时，另按[从原卷评审](../../../xf-product-case-registry/references/case-review-wording.md#从原卷评审)核对原包版本、逐页记录、各函标题和正文、跨案同类反查、人工裁决及扣分归并。制表校验不能证明查卷完整。仅查漏时核正式底册和成绩保持原值。
+
 - dry-run 摘要列出源文件路径、sheet、行列、段落号、warning 和 blocker。
 - 生成后按成品类型完成独立视觉收据，并核对 Word/Excel 均不包含禁止公开内容；收据缺失时只能标记 `qa_pending`。
 - 已知 warning 保留在最终摘要中，便于人工复核。

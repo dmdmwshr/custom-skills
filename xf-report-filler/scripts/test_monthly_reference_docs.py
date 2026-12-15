@@ -45,6 +45,23 @@ class MonthlyReferenceDocsTests(unittest.TestCase):
         self.assertTrue(path.exists(), f"reference doc missing: {value}")
         return path
 
+    def test_review_from_originals_routes(self):
+        root = SCRIPT_DIR.parent
+        monthly = root / "references" / "monthly"
+        for path in [root / "SKILL.md", *(monthly / (s + ".md") for s in (
+            "00_workflow_router", "runbook", "source_product_register",
+            "validation_and_audit", "common_case_scoring",
+        ))]:
+            with self.subTest(path=path):
+                text = path.read_text(encoding="utf-8")
+                self.assertIn("case-review-wording.md#从原卷评审", text)
+        register = (monthly / "source_product_register.md").read_text(encoding="utf-8")
+        for phrase in ("照册登记", "独立查原卷", "仅查漏", "保留现分"):
+            self.assertIn(phrase, register)
+        scoring = (monthly / "common_case_scoring.md").read_text(encoding="utf-8")
+        for phrase in ("主承办人", "最后有效审批人", "不能跨批套用"):
+            self.assertIn(phrase, scoring)
+
     def test_reference_docs_cover_config_objects(self):
         for key in ["overview", "router", "directory_model", "template_strategy", "validation_and_audit"]:
             with self.subTest(section=key):

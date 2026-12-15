@@ -2,6 +2,8 @@
 
 先读 SKILL.md，再按本页做；不要自己拼路径、平台或计划任务参数，全部后续命令由 `plan` 打印的“下一步”给出，每条都是可直接粘贴的一行（`shell`），并已带上本次选定的 `--bulletin-dir/--snapshot/--overrides`（人数来自快照里的执法监督人员名录；只有显式使用旧 xlsx 时才带 `--roster`）（路径含空格也已加引号）。
 
+用户要求 AI 审卷、复评或查漏时，先按[从原卷评审](../../../xf-product-case-registry/references/case-review-wording.md#从原卷评审)核查，再读 [产品巡查底册](source_product_register.md)。仅查漏时输出差异即可。以下命令负责制表和校验，不能代替原卷评审。
+
 ## 唯一入口（先做这一步）
 
 - **Windows 直接入口（优先，生成 Word/Excel 必须在这里，用户桌面 PowerShell）**，不必先切目录：

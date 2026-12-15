@@ -4,7 +4,8 @@
 
 ## 按用户任务加载
 
-- 让较弱的模型从头到尾跑通一个月：只读 `runbook.md`，其中的命令都来自 `monthly_run.py plan`。
+- 原卷初评、重评、查漏或由 AI 审卷后制表，先按[从原卷评审](../../../xf-product-case-registry/references/case-review-wording.md#从原卷评审)核查，再读 `source_product_register.md` 和 `common_case_scoring.md`。
+- 已有核定结果，按月办理登记和制表时读 `runbook.md`，其中的命令来自 `monthly_run.py plan`。
 - 用户本月明确授权更正成品文字或扣分条款：读 `monthly_overrides.md`。
 
 - 说明整体流程：读取 `01_directory_model.md`、`02_template_strategy.md`。
