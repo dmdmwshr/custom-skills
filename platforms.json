@@ -17,7 +17,8 @@
     "windows-mcp-on-demand",
     "native-gui-control",
     "agent-collaboration",
-    "github-flow"
+    "github-flow",
+    "orca-operations-diagnostics"
   ],
   "notes": "This is enforced by the managed publisher, not a native Codex frontmatter filter. Support declarations do not prove business dependencies or real-host validation. Windows-only entries describe current delivered workflows, not portability of every helper.",
   "skills": {
@@ -786,6 +787,20 @@
         "linux": "not_supported_by_current_workflow"
       },
       "dependencies": "Orca CLI with the official orchestration skill; the canonical collaboration rules in WSL; workbench documents on the Windows host."
+    },
+    "orca-operations-diagnostics": {
+      "category": "cross_platform",
+      "execution_platforms": [
+        "windows",
+        "wsl"
+      ],
+      "managed_wsl": true,
+      "validation": {
+        "windows": "version_probe_and_read_only_inventory",
+        "wsl": "shared_windows_evidence_only",
+        "linux": "not_supported_by_current_workflow"
+      },
+      "dependencies": "Version-matched Orca CLI on the target host. Optional local Windows project diagnostics. No unattended dispatch or archival."
     }
   }
 }
