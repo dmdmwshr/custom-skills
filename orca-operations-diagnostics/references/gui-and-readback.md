@@ -1,0 +1,32 @@
+# 界面操作与回读（仅界面设置怎么改、怎么证明改了）
+
+适用：设置只在 Orca 界面里、没有命令行等价时（见[设置控制矩阵](settings-control.md)）。2026-12-16 在 Orca 1.4.311 上实测。授权先于做法：账号、外发、计费类设置没有主人明确授权不改；扫码、验证码、登录授权点击只有主人本人能做。
+
+## 做法（Windows，`orca computer`）
+
+1. **先读后动**：`orca computer get-app-state --app Orca --no-screenshot --query <关键词>` 只读窗口树。每次动作前取新索引；**取状态和动作放在同一条 shell 里**，否则报 stale element frame。
+2. **下拉、菜单、选项卡**：`click` 会报 `background_unavailable`，改用 `perform-secondary-action --action Expand`（展开）和 `--action Select`（选择）；开关用 Toggle；数值框用 `set-value`；弹出层用 `press-key --key Escape`（合成按键，后台可用）。
+3. **确认框读清再点**：例如换 bot 的智能体，确认框写明“保留灵魂、记忆、自动化、连接器；不保留当前对话”，再点“切换到 Claude Code”。模型和强度另用 `orca bot set`。
+4. **每个设置只动一次**，动完立刻回读；不要靠截图判断成败。
+5. **用户正在操作界面时避让**，先留断点，不抢焦点；前台只短暂用在自建窗口上。
+
+## 回读（三层证据对照）
+
+| 层 | 读什么 | 注意 |
+| --- | --- | --- |
+| 命令行 | `orca bot item/…`、`orca account list --json`、`bot.json` 的 `agent`、`orca agent-context --json` | 最稳定，优先 |
+| 数据库 | `C:\Users\12070\AppData\Roaming\orca\profiles\local-default\profile-state.db`：**把 `-wal`、`-shm` 一起复制到临时目录**再读（只拷 `.db` 会漏最近的写入），表 `profile_state_documents`，`domain` 为 `settings` / `bots` / `ui` 等；时间戳是毫秒，按 UTC+8 换算 | 只读；不要直接写；读完删临时目录；不要打印整份 bots 文档（含大量取消记录），只取字段 |
+| 界面 | 设置页的当前状态 | 官方文档可能慢一步，三层不一致时都保留 |
+
+**历史**：Orca 每小时在同目录保留一份 SQLite 备份（`profile-state.db.backup.<毫秒>-<id>.db`，保留 5 份）；`orca profile state exports` 列出它们。用它们能确认某项设置在哪个整点之间变过（例：活动 Codex 账号在 12-16 16:01 与 17:01 的备份之间由系统默认改为托管号）。`orca profile state rollback` 必须先退出 Orca、整库回滚，只当灾难恢复，不用来回滚单项设置。
+
+## 记录
+
+每项设置改动都写：原值、现值、回读方式、回滚方法。统一记在对应事项的“落地记录”文件（本次：`D:\ws\05-temp\20261216_事项67_Orca设置盘点\落地记录_原值与回滚.md`）。不另留本地备份副本；原值写进回报，源码走 git。
+
+## 已知的坑
+
+- 主人说“已手动切换”时先回读再信：12-16 他的切换并没有落库（设置页、`bot.json`、数据库都还是 Codex）。
+- `orca bot memory forget` 要整行原文（不含行首“- ”）。
+- `orca bot item set` 在评论后会报“Item changed since you looked”，重读 Version 再写。
+- 在 WSL 里运行 `orca agent models` 会报 capability_unsupported，改用 Windows 侧 `orca.exe`。

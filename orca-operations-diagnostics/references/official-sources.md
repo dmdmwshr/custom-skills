@@ -1,0 +1,45 @@
+# 官方来源（先读这里，再下结论）
+
+以官方为准，本机回读为证。引用时写“页面 + 版本 + 日期”。取官方页只发通用客户端名，不带账号、令牌、项目名或本机路径。
+
+## 文档站
+
+| 要查什么 | 页面（`https://orca.dev/docs` + 路径；raw 版 `https://orca.dev/docs/raw/<路径>`） |
+| --- | --- |
+| **总索引（机器可读，75 页）** | `/llms.txt`（先看它，别凭记忆猜页面） |
+| 设置参考 | `/settings`（官方页比软件界面慢一步，嵌套工作进程深度等项只在界面里） |
+| 命令行 | `/cli/reference`、`/cli/overview`、`/cli/skills`；本机以 `orca agent-context --json`、`orca <命令> --help`、`orca skills get orca-cli` 为准 |
+| 多账号与额度 | `/agents/codex-hot-swap`、`/agents/codex`、`/agents/usage-tracking`、`/agents/claude-code` |
+| 机器人 | `/bots`、`/bots/connectors`、`/bots/security`、`/bots/import`、`/bots/use-cases` |
+| 自动化与编排 | `/cli/automations`、`/cli/orchestration` |
+| 插件与钩子 | `/plugins/overview`、`/plugins/publish`、`/plugins/catalogs`、`/agents/hooks-memory` |
+| 托管策略与遥测 | `/managed-configuration`（键只有 5 个）、`/telemetry` |
+| 安装与更新 | `/install`（更新行为 Off / Check / Install，更新延迟） |
+| WSL、远程、手机 | `/wsl-hosts`、`/remote-servers`、`/ssh`、`/mobile` |
+| 排障 | `/troubleshooting`、`/github-errors` |
+
+取法：`curl -sS https://orca.dev/docs/llms.txt`；`curl -sS https://orca.dev/docs/raw/settings`。检索时先 grep 关键词再读相关段，不整页塞进上下文。官方文档站的源文件也在仓库 `docs/site/content/docs/**.mdx`（主分支，可能比已装版新；已装版以 `skills get` 为准）。
+
+## 更新说明（发布说明）与议题
+
+| 来源 | 说明 |
+| --- | --- |
+| 发布说明 `https://github.com/stablyai/orca/releases` | 每版有“New in this release”摘要和“What’s Changed”逐条 PR；几乎每天一个补丁版；安卓端另有 `android-v*` 预发布，别当桌面版。公开接口 `https://api.github.com/repos/stablyai/orca/releases`，不用登录 |
+| 本机筛选工具 | `python3 -B /mnt/d/ws/03-env/03-05-codex-env-win/scripts/orca_version_watch.py digest [--from X] [--to Y]`：把版本之间的更新摘要和与我们相关的条目（账号、bot、自动化、编排、命令行、插件钩子、策略遥测、设置）筛出来，去掉贡献者名字和链接 |
+| 议题与维护者回复 `https://github.com/stablyai/orca/issues` | 已用：#57681（固定聊天里的定时静默失败）、#56311（Ask 模式下定时回合卡在批准框）、#49802（发布冲刺现场报告）、#45607、#67403。只当旁证，结论仍要本机回读 |
+| 社区经验 | 用来提示风险和做法，不当事实；写明出处并本机验证后才进规则 |
+
+## 本机取证（官方说“应该如何”，本机回读说“实际如何”）
+
+| 证据 | 取法 | 注意 |
+| --- | --- | --- |
+| 版本 | `orca --version`；`orca status --json` 的 `result.runtime.appVersion` | 命令行版本与运行中的应用版本可不同，分列 |
+| 命令清单 | `orca agent-context --json`（1.4.311：440 条） | 没有 `settings` 命令；用 probe.py 保存前后快照比较 |
+| 设置现值与历史 | Orca 档案数据库只读回读，见[界面操作与回读](gui-and-readback.md) | 不直接写；每小时一份备份可看某项设置在哪个小时变的 |
+| 账号与额度 | `orca account list --json` | 见[账号与额度](accounts-and-quota.md) |
+| 模型目录 | Windows 侧 `orca agent models --agent codex`（WSL 里会报 capability_unsupported） | 随活动账号变化 |
+
+## 规则
+
+- 官方文档、软件界面说明、数据库回读三者不一致时，三层证据都保留，以界面行为 + 回读为实际，向官方议题反馈由主人决定。
+- 任何“Orca 没有 X”的结论，必须写明查过哪几处（索引、设置页、命令清单、发布说明）；只查一处不能下“没有”。

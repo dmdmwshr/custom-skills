@@ -18,9 +18,20 @@ SOURCE = Path(__file__).resolve().parents[1]
 
 
 def runtime_paths(config_file: Path | None = None) -> tuple[Path, Path]:
-    """Resolve the current user's state; an explicit CODEX_HOME takes precedence."""
-    codex_home = Path(os.environ.get('CODEX_HOME') or str(Path.home() / '.codex')).expanduser().resolve()
-    return codex_home / 'skills', host_paths(config_file)['work_root'] / 'host-baseline/skill-releases'
+    """Resolve the current user's state; an explicit CODEX_HOME takes precedence.
+
+    SKILL_INSTALL_ROOT (absolute) replaces only the install directory, for hosts whose client
+    reads another store than $CODEX_HOME/skills (WSL Claude: ~/.local/share/claude-skill-store).
+    """
+    override = os.environ.get('SKILL_INSTALL_ROOT')
+    if override:
+        install = Path(override).expanduser()
+        if not install.is_absolute():
+            raise ValueError('skill_install_root_must_be_absolute')
+        install = install.resolve()
+    else:
+        install = Path(os.environ.get('CODEX_HOME') or str(Path.home() / '.codex')).expanduser().resolve() / 'skills'
+    return install, host_paths(config_file)['work_root'] / 'host-baseline/skill-releases'
 
 
 INSTALL, RECORDS = runtime_paths()
