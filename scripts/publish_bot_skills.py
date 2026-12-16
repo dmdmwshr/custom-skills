@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 
@@ -22,7 +21,6 @@ from host_platform import detect_platform, host_paths
 
 SOURCE = Path(__file__).resolve().parents[1]
 TARGETS_FILE = SOURCE / 'bot-skills' / 'targets.json'
-IGNORE = shutil.ignore_patterns('__pycache__', '.pytest_cache', '*.pyc', '*.pyo', '.git')
 NAME_RE = re.compile(r'^[a-z0-9][a-z0-9-]*$')
 REMOTES = {'https://github.com/dmdmwshr/custom-skills.git', 'git@github.com:dmdmwshr/custom-skills.git'}
 
@@ -145,17 +143,26 @@ def require_published_paths(source: Path, slug: str, trees: dict[str, dict[str, 
     return revision
 
 
+def copy_payload(src: Path, dst: Path, tree: dict[str, str]) -> None:
+    """Copy file contents only. shutil.copytree also copies metadata (chmod/utime), which Windows drives mounted
+    into WSL (/mnt/c) refuse with EPERM; skill payloads are plain text and need no metadata."""
+    for rel in tree:
+        out = dst / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes((src / rel).read_bytes())
+
+
 def install(slug: str, name: str, tree: dict[str, str], source: Path, target_root: Path, records: Path,
             run: Path, revision: str, actual_platform: str, bot: str) -> None:
     target = target_root / name
     with tempfile.TemporaryDirectory(prefix='.bot-skill-', dir=target_root) as temporary:
         staged = Path(temporary) / name
-        shutil.copytree(source / 'bot-skills' / slug / name, staged, ignore=IGNORE)
+        copy_payload(source / 'bot-skills' / slug / name, staged, tree)
         if files(staged) != tree:
             raise ValueError('staged_tree_mismatch')
         old = None
         if target.exists():
-            shutil.copytree(target, run / name)
+            copy_payload(target, run / name, files(target))     # rollback copy of the previous version
             old = Path(temporary) / 'previous'
             target.rename(old)
         try:
