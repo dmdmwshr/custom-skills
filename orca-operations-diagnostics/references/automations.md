@@ -14,6 +14,7 @@
 - **执行端**：bot 的自动化默认随 bot 的智能体变（12-22 主线换回 GPT 时，没写死的也会跟着换）。周期的写死：`orca automations edit <id> --agent claude --model claude-sonnet-5-5 --effort medium`（官方：`--agent/--model/--effort` 配 `--runs-in new`；`--agent bot` 回到随 bot）。**不要说“bot 自动化不能固定执行端”**，那是错的。
 - **预检**：只对定时触发生效，退出 0 才起会话，其他退出码、出错、超时都跳过并记 `skipped_precheck`；手动 `automations run` 和“立即运行”故意绕过预检，所以手动试跑只能验证会话，不能验证预检逻辑。cron 写法见官方页（RRULE 不认 `INTERVAL`/`COUNT`，“每 20 分钟”写 `*/20 * * * *`）。
 - **补跑**：`--missed-run-grace-minutes N`，策略 `run_once_within_grace`——错过后在宽限内只补一次，不是每个错过的点都补；本机多数 720 分钟。周期预检类不用调；一次性提醒按“晚到可接受多久”设。
-- **运行记录**：`orca automations runs --limit 100 [--cursor …] --json` 批量读，状态 `completed` / `skipped_precheck` / `dispatch_failed`；判断“有没有人没发现的失败”要按自动化分组看连续 `dispatch_failed`，别只看最近一次。12-12 至 12-16 的 363 条里 18 条失败，其中“额度值守”连续 10 次约 5 小时没有任何告警。
-- **告警**：官方没有（议题 #27148 开着）。现有专用看门：心跳 `collab_heartbeat_watch_precheck.py`、“迁移 T*”`orca_watchdog.py`；全局看门是架构工作包 WP-02（待做）。
+- **事件触发**：要“某件事发生时”做事，先跑 `orca automations trigger-options --bot <名称>`，按官方列出的事件选（列表随连接器和 Orca 更新变化，每次建之前都重看），不自建轮询、不另起定时去查；列表里没有合适的事件，就说明并提议最接近的事件或定时。
+- **运行记录**：`orca automations runs --limit 100 [--cursor …] --json` 批量读，状态 `completed` / `skipped_precheck` / `dispatch_failed`；Orca 每个自动化只留最近约 100 条。判断“有没有人没发现的失败”要按自动化分组看连续 `dispatch_failed`，别只看最近一次。截至 12-16 夜（12-12 起）读到的 370 条里 295 条完成、57 条被预检跳过、18 条失败，其中“额度值守”连续 10 次约 5 小时没有任何告警；数字会随新运行增加、旧记录被清理而变，要用时重算。
+- **告警**：官方没有（议题 #27148 开着）。现有专用看门：心跳 `collab_heartbeat_watch_precheck.py`、“迁移 T*”`orca_watchdog.py`；其余全部自动化由“全局定时看门”（每小时 7、37 分，预检 `orca_automation_health_precheck.py`）管：高频周期任务连续 3 次失败、低频和一次性提醒 1 次失败就记事项告警，被预检跳过的和进行中的不计，旧失败过期不重复报。看门自己异常时看事项 77 的评论和它的运行记录。
 - **他人的自动化**：只出审计清单交主责，不改。

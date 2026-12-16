@@ -5,7 +5,7 @@ metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
   x-bot-skill: dispatch
-  x-version: 2026-12-16.2
+  x-version: 2026-12-16.3
 ---
 
 # 交办任务书
@@ -13,7 +13,7 @@ metadata:
 分派表和“一件事只有一个主责”以 SOUL.md 为准；这里只管怎么交、交什么、交完怎么跟。
 
 ## 交办前先核（只读）：三查一搜，再核主责与项目
-1. 查事项：`orca bot item list`（要看已关闭的加 `--all`，一次一页，翻页用它打印的 `--cursor`）。这件事是否已有事项；有就接续，不新建、不重派。
+1. 查事项：`orca bot item list`（不在该 bot 自己的聊天里时加 `--bot 总调度`；要看已关闭的加 `--all`，一次一页，翻页用它打印的 `--cursor`）。这件事是否已有事项；有就接续，不新建、不重派。
 2. 查工作区与代理：`orca worktree ps --since 7d`。该项目是否已有在途工作区或工作代理；有就给它发消息，不起第二个。`orca agent read` 的输出没有 `state` 一律按“未知”，不当成“已完成”。
 3. 查链接归属：任务带 PR 或议题链接时，`orca reference find <完整链接或 STA-1234 这类议题号>`（裸数字不认）。它只读已存的关联证据，从不发消息、不分配归属；`linked: true` 才算有代理接了这件事，`linked: false` 只说明工作区在、归属未知。
 4. 搜原话与旧结论：要回读主人原话、旧决定或别的会话说过什么时，先 `orca search "<原句或几个关键词>" --scope conversation --json`（可加 `--agent claude|codex`、`--since <带时区的 ISO 时间>`、`--sort newest`），从命中里取 `structuredSession.sessionId`，再 `orca agent read orca_session_id:<它> --limit 20` 读原会话。搜之前看一眼 `orca search --index-status --json`：`enabled=false` 就报“检索未开”，只能 grep 兜底；`phase` 不是 `current`（在重建）就加 `--fresh`，结果可能不全。搜不到才说“没找到记录”，不说“没有记录”。索引只管本机、不含工具输出。
