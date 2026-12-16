@@ -4,7 +4,7 @@ description: Orca 官方优先的使用、设置与诊断。判断 Orca 能做�
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
-  x-version: 2026-12-16.1
+  x-version: 2026-12-16.2
 ---
 
 # Orca 官方优先：使用、设置与诊断
@@ -32,6 +32,13 @@ Orca 统一受理正式交付、协作与自动化。先查对应 Bot 原事项�
 | 到点未跑、重复认领、收件异常 | [定时](references/automations.md) |
 | 历史过多、标签和归档状态不同步 | [会话治理](references/sessions.md) |
 | 修复验收或版本复验 | [回归](references/regression.md) |
+
+## 在本机 WSL 里用命令行和探针
+
+本机 Orca 在 Windows 侧，WSL 里的 `orca` 是通向它的桥（`which orca` 指向 `/mnt/c/…/.local/bin/orca`），Linux 原生入口 `orca-ide` 不存在。
+- 探针要显式指定入口，否则在 Linux 上会去找 `orca-ide` 并报“找不到 Orca”：`ORCA_CLI_COMMAND=orca python3 -B scripts/probe.py --online`（2026-12-16 实测输出：命令行与运行端同为 1.4.311、440 条命令、文档 76 页、最新发布 v1.4.311）。
+- `orca agent models` 在 WSL 里会报 `capability_unsupported`，改用 Windows 侧 `D:\Program_Files\Orca\resources\bin\orca.exe`（经 powershell 调用）。
+- 账号、版本观察、界面回读等 03-05 脚本在 WSL 和 Windows 都能直接跑，写法见各参考页。
 
 ## 边界
 
