@@ -32,7 +32,7 @@
 | `settings status` | 从档案数据库复制副本只读，报设置键总数、分类（m 已在矩阵 / n 本轮评估 / i 无关）和 `new`、`removed`；值不落文件 |
 | `settings accept <m\|n\|i> <键>[,<键>]`（或 `--map 文件`） | 评估新键后登记分类 |
 
-读法：状态是会话自评，不是独立验收；指纹只证明“页面没变”，不证明“读懂了”。skim 的页（智能体接入、浏览器、编辑、食谱、评审等）与协作架构关系较小，设计用到时先升为 full 再下结论。2026-12-16 现状：75 页 = full 26 / part 17 / skim 32 / unread 0；303 键 = m 38 / n 81 / i 184。
+读法：状态是会话自评，不是独立验收；指纹只证明“页面没变”，不证明“读懂了”。2026-12-16 夜现状：75 页**全部 full**（晚间第一版是 26 / 17 / 32 / 0，夜间把后 49 页整页读完，笔记在架构基线第十三节）；303 键 = m 38 / n 81 / i 184。以后只要 `docs status` 报 `changed` 或 `new`，读那几页再 `docs accept-changed` / `docs mark`；官方技能参考页（`orca skills get orca-cli --reference …`、`orchestration` 的参考页）随版本现取，不进指纹，升级后重读。已通读：`orca-cli` 主技能、`automations`、`bots`、`orchestration` 全部；只看过标题：browser / composio / google-setup / plugins / slack-cards / bot-import（任务触发时再读）。
 
 ## 更新说明（发布说明）与议题
 
@@ -40,7 +40,7 @@
 | --- | --- |
 | 发布说明 `https://github.com/stablyai/orca/releases` | 每版有“New in this release”摘要和“What’s Changed”逐条 PR；几乎每天一个补丁版；安卓端另有 `android-v*` 预发布，别当桌面版。公开接口 `https://api.github.com/repos/stablyai/orca/releases`，不用登录 |
 | 本机筛选工具 | `python3 -B /mnt/d/ws/03-env/03-05-codex-env-win/scripts/orca_version_watch.py digest [--from X] [--to Y]`：把版本之间的更新摘要和与我们相关的条目（账号、bot、自动化、编排、命令行、插件钩子、策略遥测、设置）筛出来，去掉贡献者名字和链接 |
-| 议题与维护者回复 `https://github.com/stablyai/orca/issues` | 已用：#57681（固定聊天里的定时静默失败）、#56311（Ask 模式下定时回合卡在批准框）、#49802（发布冲刺现场报告）、#45607、#67403。只当旁证，结论仍要本机回读 |
+| 议题与维护者回复 `https://github.com/stablyai/orca/issues` | 已用：#57681（固定聊天里的定时静默失败；已入观察）、#27148（定时失败告警；已入观察）、#56311（Ask 模式下定时回合卡在批准框）、#49802（发布冲刺现场报告）、#45607、#67403。只当旁证，结论仍要本机回读 |
 | 社区经验 | 用来提示风险和做法，不当事实；写明出处并本机验证后才进规则 |
 
 ## 本机取证（官方说“应该如何”，本机回读说“实际如何”）
@@ -63,7 +63,7 @@
 | `upstream add N --kind issue\|pr --why '…'` | 加观察项，记当前阶段；`--why` 必写一句“盯它的原因” |
 | `upstream accept N[,N]` / `upstream remove N` | 处理完记入基线 / 删除 |
 
-唤醒靠每日自动化的预检（`scripts/orca_prechecks/orca_upstream_watch_precheck.py`，没动静退出 1、不起模型）。当前观察：#61117（Claude 用量轮询的出口议题）和 #57343（“所有主机”用量页的功能 PR，**不是**前者的修复）；事项 72 Waiting。
+唤醒靠每日自动化的预检（`scripts/orca_prechecks/orca_upstream_watch_precheck.py`，没动静退出 1、不起模型）。当前观察 4 项：#61117（Claude 用量轮询的出口议题）、#57343（“所有主机”用量页的功能 PR，**不是**前者的修复）、#57681（固定聊天里的定时失败无兜底）、#27148（定时失败告警的功能请求）；事项 72 Waiting（等 #61117）。
 
 ## 规则
 

@@ -4,7 +4,7 @@ description: Orca 官方优先的使用、设置与诊断。判断 Orca 能做�
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
-  x-version: 2026-12-16.5
+  x-version: 2026-12-17.1
 ---
 
 # Orca 官方优先：使用、设置与诊断
@@ -14,7 +14,7 @@ Orca 统一受理正式交付、协作与自动化。先查对应 Bot 原事项�
 ## 先过“官方优先三问”（任何关于 Orca 的判断或设计之前；答案写出处和版本）
 
 1. **官方有吗？** 读[官方来源](references/official-sources.md)：文档总索引 `https://orca.dev/docs/llms.txt`（每页另有 raw：`https://orca.dev/docs/raw/<路径>`）、设置参考、命令行参考、[发布说明](https://github.com/stablyai/orca/releases)。官方页没写不等于没有：再对照软件界面说明和档案数据库的只读回读（嵌套工作进程深度只在界面里，官方设置页没写）。
-2. **本机是什么版本？** `python3 -B /mnt/d/ws/03-env/03-05-codex-env-win/scripts/orca_version_watch.py status` 给出装机版本、复核基线和是否一致。不一致先走[版本变更流程](references/version-change.md)——Orca 几乎每天一个补丁版，发布说明里常直接写着我们要用的变化。说“已掌握”之前再跑 `docs status`（官方文档 75 页的阅读状态与页面变化）和 `settings status`（设置键分类与新键），并写出覆盖数字，见[官方来源](references/official-sources.md)“覆盖度与变化检测”。
+2. **本机是什么版本？** `python3 -B /mnt/d/ws/03-env/03-05-codex-env-win/scripts/orca_version_watch.py status` 给出装机版本、复核基线和是否一致。不一致先走[版本变更流程](references/version-change.md)——Orca 几乎每天一个补丁版，发布说明里常直接写着我们要用的变化。说“已掌握”之前再跑 `docs status`（官方文档 75 页的阅读状态与页面变化；12-16 夜已全部整页读完，整页学习笔记在 03-05 `docs/orca-capability-baseline.md` 第十三节，设计新机制先读相关小节）和 `settings status`（设置键分类与新键），并写出覆盖数字，见[官方来源](references/official-sources.md)“覆盖度与变化检测”。
 3. **怎么控制？** 查[设置控制矩阵](references/settings-control.md)：命令行、环境变量、托管策略、文件、仅界面、未知。仅界面的由我们操作界面并回读（[做法](references/gui-and-readback.md)），扫码、验证码、授权点击才找主人。
 
 结论写成“官方有 / 无 / 未知”之后，才决定是否自建；设计文档加一行“原生能力核对”（官方页链接 + 版本 + 结论）。
@@ -31,7 +31,7 @@ Orca 统一受理正式交付、协作与自动化。先查对应 Bot 原事项�
 | 同名对象、跨端接续、路由不清 | [对象与身份](references/objects.md) |
 | 换主、旧网关流量、遗留待办 | [主聊天](references/home-chat.md) |
 | 未收到结果、额度不足、暂停或回报迟到 | [执行](references/execution.md) |
-| 到点未跑、重复认领、收件异常 | [定时](references/automations.md) |
+| 到点未跑、重复认领、收件异常；定时放在哪、执行端怎么写死、预检与补跑、连续失败谁来发现 | [定时](references/automations.md) |
 | 历史过多、标签和归档状态不同步 | [会话治理](references/sessions.md) |
 | 修复验收或版本复验 | [回归](references/regression.md) |
 

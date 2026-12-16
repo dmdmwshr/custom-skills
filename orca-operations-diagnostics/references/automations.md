@@ -5,3 +5,15 @@
 预定时刻 → 触发记录 → 预检 → 投递 → 原生会话与回合 → 同一业务周期唯一认领 → 实际动作 → 目标回读 → 结果送达。逐段指出证据和首个缺口。手动 run 可能跳过预检，不用它验证定时。取消运行记录也不证明实际进程停止。
 
 暂停后保留常规定时与原断点，仅在授权内处理该事项的专属预约。迟到触发只观察。身份缺失、同周期已有认领、效果未知均不能补跑。接力时查原预约、原生队列与业务水位，再核新负责人和授权。
+
+## 位置、执行端、预检、补跑与失败看门（12-16 夜整页学习后补；依据见架构基线第十三节 13.2、13.6）
+
+先读官方：`orca skills get orca-cli --reference references/automations.md` 与 `/cli/automations`；以下是本机架构的做法和已核事实。
+
+- **位置**：周期自动化一律 `--runs-in new`，不用 `chat`、`chat:<id>`——指定聊天停住或关了，这次运行就失败，Orca 不改道也不告警（官方议题 #57681 开着；本机 12-16 心跳固定在聊天里时有 3 次 “message removed from the Chat before it was sent”）。一次性提醒默认 `--runs-in new`，结果要回某个聊天用 `--results-to`。从非 Home 聊天里建的等待，不写 `--runs-in` 会在建它的那个聊天里跑；要新会话就显式写 `--runs-in new`。
+- **执行端**：bot 的自动化默认随 bot 的智能体变（12-22 主线换回 GPT 时，没写死的也会跟着换）。周期的写死：`orca automations edit <id> --agent claude --model claude-sonnet-5-5 --effort medium`（官方：`--agent/--model/--effort` 配 `--runs-in new`；`--agent bot` 回到随 bot）。**不要说“bot 自动化不能固定执行端”**，那是错的。
+- **预检**：只对定时触发生效，退出 0 才起会话，其他退出码、出错、超时都跳过并记 `skipped_precheck`；手动 `automations run` 和“立即运行”故意绕过预检，所以手动试跑只能验证会话，不能验证预检逻辑。cron 写法见官方页（RRULE 不认 `INTERVAL`/`COUNT`，“每 20 分钟”写 `*/20 * * * *`）。
+- **补跑**：`--missed-run-grace-minutes N`，策略 `run_once_within_grace`——错过后在宽限内只补一次，不是每个错过的点都补；本机多数 720 分钟。周期预检类不用调；一次性提醒按“晚到可接受多久”设。
+- **运行记录**：`orca automations runs --limit 100 [--cursor …] --json` 批量读，状态 `completed` / `skipped_precheck` / `dispatch_failed`；判断“有没有人没发现的失败”要按自动化分组看连续 `dispatch_failed`，别只看最近一次。12-12 至 12-16 的 363 条里 18 条失败，其中“额度值守”连续 10 次约 5 小时没有任何告警。
+- **告警**：官方没有（议题 #27148 开着）。现有专用看门：心跳 `collab_heartbeat_watch_precheck.py`、“迁移 T*”`orca_watchdog.py`；全局看门是架构工作包 WP-02（待做）。
+- **他人的自动化**：只出审计清单交主责，不改。
