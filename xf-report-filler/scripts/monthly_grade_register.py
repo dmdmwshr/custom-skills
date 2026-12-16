@@ -1309,7 +1309,10 @@ def product_report_sentence(item):
         broad_issues = ["案卷材料规范性问题"]
     issues_text = "、".join(broad_issues)
     suffix = "" if len(broad_issues) == 1 else "等问题"
-    return f"{item['大队']}{item['立卷人']}承办的{item['题名']}存在{issues_text}{suffix}"
+    undertaker = str(item.get("立卷人") or "").strip()
+    # 缺立卷人时不留“大队承办的”空人名句式，也不猜人；缺口由 report_text_attribution_gaps 上报给用户。
+    subject = f"{item['大队']}{undertaker}承办的" if undertaker else f"{item['大队']}的"
+    return f"{subject}{item['题名']}存在{issues_text}{suffix}"
 
 
 def product_detail_fragments(text):
@@ -1770,6 +1773,47 @@ def validate_text_quality(label, text):
     return issues
 
 
+PRODUCT_SENTENCE_SUBJECT = re.compile(r"^.{2}大队.{2,4}承办的")
+MONITOR_SENTENCE_SUBJECT = re.compile(r"^.{2}大队.{2,4}联系的")
+
+
+def report_text_attribution_gaps(product_text, monitor_text):
+    """检查通报正文里每个案子是否都写了对应的人，返回必须向用户汇报的缺口。
+
+    产品句应为“XX大队某某承办的单位存在……”（承办人即底册立卷人），联网句应为
+    “XX大队某某联系的单位存在……”。缺人不猜、不补，列出大队和单位交用户处理。
+    手写或改写过通报正文时也必须对最终正文运行本检查。
+    """
+    gaps = []
+    for raw in re.split(r"[；。]", product_text or ""):
+        sentence = raw.strip()
+        if not sentence or NO_UNQUALIFIED_PRODUCT_CASE_TEXT in sentence:
+            continue
+        if not PRODUCT_SENTENCE_SUBJECT.match(sentence):
+            brigade = re.match(r"^(.{2}大队)", sentence)
+            unit = re.sub(r"^.{2}大队的?", "", sentence).split("存在")[0]
+            gaps.append({
+                "kind": "product_undertaker_missing",
+                "大队": brigade.group(1) if brigade else "",
+                "单位": unit,
+                "message": "消防产品通报句没有承办人（底册立卷人），需向用户汇报并补全",
+            })
+    for raw in re.split(r"。", monitor_text or ""):
+        sentence = raw.strip()
+        if not sentence:
+            continue
+        if not MONITOR_SENTENCE_SUBJECT.match(sentence):
+            brigade = re.match(r"^(.{2}大队)", sentence)
+            unit = re.sub(r"^.{2}大队的?", "", sentence).split("存在")[0]
+            gaps.append({
+                "kind": "monitor_contact_missing",
+                "大队": brigade.group(1) if brigade else "",
+                "单位": unit,
+                "message": "联网监测通报句没有联系人，需向用户汇报并等待提供姓名",
+            })
+    return gaps
+
+
 def assert_report_text_quality(product_text, monitor_text):
     issues = []
     issues.extend(validate_text_quality("消防产品通报", product_text))
@@ -2159,6 +2203,7 @@ def run(args):
         "product_scores": {item["short"]: item["score"] for item in product_records},
         "product_score_guard": product_score_guard,
         "monitor_contact_warnings": contact_warnings,
+        "gaps_to_report": report_text_attribution_gaps(product_text, monitor_text),
         "monitor_unit_name_warnings": unit_name_warnings,
         "month_overrides": overrides_report,
         "monitor_score_warnings": read_monitor_scores.last_warnings,

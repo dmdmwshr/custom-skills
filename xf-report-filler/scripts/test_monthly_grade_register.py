@@ -335,6 +335,25 @@ class MonthlyGradeRegisterMonthTests(unittest.TestCase):
         }])
         self.assertEqual(text, "经开大队的测试中学存在未关联消防机构联系人、监督系统编码缺失、缺火灾防控图、缺维保合同、缺维保记录。")
 
+    def test_report_text_attribution_gaps_flag_missing_people_for_the_user(self):
+        product = ("江阴大队陆凯锐承办的甲公司存在生产通报函正文没划掉“销售”；"
+                   "宜兴大队的乙卫生院案卷，生产通报函标题和正文都没划掉“销售”；"
+                   "江阴大队本月未完成不合格消防产品案卷。")
+        monitor = ("宜兴大队王伟平联系的丙公司存在缺人员信息。"
+                   "锡山大队的丁公司存在未关联消防机构联系人、缺人员信息。")
+        gaps = mgr.report_text_attribution_gaps(product, monitor)
+        self.assertEqual([(g["kind"], g["大队"]) for g in gaps],
+                         [("product_undertaker_missing", "宜兴大队"), ("monitor_contact_missing", "锡山大队")])
+        self.assertEqual(gaps[1]["单位"], "丁公司")
+        self.assertEqual(mgr.report_text_attribution_gaps("江阴大队陆凯锐承办的甲公司存在问题甲。", "宜兴大队王伟平联系的丙公司存在缺人员信息。"), [])
+
+    def test_product_sentence_without_filer_does_not_leave_an_empty_name(self):
+        item = {"大队": "新吴大队", "立卷人": "", "题名": "某公司", "no_case": False,
+                "archive_errors": ["审批表写错了文号"]}
+        self.assertEqual(mgr.product_report_sentence(item), "新吴大队的某公司存在审批表写错了文号")
+        item["立卷人"] = "虞昊"
+        self.assertEqual(mgr.product_report_sentence(item), "新吴大队虞昊承办的某公司存在审批表写错了文号")
+
     def test_monitor_combined_missing_documents_and_drawing_suffixes(self):
         self.assertEqual(mgr.normalize_monitor_issues("缺维保合同维保记录、缺维保记录维保合同、CAD图纸、PDF图纸"),
                          "缺维保合同、缺维保记录、缺维保合同、缺维保记录、缺点位图、缺火灾防控图")

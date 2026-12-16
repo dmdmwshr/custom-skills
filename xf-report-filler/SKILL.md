@@ -22,6 +22,10 @@ metadata:
 
 月度流程是当前优先维护对象。月度任务先读 `references/monthly_workflow.md`，再按任务加载 `references/monthly/00_workflow_router.md` 指定的文件对象和数据源对象文档。年度汇总任务先读 `references/annual_problem_summary/00_workflow_router.md`。机器配置分别见 `resources/monthly_workflow.json` 和 `resources/annual_problem_summary.json`。
 
+## 发现不对必须向用户汇报
+
+凡按本流程应当如何、实际并非如此（数据或人员缺失、名录对不上、通报正文缺承办人或联系人、成品之间不一致、检查没跑、流程被改道），发现时当场向用户汇报，交付时再完整列出，不得只写进批注、执行记录或脚本警告。缺的内容不编造，不用旧值顶替。规则和过渡阶段口径见[缺口与异常汇报](references/monthly/gap_reporting.md)。
+
 ## 渐进加载规则
 
 - **先区分评审和登记**。只要求照册登记时，读[产品巡查底册](references/monthly/source_product_register.md)及目标文件对象。用户要求 AI 初评、重跑、复评或查漏时，即使已有人工底册，也先用 `xf-product-case-registry` 的[从原卷评审](../xf-product-case-registry/references/case-review-wording.md#从原卷评审)检查本批原卷，再核底册差异。仅查漏时不改正式材料。

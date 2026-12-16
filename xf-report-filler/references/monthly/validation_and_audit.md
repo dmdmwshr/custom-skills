@@ -22,6 +22,9 @@
 
 ## Warning/Blocker
 
+- 凡缺口、人员不匹配、检查没跑或流程偏离，一律向用户汇报，见 [缺口与异常汇报](gap_reporting.md)；warning 不等于可以不报。
+- 通报里案子缺承办人或联系人：汇报并列清单，最终通报文件须通过 `check_report_attribution.py`。
+
 - 公开描述出现括号内细节或语义改写：blocker。
 - 联网均分大于 10：warning，按 10 个案卷重算成品均分，不改源表。
 - 统计表与飞书统计快照不一致：warning/diff，不阻断生成；快照结构错误才是 blocker，日期/大队/标记未知的记录以 `case_coverage_gap` 列出，不计 0。

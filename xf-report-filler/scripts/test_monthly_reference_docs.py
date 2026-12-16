@@ -62,6 +62,18 @@ class MonthlyReferenceDocsTests(unittest.TestCase):
         for phrase in ("主承办人", "最后有效审批人", "不能跨批套用"):
             self.assertIn(phrase, scoring)
 
+    def test_gap_reporting_rule_is_reachable_and_names_the_checks(self):
+        root = Path(__file__).resolve().parents[1]
+        monthly = root / "references" / "monthly"
+        gap = (monthly / "gap_reporting.md").read_text(encoding="utf-8")
+        for phrase in ("当场", "不能代替向用户汇报", "承办的", "联系的", "check_report_attribution.py", "过渡阶段口径"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, gap)
+        self.assertIn("gap_reporting.md", (root / "SKILL.md").read_text(encoding="utf-8"))
+        for name in ("00_workflow_router", "runbook", "output_G05_monthly_report", "output_G03_personal_stats", "validation_and_audit"):
+            with self.subTest(name=name):
+                self.assertIn("gap_reporting.md", (monthly / (name + ".md")).read_text(encoding="utf-8"))
+
     def test_reference_docs_cover_config_objects(self):
         for key in ["overview", "router", "directory_model", "template_strategy", "validation_and_audit"]:
             with self.subTest(section=key):

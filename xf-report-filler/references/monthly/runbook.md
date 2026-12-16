@@ -25,7 +25,7 @@
 4. **生成前冻结视觉基线**（必须在生成前、整理后）：`monthly_run.py qa baseline --year 2026 --month 11 --qa-dir <任务目录>/qa-v2 [--only archive-宜兴,...]`。它冻结实际执行目录的脚本、配置、模板、名册、快照、覆盖文件；只重做部分成品时用 `--only`，旧收据保留不覆盖。
 5. **生成**：`run --stage grade --apply [--force]`（成绩月份材料），`run --stage root --apply`（根层两表，25 日前是待补）。需要本月更正时先按 `monthly_overrides.md` 放好覆盖文件，plan 会自动带上。在 Windows 非交互会话（SSH）里 Word/Excel 打不开，脚本会拒绝并提示换桌面终端。
 6. **看图**：导出 PDF/PNG 逐页看；`qa template` 生成全是 `unknown` 的检查模板，看过页面后改为 passed/not_applicable/failed，另存 `<名称>.inspection.json`，再 `qa finalize`、`qa verify`。
-7. **交付**：按 `qa-problem-photo-archive` 逐条复核照片证据与人员来源。只读审计报告目录、图片数、有效扣分数及人员缺口。用逐条定位核对覆盖，记录本期待补的照片、备考表或人员字段。回读 D 盘成品和 E 盘备份。
+7. **交付**：按 `qa-problem-photo-archive` 逐条复核照片证据与人员来源。只读审计报告目录、图片数、有效扣分数及人员缺口。用逐条定位核对覆盖，记录本期待补的照片、备考表或人员字段。对最终通报运行 `scripts/check_report_attribution.py`。回读 D 盘成品和 E 盘备份。**先向用户报**正式文件位置、检查结论，并按 [缺口与异常汇报](gap_reporting.md) 完整列出缺口和流程偏离（D 盘成品、E 盘备份、待补项、人员和联系人缺口、覆盖缺口分别写），不能只记录不汇报。
 8. **25 日及以后**：重新导出快照（第 2 步）→ （可选）用 Ego 只读查看监督系统统计页交叉核对最新检查日期（未跑通的备选，不要编造接口，不是必须步骤）→ 用户确认数据已最终汇总（把 `snapshot.info.json` 的 `finalDataConfirmed` 改为 true）→ `run --stage root --mode final-audit`。不假设飞书与监督系统“约 1 天”同步。
 
 ## 常见失败 → 下一步

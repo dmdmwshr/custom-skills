@@ -7,6 +7,7 @@
 - 原卷初评、重评、查漏或由 AI 审卷后制表，先按[从原卷评审](../../../xf-product-case-registry/references/case-review-wording.md#从原卷评审)核查，再读 `source_product_register.md` 和 `common_case_scoring.md`。
 - 已有核定结果，按月办理登记和制表时读 `runbook.md`，其中的命令来自 `monthly_run.py plan`。
 - 用户本月明确授权更正成品文字或扣分条款：读 `monthly_overrides.md`。
+- 任何月度任务发现数据或人员缺失、名录对不上、通报缺承办人或联系人、成品不一致、流程被改道：读 `gap_reporting.md`，当场向用户汇报。
 
 - 说明整体流程：读取 `01_directory_model.md`、`02_template_strategy.md`。
 - 审计真实目录：读取 `01_directory_model.md`、`02_template_strategy.md`、`validation_and_audit.md`。
@@ -27,6 +28,7 @@
 - `overrides.py`（本月显式覆盖）：`monthly_overrides.md`。
 - `monthly_online_sheet.py`、`ego_online_sheet.mjs`：R01 在线维护分支（plan/apply/reconcile；浏览器执行器）。
 - `monthly_grade_register.py`：产品底册、联网源表、G01-G06。
+- `check_report_attribution.py`：通报正文承办人和联系人检查，见 `gap_reporting.md`。
 - `sync_monthly_templates.py` 与 `template_resolver.py`：模板策略。
 
 ## 维护要求
