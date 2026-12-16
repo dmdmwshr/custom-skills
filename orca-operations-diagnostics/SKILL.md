@@ -4,7 +4,7 @@ description: Orca 官方优先的使用、设置与诊断。判断 Orca 能做�
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
-  x-version: 2026-12-16.8
+  x-version: 2026-12-16.9
 ---
 
 # Orca 官方优先：使用、设置与诊断
