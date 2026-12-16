@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "notes": "bot-skills/<slug>/<skill>/ 发布到对应 Orca bot 家目录的 skills/；Orca 把该 bot 的 .claude/skills、.agents/skills 链接到 skills/，所以必须是真实目录。已安装副本不直接改。",
+  "bots": {
+    "dispatch": {
+      "bot": "总调度",
+      "wsl_path": "/mnt/c/Users/12070/.orca/bots/bot/skills",
+      "windows_path": "C:\\Users\\12070\\.orca\\bots\\bot\\skills"
+    }
+  }
+}

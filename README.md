@@ -17,6 +17,8 @@ This repository is the source of truth for self-built skills. Windows installati
 - **本机环境（Windows）**：cc-switch、flclash-proxy-toggle、browser-tamer、localvault-credentials、serena-local、windows-task-scheduler、wsl-backup-audit、wsl-system-lifecycle、comfyui-on-demand、comfyui-production-manager、applio-rvc-manager、meifu-resumable-download
 - **消防业务（Windows）**：xf-expert-review、xf-information-file-manager、xf-product-news-html（产品信息网投稿正文排版）、xf-product-case-registry（来源采集、字段校验、本地核验归档统一入口）、xf-product-standards、xf-report-filler（飞书结构化统计快照）
 
+- **Orca bot 自带技能（试点）**：`bot-skills/<bot 短名>/<技能名>/`，发布到对应 bot 家目录的 `skills/`，不走 Codex/CC Switch；说明与命令见 `bot-skills/README.md`，发布器 `scripts/publish_bot_skills.py`。当前只有总调度（dispatch）4 项。
+
 ## Windows management notes
 
 - The source of truth is this WSL repository (`/srv/workspaces/02-software/02-25-custom-skills`). The older Windows checkout at `C:\Users\12070\.cc-switch\skills\自建skills` is not a development tree (it carries unrelated uncommitted differences and the Slack agent's legacy compat path); Windows releases use a clean release checkout with the CC Switch sync script.
