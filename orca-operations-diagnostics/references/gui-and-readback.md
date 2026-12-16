@@ -5,10 +5,14 @@
 ## 做法（Windows，`orca computer`）
 
 1. **先读后动**：`orca computer get-app-state --app Orca --no-screenshot --query <关键词>` 只读窗口树。每次动作前取新索引；**取状态和动作放在同一条 shell 里**，否则报 stale element frame。
-2. **下拉、菜单、选项卡**：`click` 会报 `background_unavailable`，改用 `perform-secondary-action --action Expand`（展开）和 `--action Select`（选择）；开关用 Toggle；数值框用 `set-value`；弹出层用 `press-key --key Escape`（合成按键，后台可用）。
+2. **下拉、菜单、选项卡**：下拉和选项卡用 `perform-secondary-action --action Expand`（展开）和 `--action Select`（选择）；开关用 Toggle；数值框用 `set-value`；弹出层用 `press-key --key Escape`（合成按键，后台可用）。**菜单项和设置页左侧导航按钮用 `click --element-index`**（后台可用；菜单项不支持 `Select`，会报“不支持的模式”）。`hotkey ctrl+,` 不能打开设置页。
 3. **确认框读清再点**：例如换 bot 的智能体，确认框写明“保留灵魂、记忆、自动化、连接器；不保留当前对话”，再点“切换到 Claude Code”。模型和强度另用 `orca bot set`。
 4. **每个设置只动一次**，动完立刻回读；不要靠截图判断成败。
 5. **用户正在操作界面时避让**，先留断点，不抢焦点；前台只短暂用在自建窗口上。
+
+## 打开设置页并关开关（12-16 实测路径）
+
+工具栏“账户”按钮（`Expand`）→ 菜单项“设置”（`click`）→ 左侧导航按钮（如“AI 提供商账户”，`click`）→ 开关（`Toggle`，回执写 `verified value` 才算界面已变）→ “返回应用”（`click`）把窗口还原。每一步的元素编号都要在同一条 shell 里先 `get-app-state --query <关键词>` 取新的；聊天里贴过的命令文字也会进窗口树，查询词要具体，别被聊天内容干扰。
 
 ## 回读（三层证据对照）
 

@@ -6,7 +6,7 @@
 
 | 对象 | 命令 |
 | --- | --- |
-| 活动账号 | `orca account list/select/rm`（`add` 要在浏览器里登录，必须主人本人；`select --agent codex --account system` 选回系统默认） |
+| 活动账号 | `orca account list/select/rm`（`add` 要在浏览器里登录，必须主人本人）。**选账号要用 Windows 侧程序** `D:\Program_Files\Orca\resources\bin\orca.exe account select --agent codex --account system`；WSL 里的 `orca` 只改 WSL 运行时，不改 Windows 主机（12-16 实测）。`select` 的输出会列出邮箱，别贴进记录 |
 | bot 模型、强度 | `orca bot set --bot <名> --model <id> --effort <档>` |
 | 巡视 | `orca bot look-around set …` |
 | bot 记忆、新聊天 | `orca bot memory forget --fact '<整行原文>'`、`orca bot new-chat`（界面按钮 1.4.310 起去掉，改主聊天里 `/clear`） |
@@ -29,7 +29,7 @@
 
 ## 三、仅界面（没有命令行等价）
 
-自动切换账号、用量上限后自动续跑、共享 Codex 历史、Claude 用量轮询、状态栏用量显示、bot 的智能体（Claude/Codex）、bot 关联项目与项目指令文件、嵌套工作进程深度、协调者代批权限、worker 自动释放、公开链接发布、更新行为与延迟、代理 CLI 自动更新、智能体默认参数与权限、文件夹信任、保持电脑唤醒、重置积分（Use reset）。
+自动切换账户（设置→AI 提供商账户，数据库键 `automaticAccountSwitching`，12-16 已按主人决定关）、用量上限后自动续跑、共享 Codex 历史、Claude 用量轮询、状态栏用量显示、bot 的智能体（Claude/Codex）、bot 关联项目与项目指令文件、嵌套工作进程深度、协调者代批权限、worker 自动释放、公开链接发布、更新行为与延迟、代理 CLI 自动更新、智能体默认参数与权限、文件夹信任、保持电脑唤醒、重置积分（Use reset）。
 
 做法见[界面操作与回读](gui-and-readback.md)：用 `orca computer` 操作界面并回读数据库；原值与回滚记进落地记录；扫码、验证码、授权点击才找主人。
 
