@@ -1,22 +1,24 @@
 ---
 name: dispatch-brief
-description: 总调度向专项 bot 或工作代理交办事项、写任务书、给原主责转达主人追加要求时使用。给出必填要素、授权边界与守卫标记、验收与提交要求、交办命令和交办后的跟进动作。简单问题自己直接答，不用它。
+description: 总调度向专项 bot 或工作代理交办事项、写任务书、给原主责转达主人追加要求时使用。给出派发前三查一搜（事项、工作区与代理、链接归属、会话检索）、必填要素、授权边界与守卫标记、验收与提交要求、交办命令和交办后的跟进动作。简单问题自己直接答，不用它。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
   x-bot-skill: dispatch
-  x-version: 2026-12-16.1
+  x-version: 2026-12-16.2
 ---
 
 # 交办任务书
 
 分派表和“一件事只有一个主责”以 SOUL.md 为准；这里只管怎么交、交什么、交完怎么跟。
 
-## 交办前先核（只读）
-1. `orca bot item list`：这件事是否已有事项；有就接续，不新建、不重派。
-2. `orca worktree ps --since 7d`：该项目是否已有在途工作区或工作代理；有就给它发消息，不起第二个。
-3. `orca bot list`：主责 bot 是否在线；GPT 系 bot 额度用尽时先看 `orca bot chats`，改派要先核 Claude 额度（见 quota-handoff 技能）。
-4. 动项目前先读该项目目录里的 `AGENTS.md` 和 `PROJECT_HANDOFF.md`；项目沿用本机原目录，不新建副本。
+## 交办前先核（只读）：三查一搜，再核主责与项目
+1. 查事项：`orca bot item list`（要看已关闭的加 `--all`，一次一页，翻页用它打印的 `--cursor`）。这件事是否已有事项；有就接续，不新建、不重派。
+2. 查工作区与代理：`orca worktree ps --since 7d`。该项目是否已有在途工作区或工作代理；有就给它发消息，不起第二个。`orca agent read` 的输出没有 `state` 一律按“未知”，不当成“已完成”。
+3. 查链接归属：任务带 PR 或议题链接时，`orca reference find <完整链接或 STA-1234 这类议题号>`（裸数字不认）。它只读已存的关联证据，从不发消息、不分配归属；`linked: true` 才算有代理接了这件事，`linked: false` 只说明工作区在、归属未知。
+4. 搜原话与旧结论：要回读主人原话、旧决定或别的会话说过什么时，先 `orca search "<原句或几个关键词>" --scope conversation --json`（可加 `--agent claude|codex`、`--since <带时区的 ISO 时间>`、`--sort newest`），从命中里取 `structuredSession.sessionId`，再 `orca agent read orca_session_id:<它> --limit 20` 读原会话。搜之前看一眼 `orca search --index-status --json`：`enabled=false` 就报“检索未开”，只能 grep 兜底；`phase` 不是 `current`（在重建）就加 `--fresh`，结果可能不全。搜不到才说“没找到记录”，不说“没有记录”。索引只管本机、不含工具输出。
+5. 核主责：`orca bot list`，主责 bot 是否在线；GPT 系 bot 额度用尽时先看 `orca bot chats`，改派要先核 Claude 额度（见 quota-handoff 技能）。非紧急的事不要为了交办去唤醒额度已尽的 bot，登记到恢复后的提醒里。
+6. 动项目前先读该项目目录里的 `AGENTS.md` 和 `PROJECT_HANDOFF.md`；项目沿用本机原目录，不新建副本。
 
 ## 任务书必填要素（缺一项就补，不凭印象写）
 - **事项概括**：一句话说清这件事是什么；要求对方回信也带一句话概括。
