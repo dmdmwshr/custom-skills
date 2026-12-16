@@ -14,6 +14,16 @@
 
 工具栏“账户”按钮（`Expand`）→ 菜单项“设置”（`click`）→ 左侧导航按钮（如“AI 提供商账户”，`click`）→ 开关（`Toggle`，回执写 `verified value` 才算界面已变）→ “返回应用”（`click`）把窗口还原。每一步的元素编号都要在同一条 shell 里先 `get-app-state --query <关键词>` 取新的；聊天里贴过的命令文字也会进窗口树，查询词要具体，别被聊天内容干扰。
 
+## 改状态栏用量显示（12-16 实测，设置→外观）
+
+路径：账户菜单 → 设置 → 左侧“外观” → “用量百分比”（单选按钮组，`Select`；已用/剩余）和“用量格式”（`编辑` 文本框，用 `set-value`，回执写 `verified value`）→ “返回应用”。占位符：`{provider} {plan} {5h} {7d} {fable} {30d} {5h.reset} {5h.resetAt} {buckets}`，`[ … ]` 里的占位符为空时整段省略（Codex 没有 5 小时窗口，所以它的整段不显示）。官方设置页没写这个格式，以界面说明为准。
+
+注意：
+- “返回应用”要按 `按钮 返回应用` 匹配；只用关键词取第一行会取到页面根区域（元素 1），点它会报 `background_unavailable`。
+- 文本框下方的预览行（如“Claude · 5小时剩余 86%…”）是**示例数据**，不是实际读数；实际状态栏文本用 `get-app-state --query 后重置` 读。
+- 回读：数据库 `ui` 文档的 `usagePercentageDisplay`、`statusBarUsageFormat.template`（落库约几秒内）；状态栏只显示活动 Codex 账号，Claude 在轮询关闭时没有读数（见[账号与额度](accounts-and-quota.md)）。
+- 现值（12-16）：`{provider} {plan}[ · 5小时剩余 {5h}（{5h.reset}后 {5h.resetAt} 重置）][ · 周剩余 {7d}（{7d.reset}后重置）][ · Fable周剩余 {fable}（{fable.reset}后重置）]`；原值为空（默认）、百分比为“已用”。回滚：“用量百分比”选“已用”，“用量格式”点“重置”或清空。
+
 ## 回读（三层证据对照）
 
 | 层 | 读什么 | 注意 |

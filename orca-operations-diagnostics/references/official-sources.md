@@ -20,6 +20,20 @@
 
 取法：`curl -sS https://orca.dev/docs/llms.txt`；`curl -sS https://orca.dev/docs/raw/settings`。检索时先 grep 关键词再读相关段，不整页塞进上下文。官方文档站的源文件也在仓库 `docs/site/content/docs/**.mdx`（主分支，可能比已装版新；已装版以 `skills get` 为准）。
 
+## 覆盖度与变化检测（让“掌握”可检查）
+
+2026-12-16 补课前核对：官方 75 页里本会话只取过约四分之一，没有页面变化检测。现在基线文件（03-05 `docs/orca-baseline.json`）记每页“阅读状态 + 内容指纹”和每个设置键的分类：
+
+| 命令（`python3 -B /mnt/d/ws/03-env/03-05-codex-env-win/scripts/orca_version_watch.py …`） | 作用 |
+| --- | --- |
+| `docs status` | 抓 `llms.txt` 和各 raw 页，对照基线，报 `coverage`（full / part / skim / unread）、`changed`、`new`、`removed`、`unreviewed`、`unreachable`；联网只读，只带通用客户端名 |
+| `docs mark <页>[,<页>] <full\|part\|skim\|unread>`（或 `--map 文件`） | 读完后登记阅读状态并记当前指纹；抓不到的页拒绝登记 |
+| `docs accept-changed` | 读完变化页后重记指纹，并去掉已下线页 |
+| `settings status` | 从档案数据库复制副本只读，报设置键总数、分类（m 已在矩阵 / n 本轮评估 / i 无关）和 `new`、`removed`；值不落文件 |
+| `settings accept <m\|n\|i> <键>[,<键>]`（或 `--map 文件`） | 评估新键后登记分类 |
+
+读法：状态是会话自评，不是独立验收；指纹只证明“页面没变”，不证明“读懂了”。skim 的页（智能体接入、浏览器、编辑、食谱、评审等）与协作架构关系较小，设计用到时先升为 full 再下结论。2026-12-16 现状：75 页 = full 26 / part 17 / skim 32 / unread 0；303 键 = m 38 / n 81 / i 184。
+
 ## 更新说明（发布说明）与议题
 
 | 来源 | 说明 |

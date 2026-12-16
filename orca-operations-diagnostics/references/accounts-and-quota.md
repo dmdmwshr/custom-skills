@@ -38,6 +38,12 @@
 | 选回系统默认 / 选某个托管号 | **用 Windows 侧程序**：`powershell.exe -NoProfile -Command "& 'D:\Program_Files\Orca\resources\bin\orca.exe' account select --agent codex --account system --json"`。WSL 里的 `orca account select` 只改 WSL 运行时（`wsl` 项），不改 Windows 主机（12-16 实测：从 WSL 执行后 `activeAccountId` 仍是托管号，改用 Windows 侧后才变为空） | `collab_gpt_accounts.py` 显示 `active: system` 且没有 `GPT_ACTIVE_NOT_MAIN`；数据库 `activeCodexManagedAccountId` 为空、`activeCodexManagedAccountIdsByRuntime.host` 为空 |
 | 关或开自动切换账户 | 仅界面：工具栏“账户”按钮（Expand）→ 菜单项“设置”（用 `click`，`Select` 不支持）→ 左侧“AI 提供商账户”（`click`）→“自动切换账户”开关（`perform-secondary-action --action Toggle`）→“返回应用”。取状态和动作放在同一条 shell 里 | 界面 Value 读回 + 数据库 `automaticAccountSwitching`（落库约几秒内） |
 
+## 额度怎么显示（主人 12-14：写明剩余多少、显示下次刷新时间、实时刷新）
+
+- **汇报**一律写“哪个账号、剩余多少、下次刷新时间”，不写“已用”。
+- **Codex**：Orca 状态栏原生显示，12-16 已把“用量百分比”改成“剩余”并加格式模板，现为“Codex Prolite · 周剩余 0%（5天 11小时后重置）”；只显示活动账号，其余账号读 `account list --json`。刷新周期由 Orca 决定（未核）。做法见[界面操作与回读](gui-and-readback.md)。
+- **Claude**：主人 12-13 要求在 Orca 左下角原生显示——**目前未满足**。现场：`claudeOAuthUsageEnabled=false`（出口顾虑，官方议题 #61117、修复 PR #57343 12-16 核对时仍开放），结构化聊天没有 `ORCA_*` 状态行供数，所以 `rateLimits.claude.status=unavailable`。现用 WSL 里 Claude Code 的原生读数（5 小时 / 周 / Fable 周，有效期 300 秒，过期记未知）。三条路线：**A** 保持现状；**B** 在 WSL 主机上开 Claude 用量轮询并切换用量来源机器（先只读核实 WSL 到 Anthropic 的出口，两侧公网出口相同但路径未单独核；开轮询属账户与外发面，须主人授权）；**C** 等官方修复。选哪条由主人定（事项 71）。不要引用日志里的“已完成”，以现场回读为准。
+
 ## 判读代码（心跳预检已接入）
 
 | 代码 | 含义 | 处理 |
