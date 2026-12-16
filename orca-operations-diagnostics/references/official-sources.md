@@ -53,7 +53,20 @@
 | 账号与额度 | `orca account list --json` | 见[账号与额度](accounts-and-quota.md) |
 | 模型目录 | Windows 侧 `orca agent models --agent codex`（WSL 里会报 capability_unsupported） | 随活动账号变化 |
 
+## 官方修复观察（等官方处理的事项，2026-12-16 起）
+
+基线 `orca-baseline.json` 的 `upstream_watch.items` 记要盯的官方议题/PR（类型、盯它的原因、阶段、评论数）。命令（`python3 -B /mnt/d/ws/03-env/03-05-codex-env-win/scripts/orca_version_watch.py …`，WSL 里加 `ORCA_CLI_COMMAND=orca`）：
+
+| 命令 | 作用 |
+| --- | --- |
+| `upstream status` | 联网读公开接口，报每项阶段（`open` / `closed:原因` / `merged` / `released:版本` / `installed:版本`）、评论数、是否有动静 |
+| `upstream add N --kind issue\|pr --why '…'` | 加观察项，记当前阶段；`--why` 必写一句“盯它的原因” |
+| `upstream accept N[,N]` / `upstream remove N` | 处理完记入基线 / 删除 |
+
+唤醒靠每日自动化的预检（`scripts/orca_prechecks/orca_upstream_watch_precheck.py`，没动静退出 1、不起模型）。当前观察：#61117（Claude 用量轮询的出口议题）和 #57343（“所有主机”用量页的功能 PR，**不是**前者的修复）；事项 72 Waiting。
+
 ## 规则
 
+- 引用官方议题或 PR 之前读原文，写一句定性（议题 / 功能 PR / 修复 PR / 关联但不修复）；不凭标题联想。给主人做选择题时，选项里的外部引用同样先核。2026-12-16 把 PR #57343 误称“修复 PR”就是没读正文（正文写明不关闭相关议题）。
 - 官方文档、软件界面说明、数据库回读三者不一致时，三层证据都保留，以界面行为 + 回读为实际，向官方议题反馈由主人决定。
 - 任何“Orca 没有 X”的结论，必须写明查过哪几处（索引、设置页、命令清单、发布说明）；只查一处不能下“没有”。

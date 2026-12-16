@@ -42,7 +42,7 @@
 
 - **汇报**一律写“哪个账号、剩余多少、下次刷新时间”，不写“已用”。
 - **Codex**：Orca 状态栏原生显示，12-16 已把“用量百分比”改成“剩余”并加格式模板，现为“Codex Prolite · 周剩余 0%（5天 11小时后重置）”；只显示活动账号，其余账号读 `account list --json`。刷新周期由 Orca 决定（未核）。做法见[界面操作与回读](gui-and-readback.md)。
-- **Claude**：主人 12-13 要求在 Orca 左下角原生显示——**目前未满足**。现场：`claudeOAuthUsageEnabled=false`（出口顾虑，官方议题 #61117、修复 PR #57343 12-16 核对时仍开放），结构化聊天没有 `ORCA_*` 状态行供数，所以 `rateLimits.claude.status=unavailable`。现用 WSL 里 Claude Code 的原生读数（5 小时 / 周 / Fable 周，有效期 300 秒，过期记未知）。三条路线：**A** 保持现状；**B** 在 WSL 主机上开 Claude 用量轮询并切换用量来源机器（先只读核实 WSL 到 Anthropic 的出口，两侧公网出口相同但路径未单独核；开轮询属账户与外发面，须主人授权）；**C** 等官方修复。选哪条由主人定（事项 71）。不要引用日志里的“已完成”，以现场回读为准。
+- **Claude**：主人 12-13 要求在 Orca 左下角原生显示——**目前未满足**，主人 12-16 选“**等官方处理后再开**”（事项 72）。现场：`claudeOAuthUsageEnabled=false`，结构化聊天没有 `ORCA_*` 状态行供数，所以 `rateLimits.claude.status=unavailable`。关轮询的原因是官方议题 #61117：Orca 读 Claude 用量时令牌可能不走 Claude Code 自己的代理路线（代理失败改走直连；WSL 账号总走应用级路线），12-16 核对仍开放、0 条评论。**#57343 不是它的修复**，是“所有主机”用量页的功能 PR（WSL 读数单独成节），只因影响 WSL 里的 Claude 额度能否原生显示才一并观察。现用 WSL 里 Claude Code 的原生读数（5 小时 / 周 / Fable 周，有效期 300 秒，过期记未知）。**怎么等**：基线 `upstream_watch` 列了这两项，每日 09:00 的自动化先跑预检（`orca_prechecks/orca_upstream_watch_precheck.py`），阶段变了或评论变多才起会话；命令 `orca_version_watch.py upstream status`。**开启条件**：(a) #61117 已关闭且原因是已修复，或维护者明确说明只走 Claude Code 的路线、失败不改走直连；(b) 装机版本含修复；(c) 修复不是“WSL 账号直接跳过读取”。满足才开（先只读核实出口，再在界面开轮询、数据库回读、与 WSL 读数对照）；条件含糊不开，交主人。不要引用日志里的“已完成”，以现场回读为准。
 
 ## 判读代码（心跳预检已接入）
 

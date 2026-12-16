@@ -24,6 +24,10 @@
 - 回读：数据库 `ui` 文档的 `usagePercentageDisplay`、`statusBarUsageFormat.template`（落库约几秒内）；状态栏只显示活动 Codex 账号，Claude 在轮询关闭时没有读数（见[账号与额度](accounts-and-quota.md)）。
 - 现值（12-16）：`{provider} {plan}[ · 5小时剩余 {5h}（{5h.reset}后 {5h.resetAt} 重置）][ · 周剩余 {7d}（{7d.reset}后重置）][ · Fable周剩余 {fable}（{fable.reset}后重置）]`；原值为空（默认）、百分比为“已用”。回滚：“用量百分比”选“已用”，“用量格式”点“重置”或清空。
 
+## 不知道设置在哪一页时（12-16 实测）
+
+别猜页面名：逐个点左侧导航（`按钮 <页名>` 精确匹配），每页用 `get-app-state --query <关键词>` 筛，同一条 shell 里连续做。例：找“删工作区连带删聊天”，“工作区清理”页只有自动清理规则，真正的开关在**设置 → 智能体**页：`切换 删除工作区时一并删除 Orca 聊天`（用 `perform-secondary-action --action Toggle`，回执写 `verified value`；同页另有“一并删除 Claude Code 和 Codex 历史记录”，原本就关）。回读数据库键 `deleteOrcaChatsWithWorkspace`；回滚：同一开关打开。
+
 ## 回读（三层证据对照）
 
 | 层 | 读什么 | 注意 |

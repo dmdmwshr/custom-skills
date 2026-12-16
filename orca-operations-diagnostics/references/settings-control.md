@@ -31,7 +31,7 @@
 
 自动切换账户（设置→AI 提供商账户，数据库键 `automaticAccountSwitching`，12-16 已按主人决定关）、用量上限后自动续跑、共享 Codex 历史、Claude 用量轮询、状态栏用量显示（设置→外观：“用量百分比”已用/剩余，“用量格式”文本框，数据库 `ui.usagePercentageDisplay`、`ui.statusBarUsageFormat`，12-16 已改为剩余加格式模板）、bot 的智能体（Claude/Codex）、bot 关联项目与项目指令文件、嵌套工作进程深度、协调者代批权限、worker 自动释放、公开链接发布、更新行为与延迟、代理 CLI 自动更新、智能体默认参数与权限、文件夹信任、保持电脑唤醒、重置积分（Use reset）。
 
-2026-12-16 补课新评估的仅界面设置（全量 303 键的分类在基线 `settings_review`，`settings status` 报新键）：智能体休眠（实验，关；会跳过未结算的编排派发，不开）、活动中心（开，只读）、WSL 主机与“在 WSL 里运行 Windows 盘项目的代理”（开，已登记 `wsl:ubuntu-24.04`）、工作区自动清理与删工作区连带删聊天（开，空转，待主人决定是否关连带删聊天）、bot 追加消息方式 `botFollowUps=steer`、聊天空闲停止 30 分钟、重启后续做、技能共享（关）、手机配对（1 台）、搜索与 AI Vault（开）、记忆维护（总调度每天夜里重写 MEMORY.md，可撤销）。详见 03-05 `docs/orca-capability-baseline.md` 第七、十节。
+2026-12-16 补课新评估的仅界面设置（全量 303 键的分类在基线 `settings_review`，`settings status` 报新键）：智能体休眠（实验，关；会跳过未结算的编排派发，不开）、活动中心（开，只读）、WSL 主机与“在 WSL 里运行 Windows 盘项目的代理”（开，已登记 `wsl:ubuntu-24.04`）、工作区自动清理（设置→工作区清理，开，空转）、删工作区时连带删聊天（设置→智能体，数据库 `deleteOrcaChatsWithWorkspace`，12-16 已按主人决定关，原值开）、bot 追加消息方式 `botFollowUps=steer`、聊天空闲停止 30 分钟、重启后续做、技能共享（关）、手机配对（1 台）、搜索与 AI Vault（开）、记忆维护（总调度每天夜里重写 MEMORY.md，可撤销）。详见 03-05 `docs/orca-capability-baseline.md` 第七、十节。
 
 做法见[界面操作与回读](gui-and-readback.md)：用 `orca computer` 操作界面并回读数据库；原值与回滚记进落地记录；扫码、验证码、授权点击才找主人。
 

@@ -4,7 +4,7 @@ description: Orca 官方优先的使用、设置与诊断。判断 Orca 能做�
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
-  x-version: 2026-12-16.4
+  x-version: 2026-12-16.5
 ---
 
 # Orca 官方优先：使用、设置与诊断
@@ -26,6 +26,7 @@ Orca 统一受理正式交付、协作与自动化。先查对应 Bot 原事项�
 | 能力找不到、升级后变化、要不要自建 | [官方来源](references/official-sources.md) → [版本变更](references/version-change.md) → [按版本验证](references/sources.md)，只读探针 [probe.py](scripts/probe.py) |
 | 设置在哪、能不能命令行改、原值怎么回读回滚 | [设置控制矩阵](references/settings-control.md)、[界面操作与回读](references/gui-and-readback.md) |
 | 掌握得全不全：官方文档读了几页、设置键评估了几项、升级后有没有新页新键 | [官方来源](references/official-sources.md)“覆盖度与变化检测”、[版本变更](references/version-change.md) |
+| 等官方处理的事项（议题/PR）怎么盯、有动静怎么办 | [官方来源](references/official-sources.md)“官方修复观察” |
 | 多账号、自动切换、活动账号、额度读数、积分与重置券；额度怎么显示（剩余 + 下次刷新）、Claude 额度能否在 Orca 左下角显示 | [账号与额度](references/accounts-and-quota.md) |
 | 同名对象、跨端接续、路由不清 | [对象与身份](references/objects.md) |
 | 换主、旧网关流量、遗留待办 | [主聊天](references/home-chat.md) |

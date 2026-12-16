@@ -5,7 +5,7 @@ metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
   x-bot-skill: dispatch
-  x-version: 2026-12-16.4
+  x-version: 2026-12-16.5
 ---
 
 # 额度核对与接力
@@ -19,7 +19,7 @@ metadata:
 - 有效期 300 秒；过期、缺项、账户不符一律记“未知”，既不算可派，也不能直接弃用 Claude。需要时刷新并退避（不早于 2 分钟，翻倍到 15 分钟封顶）。
 - 禁止：推理探针、热切、绕费用限制。WSL 没在运行就是来源不可用，不去唤醒它。
 - GPT：守卫状态里的 `q_g`（心跳同步）**只代表系统默认主账号**。要看全部账号和主账号积分余额：`python3 -B /mnt/d/ws/03-env/03-05-codex-env-win/scripts/collab_gpt_accounts.py`（只读，约 6 秒，输出稳定代码和计数，不含邮箱和编号）。
-- 汇报额度一律写：哪个账号、**剩余**多少、**下次刷新时间**（不是“已用”）。Orca 状态栏里 Codex 已按这个口径显示（只显示活动账号）；**Claude 在 Orca 左下角没有读数**（用量轮询关闭，原因与三条路线见 `orca-operations-diagnostics` 的 accounts-and-quota），所以 Claude 额度只引用上面的 WSL 原生读数，不要说“Orca 里已显示”。
+- 汇报额度一律写：哪个账号、**剩余**多少、**下次刷新时间**（不是“已用”）。Orca 状态栏里 Codex 已按这个口径显示（只显示活动账号）；**Claude 在 Orca 左下角没有读数**（用量轮询关闭；主人 12-16 选“等官方处理议题 #61117 后再开”，见 `orca-operations-diagnostics` 的 accounts-and-quota 与事项 72），所以 Claude 额度只引用上面的 WSL 原生读数，不要说“Orca 里已显示”。
 
 ## 派发前
 新派发、模型切换、续办前先读上面的额度；新增已授权业务实施优先委派 Claude，沿项目现有合法入口执行。**GPT 任务还要看活动账号**：`GPT_ACTIVE_NOT_MAIN` 表示 GPT 会话和定时现在落在托管免费号上（自动切换已关，只会是紧急接手或临时测试），涉敏任务（案卷、微信记录、凭据、业务原件、个人信息）和常规业务不派给它。
