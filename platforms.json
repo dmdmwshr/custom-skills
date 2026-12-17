@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "managed_wsl_order": [
     "feishu-operations",
     "codex-project-task-handoff",
@@ -21,6 +21,35 @@
     "orca-operations-diagnostics"
   ],
   "notes": "This is enforced by the managed publisher, not a native Codex frontmatter filter. Support declarations do not prove business dependencies or real-host validation. Windows-only entries describe current delivered workflows, not portability of every helper.",
+  "ai_platform_defaults": {
+    "platforms": [
+      "codex",
+      "claude",
+      "opencode",
+      "codebuddy"
+    ],
+    "description": "Optional per-skill ai_platforms (list) says which AI client should have the skill installed. When absent it is derived from the system declarations below; write it only where the derivation is wrong. An explicit list is the complete answer, not an addition. Read by host_platform.ai_platforms_for; checked against the real install directories by scripts/reconcile_ai_platforms.py. It describes distribution only and does not prove business validation.",
+    "rules": {
+      "codex": "true when 'windows' is in execution_platforms (Windows Codex is the only live Codex; WSL no longer installs Codex).",
+      "claude": "true when managed_wsl is true (the managed WSL publisher feeds the Claude store; ~/.claude/skills links to it). Windows Claude has no distribution channel for custom skills.",
+      "opencode": "same as the codex default; OpenCode borrows the Windows Codex skills directory through opencode.jsonc skills.paths, which the reconcile tool verifies.",
+      "codebuddy": "false by default; CodeBuddy is not a distribution target yet, write an explicit list when that changes."
+    }
+  },
+  "ai_platform_known_exceptions": [
+    {
+      "target": "codex-windows",
+      "skill": "linux-computer-control",
+      "kind": "extra",
+      "reason": "Declared for wsl/linux only, but already installed in Windows Codex; kept on purpose (decision 2026-12-17, item 83). Reported, not counted as drift."
+    },
+    {
+      "target": "codex-windows",
+      "skill": "research-data-ops",
+      "kind": "extra",
+      "reason": "Declared for linux/wsl only, but already installed in Windows Codex; kept on purpose (decision 2026-12-17, item 83). Reported, not counted as drift."
+    }
+  ],
   "skills": {
     "windows-from-wsl": {
       "category": "platform_specific",
@@ -478,6 +507,9 @@
         "wsl"
       ],
       "managed_wsl": true,
+      "ai_platforms": [
+        "codex"
+      ],
       "validation": {
         "windows": "chrome_edge_extension_cli_0_1_21_verified",
         "wsl": "project_browser_v2_native_groups_reuse_cleanup_verified",

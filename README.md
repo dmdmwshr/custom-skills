@@ -41,3 +41,13 @@ WSL 源仓按本机公共路径配置定位，与 Windows 工作树分离。技�
 ## 平台发现与按需加载
 
 platforms.json 是受管平台清单；scripts/skill_platforms.py 提供只读执行主机预检。原生发布器拒绝 Windows 专用技能，不自动安装源仓全部技能。受管范围以清单的 managed_wsl_order 为准，包含独立的 feishu-operations、windows-from-wsl 与 claude-session-ops；后两项在 WSL 执行，分别依赖 Windows 宿主机通道和 Claude 桌面会话工具。声明支持不代表业务实机验收。公共路径读取 /etc/codex-dev/paths.json（若目标机存在）或实际环境；不会从 Linux 共享用户认证到 Windows。
+
+### 按 AI 平台声明（platforms.json schema_version 2）
+
+`execution_platforms` 说的是技能在哪个**系统**运行；新增的可选字段 `ai_platforms` 说的是哪个 **AI 客户端**（`codex`、`claude`、`opencode`、`codebuddy`）应装它。两者不是两套声明：`ai_platforms` 只描述分发，不写时由现有字段推出，已有条目零迁移。
+
+- 缺省推导（顶层 `ai_platform_defaults` 用文字写明，读取方是 `scripts/host_platform.py` 的 `ai_platforms_for(entry)`）：`codex` = `execution_platforms` 含 windows（现存唯一在用的 Codex 在 Windows，WSL 不再装 Codex）；`claude` = `managed_wsl` 为真；`opencode` = 与 `codex` 缺省相同（它借用 Windows Codex 目录，由 opencode 配置的 `skills.paths` 保证，对账工具会核对）；`codebuddy` = 缺省假，暂不是分发目标。
+- 只在与推导不一致时写显式列表，且列表就是完整答案、不是追加；例如 `playwright-browser-control` 写 `["codex"]`，对应 `sync-claude-skills.sh` 不把它链接给 Claude（该脚本的 EXCLUDE 暂未改为读本清单）。显式值写错（非列表、未知平台、重复）会被拒绝。受管发布范围仍只由 `managed_wsl_order` 决定，不受 `ai_platforms` 影响。
+- `ai_platform_known_exceptions` 记录已知例外（目录键、技能名、`extra`/`missing`/`differs`、理由）；对账时照列但不算漂移。当前是 Windows Codex 里多装的 `linux-computer-control`、`research-data-ops`。
+- 只读列表：`python3 -B scripts/skill_platforms.py --ai-platform claude` 列出该平台应装的手册（并分出缺省推导与显式声明）。
+- 只读对账：`python3 -B scripts/reconcile_ai_platforms.py [--json] [--ai-platform 名] [--strict]`。对每个 AI 平台的每个安装目录报：声明应装没装、装了没声明（只算 frontmatter 带 `metadata.x-custom-skill` 的自建项，非自建单列）、内容不一致（整目录树 sha256，以源仓工作树为准）、悬空链接、已知例外。源仓对应技能有未提交改动时，差异记为“待提交发布”，不算漂移（`--strict` 才算）。退出码 0 无真实漂移，1 有漂移（含应有目录不存在），2 无法对账（声明文件损坏、读不到源仓）。WSL 经 `/mnt/c` 读 Windows 目录；Windows 本机运行时读不到 WSL 目录会跳过，源仓不可达时加 `--no-content` 只核对在场与悬空、不比对内容；`--windows-home`、`--wsl-home`、`--manifest`、`--source` 可显式指定位置。工具不写任何目录，也不发布、不安装。

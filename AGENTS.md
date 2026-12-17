@@ -12,4 +12,4 @@
 - 自建技能 frontmatter 保留 `metadata.x-custom-skill: true` 和 `metadata.x-source-repo: dmdmwshr/custom-skills`。修改前检查差异、保留用户已有改动，发布记录注明源提交、dirty 状态和哈希。
 - 变更先验证格式、引用和对应行为；只有在实际平台运行后才称该平台已验收。当前工具未暴露不等于版本不支持；可核对文档化接口及当前 schema，不猜内部 RPC、不手改应用状态。
 
-- 平台声明统一维护于 platforms.json，区分执行平台、远程载荷平台和业务依赖。新增技能同步声明；发布器必须在写入前核对真实系统和受管名单。该清单不是 Codex 原生过滤字段，不因声明支持就声称实机验收。公共目录由 host_platform.py 读取主机配置，个人 CODEX_HOME 仍按进程环境解析。
+- 平台声明统一维护于 platforms.json，区分执行平台、远程载荷平台和业务依赖。新增技能同步声明；发布器必须在写入前核对真实系统和受管名单。该清单不是 Codex 原生过滤字段，不因声明支持就声称实机验收。公共目录由 host_platform.py 读取主机配置，个人 CODEX_HOME 仍按进程环境解析。可选的 `ai_platforms` 与对账工具 `scripts/reconcile_ai_platforms.py` 见 README“按 AI 平台声明”；对账只读，不替代发布验收。
