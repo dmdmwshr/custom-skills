@@ -1,6 +1,6 @@
 ---
 name: research-data-ops
-description: 研究数据运维统一入口，三个互不接管的域：macro-strategy 宏观与黄金研究的数据采集、来源覆盖、分页恢复、只读 API 与受限发布（运行中，WSL）；以及已退役 OKXnew 的采集与历史回测运维——仅作只读审计/归档参考，不恢复服务。用于 macro-strategy 数据缺口、采集诊断、部署与覆盖报告，或用户明确要求审计旧 OKXnew 采集/回测证据；不用于账户、真实交易、通知或下单。
+description: 研究数据运维入口：macro-strategy 数据采集、缺口诊断、覆盖报告与发布，及已退役 OKXnew 的只读审计。不用于账户、交易、通知或下单。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -30,3 +30,7 @@ metadata:
 - 唯一源码为 `dmdmwshr/custom-skills`；安装走当前主机受管发布器，不直接编辑安装目录，不联动修改 Windows。
 - 自动只读巡检不修改源码、计划或服务；用户明确要求修复/部署时才在各模块规定的受控流程内实施。
 - 旧入口名 `macro-strategy-data-operations`、`okxnew-data-operations`、`okxnew-backtest-operations` 已并入本入口；各模块正文保持原契约，仅有相对链接/称呼的限定修改（见各模块首行注释）。
+
+## 适用与边界（原说明）
+
+> 研究数据运维统一入口，三个互不接管的域：macro-strategy 宏观与黄金研究的数据采集、来源覆盖、分页恢复、只读 API 与受限发布（运行中，WSL）；以及已退役 OKXnew 的采集与历史回测运维——仅作只读审计/归档参考，不恢复服务。用于 macro-strategy 数据缺口、采集诊断、部署与覆盖报告，或用户明确要求审计旧 OKXnew 采集/回测证据；不用于账户、真实交易、通知或下单。

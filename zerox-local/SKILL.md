@@ -1,6 +1,6 @@
 ---
 name: zerox-local
-description: 使用本机 Zerox 封装调用远端模型，把已获本次云端处理授权的文档转换为 Markdown；本机启动不等于离线处理。仅作授权模型解析专用，文字层轻量提取及本地限制按现有专用工具路由。
+description: 用 Zerox 调远端模型，把已获本次云端授权的文档转 Markdown；本机启动不等于离线。仅作授权模型解析，文字层提取和本地处理走其他工具。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -79,3 +79,7 @@ D:\Program_Files\zerox\bin\zerox-local.cmd --input "<绝对路径或URL>" --outp
 ## 补充替补入口
 
 复杂扫描/表格或本地处理限制按 `docling-local`、`mineru-local` 现有专用边界；`markitdown-local` 仅作简单正文/检索提取。业务模板与用户明确指定入口优先，但不扩大数据外传授权。各入口按对应主机、真实依赖和已验范围使用，不把本轮未调用的工具写成通过。
+
+## 适用与边界（原说明）
+
+> 使用本机 Zerox 封装调用远端模型，把已获本次云端处理授权的文档转换为 Markdown；本机启动不等于离线处理。仅作授权模型解析专用，文字层轻量提取及本地限制按现有专用工具路由。

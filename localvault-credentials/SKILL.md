@@ -1,6 +1,6 @@
 ---
 name: localvault-credentials
-description: 管理本机 LocalVault 中由 SecretManagement 和 SecretStore 保存的凭据，包括新增、更新、元数据检查、精确删除和向当前用户批准的本地自动化程序经标准输入临时注入；也提供用户授权后的普通图片验证码自动登录（Ego 主入口、本地离线 OCR、持久提交计数）。不得输出明文凭据或传给远程、不明程序。
+description: 管理本机 LocalVault 凭据：新增、更新、元数据检查、精确删除和向授权程序标准输入注入，含图片验证码自动登录。不输出明文凭据。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -161,3 +161,7 @@ Ego 自动路径。
 - `Enter password:` 通常是 LocalVault 的解锁密码；之后的 `Get-Credential` 提示才是网站账号密码。
 - `Set-Secret` 报 `Secret is null`，表示凭据变量为空或已被清空；重新执行 `Save`，不要复用已结束的交互会话变量。
 - `LocalVault` 只负责本机密钥存储，不会自动填充 Codex 内置浏览器；要自动化浏览器，必须有用户批准的本地运行器。
+
+## 适用与边界（原说明）
+
+> 管理本机 LocalVault 中由 SecretManagement 和 SecretStore 保存的凭据，包括新增、更新、元数据检查、精确删除和向当前用户批准的本地自动化程序经标准输入临时注入；也提供用户授权后的普通图片验证码自动登录（Ego 主入口、本地离线 OCR、持久提交计数）。不得输出明文凭据或传给远程、不明程序。

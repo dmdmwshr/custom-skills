@@ -1,6 +1,6 @@
 ---
 name: native-gui-control
-description: 操作 Windows（及指向 Linux）原生图形应用窗口的统一入口，兼管浏览器与界面操作通用规则：按任务选择 Cua Driver 或按需 Windows-MCP 后端，统一目标窗口、观察-动作-验证、后台/副屏优先、用户输入避让与收尾规则。用户要求操作、读取或自动化真实应用界面（含 WPS、记事本、浏览器工具栏等原生控件），或需要确定浏览器入口、浏览器账户与登录、Playwright 备用流程、副屏与前后台做法时使用；网页内容本身用浏览器 Skill，文档内容处理用文档 Skill。
+description: 操作 Windows 原生应用窗口的统一入口，选 Cua Driver 或 Windows-MCP 后端，含浏览器入口与登录规则。要操作真实应用界面时用；网页内容用浏览器 Skill。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -41,3 +41,7 @@ metadata:
 ## 边界
 
 PowerShell/FileSystem/Registry/Process/Scrape 在 Windows-MCP 服务端排除且客户端拒绝；其余通知/剪贴板/应用类工具仍受当次授权限制，发现工具不产生发送、登录或操作其他应用的授权。真实 GUI 回归只在用户当次放开且避让其输入时进行；未做的层级如实标未覆盖。
+
+## 适用与边界（原说明）
+
+> 操作 Windows（及指向 Linux）原生图形应用窗口的统一入口，兼管浏览器与界面操作通用规则：按任务选择 Cua Driver 或按需 Windows-MCP 后端，统一目标窗口、观察-动作-验证、后台/副屏优先、用户输入避让与收尾规则。用户要求操作、读取或自动化真实应用界面（含 WPS、记事本、浏览器工具栏等原生控件），或需要确定浏览器入口、浏览器账户与登录、Playwright 备用流程、副屏与前后台做法时使用；网页内容本身用浏览器 Skill，文档内容处理用文档 Skill。

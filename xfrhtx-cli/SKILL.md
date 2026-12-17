@@ -1,6 +1,6 @@
 ---
 name: xfrhtx-cli
-description: 通过独立的 xfrhtx 工具查询本机消防融合通信（XFRHTX）的缓存通讯录、手机号、职位、单位层级和同名人员，读取群聊、个人聊天，检索导出记录及附件，并在其他 Windows 电脑初始化便携工具。微信数据使用 wx-cli，不在本技能处理。
+description: 用 xfrhtx 工具查询消防融合通信的缓存通讯录、手机号、职位、同名人员、群聊与导出记录，并在新电脑初始化。微信数据用 wx-cli。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -57,3 +57,7 @@ metadata:
 ## 维护界限
 
 工具代码、初始化程序、测试和发布包在独立工具仓库；Skill 的路由和接口指引在本目录。工具升级与 Skill 更新分别执行，版本及接口要求协调更新。不要为了更新 Skill 将工具源码复制进来，也不要在工具源码中放入 Skill 安装副本。
+
+## 适用与边界（原说明）
+
+> 通过独立的 xfrhtx 工具查询本机消防融合通信（XFRHTX）的缓存通讯录、手机号、职位、单位层级和同名人员，读取群聊、个人聊天，检索导出记录及附件，并在其他 Windows 电脑初始化便携工具。微信数据使用 wx-cli，不在本技能处理。

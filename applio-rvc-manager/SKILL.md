@@ -1,6 +1,6 @@
 ---
 name: applio-rvc-manager
-description: 统一管理本机 Applio 声音数据集、RVC 音色训练、索引、TTS 加 RVC、录音换声、方言或日语配音及 ComfyUI 对白交接。用户提到 Applio、RVC、声音克隆、音色训练或角色配音时使用，并优先采用 Applio 后端。
+description: 管理 Applio 声音数据集、RVC 音色训练、TTS 加 RVC、录音换声和角色配音。用户提到 Applio、RVC、声音克隆、音色训练时使用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -143,3 +143,7 @@ metadata:
 - 模型来源、训练语言和授权不确定性；
 - 测试所用文字或音频、EdgeTTS 音色、RVC 参数、镜头号、音频角色、SHA-256、ComfyUI 工作流和已知限制；
 - 尚未完成的下载、推理或人工试听步骤。
+
+## 适用与边界（原说明）
+
+> 统一管理本机 Applio 声音数据集、RVC 音色训练、索引、TTS 加 RVC、录音换声、方言或日语配音及 ComfyUI 对白交接。用户提到 Applio、RVC、声音克隆、音色训练或角色配音时使用，并优先采用 Applio 后端。

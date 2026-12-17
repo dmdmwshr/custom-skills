@@ -1,6 +1,6 @@
 ---
 name: docling-local
-description: 使用本机 Docling 离线解析中文扫描 PDF、阅读顺序和表格，输出 Markdown 及保留页码、合并单元格信息的结构化 JSON。作为 Zerox/MinerU 不可用、结果不佳或要求本地处理时的替补；不负责编辑原文档。
+description: 用本机 Docling 离线解析中文扫描 PDF，输出 Markdown 和带页码的 JSON。Zerox/MinerU 不可用、效果不佳或要求本地处理时作替补；不编辑原文档。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -23,3 +23,7 @@ metadata:
 成功后读取 `.md` 与 `.json`。Markdown 可能省略页脚并展开合并表头；页码来源、合并行列及页脚以结构化 JSON 和原页交叉核对。空文本、部分成功或数值错位不能标记为完整转换。原文档保持，默认拒绝覆盖同名输出。
 
 官方依据：[Docling](https://github.com/docling-project/docling)、[转换配置](https://docling-project.github.io/docling/usage/advanced_options/)。
+
+## 适用与边界（原说明）
+
+> 使用本机 Docling 离线解析中文扫描 PDF、阅读顺序和表格，输出 Markdown 及保留页码、合并单元格信息的结构化 JSON。作为 Zerox/MinerU 不可用、结果不佳或要求本地处理时的替补；不负责编辑原文档。

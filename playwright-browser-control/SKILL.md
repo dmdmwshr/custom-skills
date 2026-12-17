@@ -1,6 +1,6 @@
 ---
 name: playwright-browser-control
-description: 备用/显式指定浏览器入口（默认浏览器是 ego-browser，本 Skill 仅在用户明确指定 Playwright、受管 Chrome/Edge 真实资料、隔离测试或特殊用途时使用）。按实际主机通过受管 Playwright 控制 Chrome 或 Edge（真实资料）；登记主机、项目、真实会话及本次执行，每次结束巡检运行组、页面及历史残留，删除自有组与页面，下次创建新对象。Windows 使用官方 CLI 扩展，WSL 使用项目唯一控制入口。另含隔离模式：本地网页/Electron 的 playwright-cli 调试、持久交互调试与本地应用网页测试（不用真实资料）。
+description: 备用浏览器入口：仅用户明确指定 Playwright、受管 Chrome/Edge 真实资料或隔离测试时用，默认浏览器是 ego-browser。含本地网页调试与每次收尾巡检。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -99,3 +99,7 @@ python -X utf8 $browserTool --session task-name finish
 扩展下载可能没有 Playwright download 事件，事件超时不能证明文件未落盘。按业务逐案基线核对完整文件，不立即重试或从历史挑同名文件。WSL 使用其已有输入、下载、对话框与未知请求保护。浏览器故障按入口、资料、扩展连接和页面事实核查，不杀浏览器、不改代理。
 
 维护依据：[官方 CLI](https://github.com/microsoft/playwright-cli)、[官方扩展](https://github.com/microsoft/playwright/tree/main/packages/extension)、[Chrome 分组说明](https://support.google.com/chrome/answer/2391819?hl=zh-Hans)。受管 Skill 在 CC Switch 源仓修改、验证、精确提交推送及单项同步，核实源、安装、Codex 与新进程发现。
+
+## 适用与边界（原说明）
+
+> 备用/显式指定浏览器入口（默认浏览器是 ego-browser，本 Skill 仅在用户明确指定 Playwright、受管 Chrome/Edge 真实资料、隔离测试或特殊用途时使用）。按实际主机通过受管 Playwright 控制 Chrome 或 Edge（真实资料）；登记主机、项目、真实会话及本次执行，每次结束巡检运行组、页面及历史残留，删除自有组与页面，下次创建新对象。Windows 使用官方 CLI 扩展，WSL 使用项目唯一控制入口。另含隔离模式：本地网页/Electron 的 playwright-cli 调试、持久交互调试与本地应用网页测试（不用真实资料）。

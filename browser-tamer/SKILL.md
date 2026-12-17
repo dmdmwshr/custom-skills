@@ -1,6 +1,6 @@
 ---
 name: browser-tamer
-description: 在 Windows 上诊断和管理 Browser Tamer 的安装、HTTP/HTTPS 默认处理器、浏览器配置文件、域名路由、配置文件选择器与外部链接未命中问题。用于系统外部链接路由；Codex 浏览器扩展连接或浏览器进程启动应先按本 skill 的分层边界另行诊断。
+description: 诊断管理 Windows 上的 Browser Tamer：默认浏览器、配置文件、域名路由、外部链接未命中。用于系统外部链接路由；Codex 浏览器扩展问题不在此。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -170,3 +170,7 @@ CLI 没有新增、删除或编辑规则的命令。Windows 版本会把终端�
 3. 若只完成配置但 Browser Tamer 尚未成为默认处理器，明确说明规则已保存但外部链接尚不会经过它。
 4. 若命中范围存在绕过场景，明确说明来源应用或协议限制。
 5. 若问题实际位于浏览器进程或 Codex 扩展层，明确报告 Browser Tamer 路由是否正常，并把“路由正常”与“浏览器/扩展可用”分开下结论。
+
+## 适用与边界（原说明）
+
+> 在 Windows 上诊断和管理 Browser Tamer 的安装、HTTP/HTTPS 默认处理器、浏览器配置文件、域名路由、配置文件选择器与外部链接未命中问题。用于系统外部链接路由；Codex 浏览器扩展连接或浏览器进程启动应先按本 skill 的分层边界另行诊断。

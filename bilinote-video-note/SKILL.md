@@ -1,6 +1,6 @@
 ---
 name: bilinote-video-note
-description: 兼容桩：B站/抖音视频转 BiliNote 笔记的旧入口，已并入 video-intake。新任务请使用 video-intake；本目录仅保留旧脚本路径 scripts/save-video-note.ps1 与 bn.ps1 供 Slack 机器人等既有调用者使用。
+description: 兼容桩：B站/抖音视频转 BiliNote 笔记的旧入口，已并入 video-intake，新任务用 video-intake；仅供机器人沿用旧脚本路径。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -16,3 +16,7 @@ metadata:
 - 核心查找顺序：`VIDEO_INTAKE_CORE`、相邻 `../../video-intake`、`%USERPROFILE%\.codex\skills\video-intake`、`%USERPROFILE%\.cc-switch\skills\video-intake`；Python 查找顺序：`VIDEO_INTAKE_PYTHON`、`py -3`、`python`。
 
 使用说明、边界、恢复与去重规则见 `video-intake/SKILL.md`。旧调用者迁移到新稳定路径前，不要删除本目录。
+
+## 适用与边界（原说明）
+
+> 兼容桩：B站/抖音视频转 BiliNote 笔记的旧入口，已并入 video-intake。新任务请使用 video-intake；本目录仅保留旧脚本路径 scripts/save-video-note.ps1 与 bn.ps1 供 Slack 机器人等既有调用者使用。

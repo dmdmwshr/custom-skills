@@ -1,6 +1,6 @@
 ---
 name: github-flow
-description: 版本与交付做法及 GitHub PR 周期入口。分支、提交、合并、推送、发版、安装、升级、部署、历史版本归档、清理旧源码副本或发布包时读取版本与交付参考；用户明确要求提交推送开 PR（publish-pr）、修复 GitHub Actions 失败检查（ci-fix）或处理 PR 评审评论（pr-comments）时执行对应流程。其他 CI 提供方（如 Buildkite）和生产错误排查（Sentry）不使用。
+description: 版本交付做法与 GitHub PR 周期：分支、提交、推送、发版、部署、清理旧副本；明确要求时开 PR、修 CI 失败、处理评审评论。其他 CI 和 Sentry 排查不用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -28,3 +28,7 @@ metadata:
 ## 来源与许可
 
 模块来自 OpenAI curated 的 `yeet`、`gh-fix-ci`、`gh-address-comments`（Apache-2.0，见 `licenses/`）。正文原样保留，脚本一并带入（`modules/*/scripts/`）；仅在各 `WORKFLOW.md` 文件头说明相对路径基准，`gh-fix-ci` 中的 `<path-to-skill>/` 改为 `modules/ci-fix/`。
+
+## 适用与边界（原说明）
+
+> 版本与交付做法及 GitHub PR 周期入口。分支、提交、合并、推送、发版、安装、升级、部署、历史版本归档、清理旧源码副本或发布包时读取版本与交付参考；用户明确要求提交推送开 PR（publish-pr）、修复 GitHub Actions 失败检查（ci-fix）或处理 PR 评审评论（pr-comments）时执行对应流程。其他 CI 提供方（如 Buildkite）和生产错误排查（Sentry）不使用。

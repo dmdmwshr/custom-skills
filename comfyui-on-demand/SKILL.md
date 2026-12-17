@@ -1,6 +1,6 @@
 ---
 name: comfyui-on-demand
-description: 按需调用本机 ComfyUI 的官方 HTTP 接口，检查健康、显存、节点、模型、工作流、队列和历史，按 prompt ID 只读对照队列、历史与本地输出，并在用户明确要求时提交、取消任务或释放显存。用户提到运行本机 ComfyUI、提交工作流、查看队列、检查节点或显存、核对输出、取消渲染时使用；普通创作规划、模型下载和 ComfyUI 文件治理使用 comfyui-production-manager。
+description: 按需调用本机 ComfyUI 接口：查健康、显存、节点、队列、历史，可提交取消任务。要运行 ComfyUI、查队列时用；创作规划和模型下载用 comfyui-production-manager。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -79,3 +79,7 @@ workflow-check 只做本地结构检查；preflight 会额外读取本机服务�
 - scripts/comfyui_api.py：受限本机 ComfyUI HTTP 适配器。
 - scripts/test_comfyui_api.py：离线模拟接口测试。
 - references/mcp-capability-map.md：原 comfyui-mcp@0.37.0 的功能迁移边界。
+
+## 适用与边界（原说明）
+
+> 按需调用本机 ComfyUI 的官方 HTTP 接口，检查健康、显存、节点、模型、工作流、队列和历史，按 prompt ID 只读对照队列、历史与本地输出，并在用户明确要求时提交、取消任务或释放显存。用户提到运行本机 ComfyUI、提交工作流、查看队列、检查节点或显存、核对输出、取消渲染时使用；普通创作规划、模型下载和 ComfyUI 文件治理使用 comfyui-production-manager。

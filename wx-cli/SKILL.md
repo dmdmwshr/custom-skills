@@ -1,6 +1,6 @@
 ---
 name: wx-cli
-description: 用于通过本机已安装的 wx-cli 查询微信本地数据、导出聊天记录、按会话归档文件，并把同一会话的聊天文档与文件本体整理到固定目录；当用户提到 wx-cli、微信聊天导出、群聊归档、会话文件整理、微信本地搜索、wx init、sessions、history、search、stats、attachments 或 extract 时使用。
+description: 用 wx-cli 查询微信本地数据、导出聊天记录、按会话归档文件。用户提到微信聊天导出、群聊归档、微信本地搜索、wx init、sessions、history 时用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -92,3 +92,7 @@ wx extract <attachment_id> -o <输出文件>
 4. 只把直接 `[文件] ...` 消息识别为文件导出对象；普通链接和引用消息不能伪装成文件。
 5. 本 skill 当前仅支持 Windows 本机环境，不做跨平台兼容处理。
 6. 如果用户要求新建或修改 skill 本身，只改 `C:\Users\12070\.cc-switch\skills\自建skills\wx-cli` 源目录，不直接改安装副本。
+
+## 适用与边界（原说明）
+
+> 用于通过本机已安装的 wx-cli 查询微信本地数据、导出聊天记录、按会话归档文件，并把同一会话的聊天文档与文件本体整理到固定目录；当用户提到 wx-cli、微信聊天导出、群聊归档、会话文件整理、微信本地搜索、wx init、sessions、history、search、stats、attachments 或 extract 时使用。

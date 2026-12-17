@@ -1,6 +1,6 @@
 ---
 name: cc-switch
-description: 通过终端管理本机 CC Switch 的 Skill：版本与数据库结构兼容检查、检查第三方/官方 Skill 更新并生成可审阅清单、按用户范围经社区 CLI 单项或批量更新（先备份、回读启用开关与摘要）、自建 skills 仓库的精确发布（提交推送后同步、content_hash 记录）、仓库源登记、启停与排障。维护 CC Switch 受管 skill 或用户说“更新 skill / 有 N 个可更新”时使用；只有用户明确选择非受管来源时才改用 skill-installer。
+description: 管理本机 CC Switch 的 Skill：兼容检查、更新清单、自建 skills 精确发布、启停与排障。用户说更新 skill、有可更新项时用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -129,3 +129,7 @@ CC Switch 升级是版本组合问题：`doctor` 先报版本与结构；升级�
 - 所有 `enabled_*` 列动态保留和冻结；未知且启用的客户端明确阻断，不能漏验后报成功。当前实际schema22是9个客户端开关（含kimi），不把未映射/未核验算通过。
 
 自建发布器当前覆盖实际使用的 Codex / Gemini；所选 Skill 还有其他启用客户端时在写入前明确拒绝，需先核验并适配对应发布路径。其余行的开关不改。生产 Gemini 路径从正式设置 geminiConfigDir 或本机默认位置取得；非生产数据库必须显式传 `-GeminiSkillsRoot`，不会继承真实客户端。`-SkipCodexClientSync` 保留历史参数名，代表跳过整个客户端发布阶段，仅用于明确隔离的恢复或元数据测试。客户端阶段的暂存、旧副本、失败副本仍沿用 codex-* 备份目录，内部按客户端分区；任一客户端发布失败会恢复同批全部客户端，再由外层恢复安装副本和库。
+
+## 适用与边界（原说明）
+
+> 通过终端管理本机 CC Switch 的 Skill：版本与数据库结构兼容检查、检查第三方/官方 Skill 更新并生成可审阅清单、按用户范围经社区 CLI 单项或批量更新（先备份、回读启用开关与摘要）、自建 skills 仓库的精确发布（提交推送后同步、content_hash 记录）、仓库源登记、启停与排障。维护 CC Switch 受管 skill 或用户说“更新 skill / 有 N 个可更新”时使用；只有用户明确选择非受管来源时才改用 skill-installer。

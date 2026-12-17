@@ -1,6 +1,6 @@
 ---
 name: markitdown-local
-description: 使用本机 MarkItDown 快速提取有文字层的 PDF、DOCX、XLSX、PPTX 为 Markdown，作为简单文本提取或常用解析工具不可用时的替补。不用于扫描 OCR、排版复刻、编辑源文件或识别宏与公式语义。
+description: 用本机 MarkItDown 快速把有文字层的 PDF、DOCX、XLSX、PPTX 提取为 Markdown，作简单提取或替补。不用于扫描 OCR、排版复刻和编辑原件。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -33,3 +33,7 @@ Windows 与本机 WSL 的 MarkItDown 均为 0.1.8，分别使用独立运行环�
 脚本不配置云模型、不启用第三方插件，默认拒绝覆盖输出。检查关键文字、数字和单位；表格文本不证明合并单元格结构保留。空提取结果会返回失败，不生成伪成功文件。源文件保持。
 
 官方依据：[Microsoft MarkItDown](https://github.com/microsoft/markitdown)。
+
+## 适用与边界（原说明）
+
+> 使用本机 MarkItDown 快速提取有文字层的 PDF、DOCX、XLSX、PPTX 为 Markdown，作为简单文本提取或常用解析工具不可用时的替补。不用于扫描 OCR、排版复刻、编辑源文件或识别宏与公式语义。

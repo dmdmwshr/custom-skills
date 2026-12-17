@@ -1,6 +1,6 @@
 ---
 name: mineru-local
-description: 使用 D:/Program_Files/MinerU-Docker 的 Docker MinerU 4 在本机处理中文扫描件、长篇文档和密集表格；用于材料限本地处理、无云端授权，或 WPS 评估后不适用时的本地路径，也可由用户明确指定；默认 standard 档位。不得使用已退役的本地 pipeline 安装。
+description: 用本机 Docker MinerU 4 处理中文扫描件、长文档和密集表格，默认 standard 档。材料限本地处理、无云端授权或用户指定时用；不用已退役 pipeline。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -64,3 +64,7 @@ D:\Program_Files\MinerU-Docker\run-mineru-docker.cmd -Path "输入文件或目�
 ## 其他替补
 
 需要本地扫描识别、表格结构，或现有服务不可用、结果不佳时可读 docling-local；简单文字提取可读 markitdown-local。既有业务默认路线保持，用户明确指定时优先。
+
+## 适用与边界（原说明）
+
+> 使用 D:/Program_Files/MinerU-Docker 的 Docker MinerU 4 在本机处理中文扫描件、长篇文档和密集表格；用于材料限本地处理、无云端授权，或 WPS 评估后不适用时的本地路径，也可由用户明确指定；默认 standard 档位。不得使用已退役的本地 pipeline 安装。

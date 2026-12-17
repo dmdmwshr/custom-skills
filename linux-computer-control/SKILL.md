@@ -1,6 +1,6 @@
 ---
 name: linux-computer-control
-description: 控制 Linux/WSL 原生图形应用，或比较当前桌面与隔离隐藏桌面的能力。支持 AT-SPI 控件读取、中文输入、按钮操作及隐藏桌面截图；用于实际 GUI 操作，不用于纯终端维护、Windows 或浏览器控制。
+description: 控制 Linux/WSL 原生图形应用：AT-SPI 读控件、中文输入、点按钮、隐藏桌面截图。用于真实 GUI 操作；纯终端、Windows、浏览器不用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -45,3 +45,7 @@ metadata:
 - 完成后关闭自建窗口、`workspace stop --id <本次ID>`、`workspace cleanup --id <本次ID>`，再次 list 核对不存在；原共享服务应仍在运行。
 
 本机已实测独立 :91 工作区的应用启动、窗口截图、中文粘贴、勾选、保存及清理。其 CLI 证据不代表 Codex MCP 握手已恢复，也不代表网络访问或未测应用已通过。
+
+## 适用与边界（原说明）
+
+> 控制 Linux/WSL 原生图形应用，或比较当前桌面与隔离隐藏桌面的能力。支持 AT-SPI 控件读取、中文输入、按钮操作及隐藏桌面截图；用于实际 GUI 操作，不用于纯终端维护、Windows 或浏览器控制。

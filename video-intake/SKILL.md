@@ -1,6 +1,6 @@
 ---
 name: video-intake
-description: 在 Windows 调用已安装的 VideoIntake.exe 下载 B 站（哔哩哔哩）、抖音等公开视频，查找或恢复采集任务、核对已有文件、提取音频或字幕、生成和导出视频笔记。适用于公开链接和本机媒体。普通网页、PDF、Office 文档走对应工具。
+description: 用 VideoIntake.exe 下载 B站、抖音等公开视频，恢复采集、提取音频字幕、生成导出视频笔记。适用公开链接和本机媒体；网页、PDF、Office 不用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -64,3 +64,7 @@ $result = $reply | ConvertFrom-Json
 同一台 Windows 的 WSL 可通过互操作调用同一个 exe。把 Windows 绑定的程序路径用 `wslpath -u` 转换，交给应用的本机文件路径用 `wslpath -w` 转换。
 
 已明确下载目录或旧回执格式时，可用同一程序的 `download --url '<链接>' --out-dir '<目录>' --work-root '<任务目录>'`。固定业务与历史回执见[旧版调用与恢复](references/legacy-cli.md)。
+
+## 适用与边界（原说明）
+
+> 在 Windows 调用已安装的 VideoIntake.exe 下载 B 站（哔哩哔哩）、抖音等公开视频，查找或恢复采集任务、核对已有文件、提取音频或字幕、生成和导出视频笔记。适用于公开链接和本机媒体。普通网页、PDF、Office 文档走对应工具。

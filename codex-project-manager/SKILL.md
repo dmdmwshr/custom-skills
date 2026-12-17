@@ -1,6 +1,6 @@
 ---
 name: codex-project-manager
-description: 判断项目归属与新项目准入，核对和修改 Codex 项目名称，迁移项目目录与应用路径，处理项目登记重建及迁移后的会话重建。新需求归属不明或目标明显变化，项目新增、准入、登记、改名、合并、退役、移除、迁移或会话重建时使用；适用于 Windows、WSL/Linux；普通上下文接力沿用 codex-project-task-handoff。
+description: 判断项目归属与准入，改名、迁移目录、登记重建、会话重建。新需求归属不明或项目新增、改名、合并、退役、迁移时用；普通接力不用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -55,3 +55,7 @@ python scripts/verify_project_rename.py --before before.json --after after.json 
 输入为应用 `list_projects` 的 `{ "projects": [...] }` 或其 MCP 文本包装；计划为 `[{"projectId":"原ID","label":"原名","target":"新名"}]`，改名目标须为有路径的本地项目。完整快照可包含未改动的远程/云项目。脚本验证 ID 全集、精确目标名称以及其他项目字段保持，不访问应用、不修改文件；它不证明 GUI 显示、分区、聊天或磁盘内容已验收。输入格式/范围不适用时报告核验工具限制，不能据此断言应用改名失败。
 
 将用户直接指令、已完成层级、剩余断点、恢复点和回执位置写入项目原有唯一状态文档。只修改显示名时交付简短结果；需要迁移/重建时给出旧→新对象映射及各层验收结论。
+
+## 适用与边界（原说明）
+
+> 判断项目归属与新项目准入，核对和修改 Codex 项目名称，迁移项目目录与应用路径，处理项目登记重建及迁移后的会话重建。新需求归属不明或目标明显变化，项目新增、准入、登记、改名、合并、退役、移除、迁移或会话重建时使用；适用于 Windows、WSL/Linux；普通上下文接力沿用 codex-project-task-handoff。

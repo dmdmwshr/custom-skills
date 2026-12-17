@@ -1,6 +1,6 @@
 ---
 name: cloudflare-platform
-description: Cloudflare 平台任务的条件路由入口：选型与产品参考、部署上线、Workers 编写/审查与 wrangler 命令、Durable Objects、Sandbox（stable/next/迁移三选一）、Zero Trust（Cloudflare One）与迁移评估、Email Service、Turnstile、网页性能审计。用户的任务涉及 Cloudflare 的任何产品或部署时使用；根据任务只读取对应后端文件，不一次展开全部。
+description: Cloudflare 任务路由：选型、部署、Workers、Durable Objects、Zero Trust、Email、Turnstile、性能审计。任务涉及 Cloudflare 时用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -37,3 +37,7 @@ metadata:
 ## 来源与维护
 
 后端分别来自 `cloudflare/skills`（12 项，物理副本在 `C:\Users\12070\.agents\skills`，与 CC 副本逐文件一致）和 OpenAI curated `cloudflare-deploy`（Apache-2.0）。更新走各自上游/CC Switch；本入口只维护路由表。后端 Skill 的 `description` 触发词已由发现配置降级，若发现仍同时展开多个 Cloudflare 技能，说明降级未生效，应报告而不是改后端文件。
+
+## 适用与边界（原说明）
+
+> Cloudflare 平台任务的条件路由入口：选型与产品参考、部署上线、Workers 编写/审查与 wrangler 命令、Durable Objects、Sandbox（stable/next/迁移三选一）、Zero Trust（Cloudflare One）与迁移评估、Email Service、Turnstile、网页性能审计。用户的任务涉及 Cloudflare 的任何产品或部署时使用；根据任务只读取对应后端文件，不一次展开全部。

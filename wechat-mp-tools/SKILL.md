@@ -1,6 +1,6 @@
 ---
 name: wechat-mp-tools
-description: 使用本机 wechatAutoRSSTool（WeChat MP Tools）单次获取微信公众号文章，核验登录、公众号身份、分页覆盖和离线正文成果。用户要求获取某公众号文章、按范围下载或续接已有获取断点时使用；微信聊天记录查询不走本技能。
+description: 用 wechatAutoRSSTool 单次获取微信公众号文章，核验登录、公众号、分页和离线正文。要某公众号文章、按范围下载或续断点时用；聊天记录不用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -52,3 +52,7 @@ $helper = 'C:\Users\12070\.codex\skills\wechat-mp-tools\scripts\wechat_mp.py'
 ## 技能维护验证
 
 使用模拟响应与临时文件验证脚本，并对已运行的原应用做只读 `doctor`。不以测试为由新增抓取、重新登录或重放下载。真实任务的验收以当次分页证据、任务回执、文件及抽查为准。
+
+## 适用与边界（原说明）
+
+> 使用本机 wechatAutoRSSTool（WeChat MP Tools）单次获取微信公众号文章，核验登录、公众号身份、分页覆盖和离线正文成果。用户要求获取某公众号文章、按范围下载或续接已有获取断点时使用；微信聊天记录查询不走本技能。

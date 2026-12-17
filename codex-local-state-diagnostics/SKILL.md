@@ -1,6 +1,6 @@
 ---
 name: codex-local-state-diagnostics
-description: 分层诊断 Linux/WSL 或 Windows 本机 Codex 的模型断连、看似卡住、工作空间与会话加载、工具启动、索引、SQLite、app-server、网络及浏览器控制问题。默认只读；用户要求修复时保留恢复点并验证目标。
+description: 分层诊断本机 Codex 的断连、卡住、会话加载、工具启动、索引、SQLite、网络和浏览器控制问题。默认只读，修复须用户要求。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -121,3 +121,7 @@ metadata:
 5. 影响、下一步和禁止盲重试事项。
 
 需要阶段判定、状态字段和修复回执模板时，读取 [分层证据矩阵](references/evidence-matrix.md)；需要授权修复、备份、归档和交接边界时，读取 [恢复与归档回读](references/recovery-and-archive.md)。
+
+## 适用与边界（原说明）
+
+> 分层诊断 Linux/WSL 或 Windows 本机 Codex 的模型断连、看似卡住、工作空间与会话加载、工具启动、索引、SQLite、app-server、网络及浏览器控制问题。默认只读；用户要求修复时保留恢复点并验证目标。

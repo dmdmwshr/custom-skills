@@ -1,6 +1,6 @@
 ---
 name: drawio-local
-description: 在本机生成、转换、布局和导出原生可编辑的 .drawio 文件：XML、Mermaid（28 类图）、CSV 导入、ELK 自动布局与正交避障连线、多页读写、形状/图标检索、PNG/SVG/PDF 导出（可内嵌 XML）。用户要 draw.io、流程图、架构图、泳道图、组织结构图、时序图、思维导图或导出图表时使用；仅需对话内示意图时不触发。取代已停用的 @drawio/mcp 本地 MCP，无需任何 MCP 配置。
+description: 生成、转换、导出本机可编辑的 .drawio 文件（Mermaid、CSV、自动布局、PNG/SVG/PDF）。用户要 draw.io、流程图、架构图、时序图时用；仅对话内示意不用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -88,3 +88,7 @@ node scripts/search_shapes.mjs "aws lambda" 10
 - 底层 `@drawio/mcp` 包（`...\codex-tools\node24\...\node_modules\@drawio\mcp`）可作为只读参考保留，本 Skill 不依赖它；不启动、不重新注册该 MCP。
 - 只处理用户指定的目录；不覆盖已有 `.drawio`/导出文件（先确认或另起文件名）；不读取、不上传业务文档；不为导出图表向云端发送内容。
 - 版本记录：draw.io Desktop v32.6.1（官方 `draw.io-32.6.1-windows.zip`，sha256 `41291ad0c06469c183b65793e7604dcb83a6d21d8e339a333790cb1d7576a2ed`），脚本和参考文档来源 `@drawio/mcp` 1.7.0 / jgraph/drawio-mcp（Apache-2.0）；归属见 `references/NOTICE.md`。
+
+## 适用与边界（原说明）
+
+> 在本机生成、转换、布局和导出原生可编辑的 .drawio 文件：XML、Mermaid（28 类图）、CSV 导入、ELK 自动布局与正交避障连线、多页读写、形状/图标检索、PNG/SVG/PDF 导出（可内嵌 XML）。用户要 draw.io、流程图、架构图、泳道图、组织结构图、时序图、思维导图或导出图表时使用；仅需对话内示意图时不触发。取代已停用的 @drawio/mcp 本地 MCP，无需任何 MCP 配置。

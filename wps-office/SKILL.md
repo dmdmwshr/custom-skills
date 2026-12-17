@@ -1,6 +1,6 @@
 ---
 name: wps-office
-description: Windows 本机 WPS 文档能力入口；用于内置 wpscli 的 Word、Excel、PPT、PDF 转换、PDF 整理压缩、水印加密、扫描或图片 OCR，以及编辑类需求的能力评估与路由。优先评估已验证能力并遵守当前全局路由；缺口沿已授权格式工具处理。个人云文档和企业 WPS365 转 cloud-docs，不提供通用编辑或会员权益保证。公文版式、办公文件与 PDF 的入口选择和回退、文字层 PDF 读取路由也读取本 Skill。
+description: Windows 本机 WPS 入口：wpscli 的 Word/Excel/PPT/PDF 转换、整理、水印加密、OCR，及编辑需求评估路由。个人云文档和 WPS365 用 cloud-docs。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -38,3 +38,7 @@ metadata:
 `process`、`commands`、`artifacts` 分别表示进程、原生命令和产物证据；`contentQuality=not-assessed` 始终表示还须核内容、关键数字、表格、页数与实际渲染。元数据查询不是 OCR 鉴定；OCR 不是 AI 校对。不要将历史原生样本成功当作新封装已实跑。
 
 CAD 回转缺图的内容失败、OCR 字符/排版变化、图片转 PDF 的解析器兼容差异、CAJ 无样本，以及新封装真实转换、COM/窗口隔离/AI 未测层级，按命令表和任务证据如实保留。一次安装发现或离线夹具通过不证明全部会员功能可用。
+
+## 适用与边界（原说明）
+
+> Windows 本机 WPS 文档能力入口；用于内置 wpscli 的 Word、Excel、PPT、PDF 转换、PDF 整理压缩、水印加密、扫描或图片 OCR，以及编辑类需求的能力评估与路由。优先评估已验证能力并遵守当前全局路由；缺口沿已授权格式工具处理。个人云文档和企业 WPS365 转 cloud-docs，不提供通用编辑或会员权益保证。公文版式、办公文件与 PDF 的入口选择和回退、文字层 PDF 读取路由也读取本 Skill。

@@ -1,6 +1,6 @@
 ---
 name: obsidian-notes
-description: 用于在本机 Obsidian 仓库中查询、读取和写入保留笔记。仅处理 `30_Knowledge (知识)` 与 `80_Attachments (附件)` 下的正文、双链、附件和导航。
+description: 在本机 Obsidian 仓库查询、读取、写入保留笔记，仅限 30_Knowledge 与 80_Attachments 下的正文、双链、附件和导航。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -46,3 +46,7 @@ metadata:
 2. `obsidian-markdown`：Obsidian Markdown、wikilink、embed 结构
 3. `obsidian-bases`：仅 `.base`
 4. `defuddle`：仅在把网页内容整理进保留笔记时使用
+
+## 适用与边界（原说明）
+
+> 用于在本机 Obsidian 仓库中查询、读取和写入保留笔记。仅处理 `30_Knowledge (知识)` 与 `80_Attachments (附件)` 下的正文、双链、附件和导航。

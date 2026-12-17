@@ -1,6 +1,6 @@
 ---
 name: notion-workflows
-description: 经 Notion MCP 完成四类 Notion 工作流：把对话/决策沉淀为结构化页面（capture）、准备会议材料与议程（meeting）、跨 Notion 内容研究并出带引用的简报/报告（research）、把 Notion 规格转成实施计划与任务并跟踪进度（spec）。用户明确要在 Notion 中读写页面或数据库时使用；本地文件、其他云文档平台不使用。
+description: 经 Notion MCP 做四类工作流：沉淀页面、会议材料、带引用研究简报、规格转实施计划。用户明确要读写 Notion 页面或数据库时用；本地文件不用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -34,3 +34,7 @@ metadata:
 ## 来源与许可
 
 四个模块来自 OpenAI curated 的 `notion-knowledge-capture`、`notion-meeting-intelligence`、`notion-research-documentation`、`notion-spec-to-implementation`（Apache-2.0，见 `licenses/LICENSE.txt`）。除共用的 Step 0 并入本文件外，各 `WORKFLOW.md` 与 `reference/`、`examples/`、`evaluations/` 原样保留；未带入 `agents/` 与图标资源。
+
+## 适用与边界（原说明）
+
+> 经 Notion MCP 完成四类 Notion 工作流：把对话/决策沉淀为结构化页面（capture）、准备会议材料与议程（meeting）、跨 Notion 内容研究并出带引用的简报/报告（research）、把 Notion 规格转成实施计划与任务并跟踪进度（spec）。用户明确要在 Notion 中读写页面或数据库时使用；本地文件、其他云文档平台不使用。

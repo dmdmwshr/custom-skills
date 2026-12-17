@@ -1,6 +1,6 @@
 ---
 name: windows-mcp-on-demand
-description: 按需使用 Windows-MCP 截图、读取界面元素并操作已授权的 Windows 窗口；Windows 本机调用或 WSL 经 SSH 复用同一客户端。根据任务与实测选择，与 Cua Driver 按需互补；网页内容流程继续用浏览器 Skill。
+description: 按需用 Windows-MCP 截图、读取界面元素、操作已授权的 Windows 窗口；WSL 可经 SSH 复用。与 Cua Driver 互补；网页内容用浏览器 Skill。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -21,3 +21,7 @@ Windows 原生操作按当前任务和真实效果，在 Cua Driver 与 Windows-
 PowerShell、FileSystem、Registry、Process、Scrape 在服务端排除且客户端拒绝。Notification/Clipboard/App 等其余工具仍受任务授权限制；发现工具不产生发送、登录或操作其他应用的授权。
 
 2026-10-23已实测Windows本机及WSL经SSH同一客户端的鉴权、15工具、截图、界面读取、中文记事本、不保存关闭和启停收尾；鼠标/焦点最终恢复，原用户窗口保留。此结论仅覆盖本次场景，不代表后台键鼠隔离或任意应用通过。App的近似标题与缓存窗口风险、原失败及独立读证范围见操作文档；后续以03-05唯一交接及回报为准。
+
+## 适用与边界（原说明）
+
+> 按需使用 Windows-MCP 截图、读取界面元素并操作已授权的 Windows 窗口；Windows 本机调用或 WSL 经 SSH 复用同一客户端。根据任务与实测选择，与 Cua Driver 按需互补；网页内容流程继续用浏览器 Skill。

@@ -1,6 +1,6 @@
 ---
 name: claude-session-ops
-description: WSL 工作台管理 Claude 桌面 Code 会话时使用，覆盖项目主会话预建、脱离与分组、总表绑定、任务派发查重及完成归档。不用于 Codex 线程管理、普通业务实现或无界面的常驻调度。
+description: 管理 Claude 桌面 Code 会话：主会话预建、脱离分组、总表绑定、派发查重、完成归档。不用于 Codex 线程和常驻调度。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -95,3 +95,7 @@ metadata:
 - [ ] 交付 session id、cwd、分组、触发来源、派发回执、完成及归档状态；保留未知结果，不创建替代会话掩盖失败。
 
 跨主机执行、单写者和派发恢复按[协作能力与通道](/srv/work/claude-codex/协作能力与通道.md)；Windows 文件与命令细节按 `windows-from-wsl`。本 Skill 的安装验证不创建、派发或归档真实业务会话。
+
+## 适用与边界（原说明）
+
+> WSL 工作台管理 Claude 桌面 Code 会话时使用，覆盖项目主会话预建、脱离与分组、总表绑定、任务派发查重及完成归档。不用于 Codex 线程管理、普通业务实现或无界面的常驻调度。

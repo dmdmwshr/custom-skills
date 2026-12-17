@@ -1,6 +1,6 @@
 ---
 name: wsl-system-lifecycle
-description: 在 Windows 宿主机管理 WSL 的开机、关机和资源释放；支持仅关闭 Ubuntu 并保留 Docker，以及 Ubuntu 与 Docker 全部关闭。关机防自动唤醒，开机恢复关机前自启动设置；备份巡检仍使用 wsl-backup-audit。
+description: 在 Windows 宿主机管理 WSL 开关机和资源释放：仅关 Ubuntu 保留 Docker，或全部关闭，并恢复自启动。备份巡检用 wsl-backup-audit。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -38,3 +38,7 @@ metadata:
 - 开机分别报告任务恢复、Ubuntu 运行、无线就绪、Docker 容器健康和 Linux 失败单元；远控画面、输入与全部业务另行实测。用户要求保持关机时，使用隔离测试与只读恢复计划验证代码，真实开机列为待验收。
 - 这些设置阻止既有自动唤醒入口；用户手动打开发行版、访问 WSL 文件入口或其他新工具仍可能启动 WSL。不擅自卸载发行版、停止 WSL 系统服务、修改网络出口或定时安排。
 - 原始快照、XML 和运行回执留在项目 `runtime` 或指定私密恢复目录。只读巡检不会解除这里的停机状态；备份健康仍由 `$wsl-backup-audit` 的原入口判定。
+
+## 适用与边界（原说明）
+
+> 在 Windows 宿主机管理 WSL 的开机、关机和资源释放；支持仅关闭 Ubuntu 并保留 Docker，以及 Ubuntu 与 Docker 全部关闭。关机防自动唤醒，开机恢复关机前自启动设置；备份巡检仍使用 wsl-backup-audit。

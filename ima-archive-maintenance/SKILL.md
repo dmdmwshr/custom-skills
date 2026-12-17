@@ -1,6 +1,6 @@
 ---
 name: ima-archive-maintenance
-description: 在 Windows 上维护 ima 通信保障类全资料库的档案：把已授权的本地主档按业务条线、周期、用途归入主库，只读核查次库补真缺，并做每周增量归档、逐件状态与数字闭合。依赖官方 ima-skill；普通的单个文件上传、笔记或网页收藏直接用 ima-skill。
+description: 维护 ima 通信保障全资料库档案：已授权主档按条线周期归入主库，只读核查次库，每周增量归档。依赖官方 ima-skill；单个文件上传用 ima-skill。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -48,3 +48,7 @@ metadata:
 ## 隐私与仓库边界
 
 本技能和远端 Git 只保存方法。真实文件名单、个人姓名、内部库标识、源盘长路径、截图和回执一律留在业务项目与临时区，不写入本仓库。
+
+## 适用与边界（原说明）
+
+> 在 Windows 上维护 ima 通信保障类全资料库的档案：把已授权的本地主档按业务条线、周期、用途归入主库，只读核查次库补真缺，并做每周增量归档、逐件状态与数字闭合。依赖官方 ima-skill；普通的单个文件上传、笔记或网页收藏直接用 ima-skill。

@@ -1,6 +1,6 @@
 ---
 name: security-review
-description: 仅在用户明确要求安全审查时使用的三个流程：语言/框架安全最佳实践审查（best-practices，python、js/ts、go）、基于仓库的威胁建模（threat-model）、基于 git 历史的安全所有权与 bus factor 分析（ownership-map）。普通代码审查、调试、架构总结、功能开发不触发；不自动扫描。
+description: 仅用户明确要求安全审查时用：最佳实践审查、威胁建模、git 历史所有权分析三个流程。普通代码审查、调试、开发不触发，不自动扫描。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -25,3 +25,7 @@ metadata:
 ## 来源与许可
 
 模块来自 OpenAI curated 的 `security-best-practices`、`security-threat-model`、`security-ownership-map`（Apache-2.0，见 `licenses/`）。正文、references、scripts 原样保留；仅各 `WORKFLOW.md` 文件头说明相对路径基准，`ownership-map` 中的 `skills/skills/security-ownership-map/` 路径改为 `modules/ownership-map/`。
+
+## 适用与边界（原说明）
+
+> 仅在用户明确要求安全审查时使用的三个流程：语言/框架安全最佳实践审查（best-practices，python、js/ts、go）、基于仓库的威胁建模（threat-model）、基于 git 历史的安全所有权与 bus factor 分析（ownership-map）。普通代码审查、调试、架构总结、功能开发不触发；不自动扫描。

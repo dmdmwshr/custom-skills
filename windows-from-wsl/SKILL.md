@@ -1,6 +1,6 @@
 ---
 name: windows-from-wsl
-description: Claude 或 Codex 从 WSL 操作 Windows 项目时使用，涵盖挂载盘文件读写、SSH 原生命令、编码与 Git、交互会话启动及 Windows Codex 派发。适用于跨主机实施和排障；不用于纯 WSL 项目或无关远程服务器。
+description: 从 WSL 操作 Windows 项目：挂载盘读写、SSH 原生命令、编码与 Git、Windows Codex 派发。跨主机实施和排障时用；纯 WSL 项目不用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -86,3 +86,7 @@ bash scripts/check_windows.sh '/mnt/d/ws/分区/项目'
 - [ ] 区分文件修改、命令执行、界面/设备效果和长期运行验收；只报告已回读的层级。
 - [ ] 保留原生 threadId、精确差异、验证、未完成项及未知结果；进展写回目标项目原有交接入口。
 - [ ] 核实自建计划任务已删除或说明保留原因；不清理其他项目任务、设备和用户窗口。
+
+## 适用与边界（原说明）
+
+> Claude 或 Codex 从 WSL 操作 Windows 项目时使用，涵盖挂载盘文件读写、SSH 原生命令、编码与 Git、交互会话启动及 Windows Codex 派发。适用于跨主机实施和排障；不用于纯 WSL 项目或无关远程服务器。

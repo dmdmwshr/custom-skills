@@ -1,6 +1,6 @@
 ---
 name: summarize-link-note
-description: 把普通网页或文章 URL 通过本机 summarize CLI 转为 Markdown 笔记草稿并保存到固定输出目录。用户要求网页提取、转 Markdown 或保存笔记时使用；不处理 PDF、B站或抖音视频，视频改用 video-intake。
+description: 把普通网页 URL 经 summarize CLI 转成 Markdown 笔记草稿并存到固定目录。用户要网页提取、转 Markdown 时用；PDF、视频不用，视频用 video-intake。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -96,3 +96,7 @@ summarize "<URL>" --format md --markdown-mode readability --length long --plain 
 - 只有用户明确要“全文提取”“原文 Markdown”时，才切回提取流程。
 
 本机固定入口已完成版本和真实网页正文提取验证；升级验收没有调用云模型。现有模型、凭据和输出目录保持。
+
+## 适用与边界（原说明）
+
+> 把普通网页或文章 URL 通过本机 summarize CLI 转为 Markdown 笔记草稿并保存到固定输出目录。用户要求网页提取、转 Markdown 或保存笔记时使用；不处理 PDF、B站或抖音视频，视频改用 video-intake。

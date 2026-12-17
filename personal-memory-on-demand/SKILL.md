@@ -1,6 +1,6 @@
 ---
 name: personal-memory-on-demand
-description: 从 Windows、WSL 或 Linux 按需查询配置的 Graphiti 个人事实记忆服务；支持按来源设备查询电脑、软件、模型、Skill、项目与历史事实。完成持久软件安装或新建顶层可运行项目后，盘点调用端所在设备并回读登记。其他手动扫描、重试和重建须有当前明确授权；批量媒体或超大文件处理、408 或反复重连时读取其中的处理参考；其余自包含任务不使用。
+description: 按需查询 Graphiti 个人事实记忆（设备、软件、模型、项目、历史）；新装软件或新项目后登记盘点。批量媒体、408 重连读其参考；其余不用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -116,3 +116,7 @@ metadata:
 - `scripts/memory_config.py`：服务地址、执行平台、当前来源与目录配置解析。
 - `references/cross-platform.md`：配置优先级、平台依赖与发布验收。
 - `scripts/test_memory_api.py`：接口映射与授权边界的离线测试。
+
+## 适用与边界（原说明）
+
+> 从 Windows、WSL 或 Linux 按需查询配置的 Graphiti 个人事实记忆服务；支持按来源设备查询电脑、软件、模型、Skill、项目与历史事实。完成持久软件安装或新建顶层可运行项目后，盘点调用端所在设备并回读登记。其他手动扫描、重试和重建须有当前明确授权；批量媒体或超大文件处理、408 或反复重连时读取其中的处理参考；其余自包含任务不使用。

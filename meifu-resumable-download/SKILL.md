@@ -1,6 +1,6 @@
 ---
 name: meifu-resumable-download
-description: 仅在下载必须经代理且文件大于等于 2 GiB 时，通过 Meifu 分块缓存稳定下载、断点续传、校验和原子落盘。可直连的下载走本机直连；必须经代理但小于 2 GiB 的下载走 CN2 直连；ComfyUI 仅在满足 Meifu 分流条件后调用本 skill。
+description: 仅当下载必须经代理且文件不小于 2 GiB 时，用 Meifu 分块下载、断点续传、校验落盘。可直连或小于 2 GiB 的下载不用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -97,3 +97,7 @@ metadata:
 - `scripts/install-meifu-download-queue-task.ps1`、`show-meifu-download-queue-task.ps1`、`uninstall-meifu-download-queue-task.ps1`：唯一后台队列任务的生命周期入口。
 - `scripts/deploy_meifu_cache_gc.ps1`：部署或更新 Meifu 缓存清理器。
 - `references/transport-and-cache.md`：传输、缓存、续传和安全边界。
+
+## 适用与边界（原说明）
+
+> 仅在下载必须经代理且文件大于等于 2 GiB 时，通过 Meifu 分块缓存稳定下载、断点续传、校验和原子落盘。可直连的下载走本机直连；必须经代理但小于 2 GiB 的下载走 CN2 直连；ComfyUI 仅在满足 Meifu 分流条件后调用本 skill。
