@@ -1,6 +1,9 @@
 ---
 name: windows-task-scheduler
 description: 管理由 Codex 或本机开发项目创建的 Windows 计划任务，包括只读盘点、项目任务清单、精确创建、更新、启停、删除、备份、回读和生命周期验证。用户提到计划任务、后台自启动、定时任务、无窗口 Python 或现有任务审计时使用；系统和厂商任务只读识别。
+metadata:
+  x-custom-skill: true
+  x-source-repo: dmdmwshr/custom-skills
 ---
 
 # Windows 计划任务管理

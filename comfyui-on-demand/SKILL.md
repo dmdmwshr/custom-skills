@@ -1,6 +1,9 @@
 ---
 name: comfyui-on-demand
 description: 按需调用本机 ComfyUI 的官方 HTTP 接口，检查健康、显存、节点、模型、工作流、队列和历史，按 prompt ID 只读对照队列、历史与本地输出，并在用户明确要求时提交、取消任务或释放显存。用户提到运行本机 ComfyUI、提交工作流、查看队列、检查节点或显存、核对输出、取消渲染时使用；普通创作规划、模型下载和 ComfyUI 文件治理使用 comfyui-production-manager。
+metadata:
+  x-custom-skill: true
+  x-source-repo: dmdmwshr/custom-skills
 ---
 
 # ComfyUI 按需控制

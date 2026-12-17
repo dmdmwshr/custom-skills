@@ -1,6 +1,9 @@
 ---
 name: meifu-resumable-download
 description: 仅在下载必须经代理且文件大于等于 2 GiB 时，通过 Meifu 分块缓存稳定下载、断点续传、校验和原子落盘。可直连的下载走本机直连；必须经代理但小于 2 GiB 的下载走 CN2 直连；ComfyUI 仅在满足 Meifu 分流条件后调用本 skill。
+metadata:
+  x-custom-skill: true
+  x-source-repo: dmdmwshr/custom-skills
 ---
 
 # Meifu 断点下载
