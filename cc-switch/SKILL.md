@@ -1,6 +1,6 @@
 ---
 name: cc-switch
-description: 管理本机 CC Switch 的 Skill：兼容检查、更新清单、自建 skills 精确发布、启停与排障。用户说更新 skill、有可更新项时用。
+description: 管理本机 CC Switch 的 Skill：兼容检查、更新清单、自建 skills 精确发布、启停与排障。用户要更新、发布或排查 skill 时用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills

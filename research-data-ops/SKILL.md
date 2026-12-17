@@ -1,6 +1,6 @@
 ---
 name: research-data-ops
-description: 研究数据运维入口：macro-strategy 数据采集、缺口诊断、覆盖报告与发布，及已退役 OKXnew 的只读审计。不用于账户、交易、通知或下单。
+description: macro-strategy 宏观与黄金研究的数据采集、缺口诊断、覆盖报告与发布；已退役 OKXnew 只读审计。数据缺口或采集异常时用；不碰账户、交易、下单。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills

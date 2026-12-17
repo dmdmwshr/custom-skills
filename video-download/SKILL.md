@@ -1,6 +1,6 @@
 ---
 name: video-download
-description: 兼容桩：独立下载公开视频、音频、字幕的旧入口，已并入 video-intake；新任务用 video-intake 的 download/extract 子命令。
+description: 兼容桩，新任务不要用本条，直接用 video-intake 的 download/extract。下载公开视频、音频、字幕的旧入口，已并入 video-intake。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills

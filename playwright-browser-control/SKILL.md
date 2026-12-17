@@ -1,6 +1,6 @@
 ---
 name: playwright-browser-control
-description: 备用浏览器入口：仅用户明确指定 Playwright、受管 Chrome/Edge 真实资料或隔离测试时用，默认浏览器是 ego-browser。含本地网页调试与每次收尾巡检。
+description: 备用浏览器入口：仅用户明确指定 Playwright、受管 Chrome/Edge 真实资料或隔离测试时用，默认用 ego-browser。含本地网页调试，用完巡检并清理自有页面。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills

@@ -1,6 +1,6 @@
 ---
 name: ima-archive-maintenance
-description: 维护 ima 通信保障全资料库档案：已授权主档按条线周期归入主库，只读核查次库，每周增量归档。依赖官方 ima-skill；单个文件上传用 ima-skill。
+description: 维护 ima 通信保障资料库档案：主档按条线归入主库、只读核查次库、每周增量归档。用户要归档 ima 资料或做周增量时用；单个文件上传用 ima-skill。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills

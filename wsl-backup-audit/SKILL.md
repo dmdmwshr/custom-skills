@@ -1,6 +1,6 @@
 ---
 name: wsl-backup-audit
-description: 只读巡检 Windows 管理的 Ubuntu-24.04 周备份：是否过期、任务是否异常、临时副本和中断恢复记录。用于备份检查和失败分析。
+description: 只读巡检 Windows 管理的 Ubuntu-24.04 周备份：是否过期、任务异常、临时副本和中断恢复记录。查备份、分析失败时用；开关机用 wsl-system-lifecycle。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills

@@ -1,6 +1,6 @@
 ---
 name: obsidian-notes
-description: 在本机 Obsidian 仓库查询、读取、写入保留笔记，仅限 30_Knowledge 与 80_Attachments 下的正文、双链、附件和导航。
+description: 查询、读取、写入本机 Obsidian 保留笔记，仅限 30_Knowledge 与 80_Attachments 的正文、双链、附件和导航。用户要查或记保留笔记时用；其他目录不用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills

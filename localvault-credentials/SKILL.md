@@ -1,6 +1,6 @@
 ---
 name: localvault-credentials
-description: 管理本机 LocalVault 凭据：新增、更新、元数据检查、精确删除和向授权程序标准输入注入，含图片验证码自动登录。不输出明文凭据。
+description: 管理本机 LocalVault 凭据：新增、更新、查元数据、精确删除，向授权程序注入，含用户授权的图片验证码自动登录。用户要存取凭据或自动登录时用；不输出明文。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills

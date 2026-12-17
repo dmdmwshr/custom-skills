@@ -1,6 +1,6 @@
 ---
 name: flclash-proxy-toggle
-description: 诊断维护 Windows 上的 FlClash：系统代理、TUN、DNS、分流、策略组、持久覆写。先只读定位，再按授权最小修复并回读。
+description: 诊断维护 Windows 上的 FlClash：系统代理、TUN、DNS、分流、策略组、覆写。用户说代理、TUN、分流异常时用；先只读定位，再按授权最小修复。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills

@@ -1,6 +1,6 @@
 ---
 name: xfrhtx-cli
-description: 用 xfrhtx 工具查询消防融合通信的缓存通讯录、手机号、职位、同名人员、群聊与导出记录，并在新电脑初始化。微信数据用 wx-cli。
+description: 查询消防融合通信的缓存通讯录、手机号、职位、同名人员、群聊与导出记录，可在新电脑初始化。用户问消防融合通信通讯录、手机号、群聊时用；微信用 wx-cli。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills

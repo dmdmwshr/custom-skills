@@ -1,6 +1,6 @@
 ---
 name: codex-local-state-diagnostics
-description: 分层诊断本机 Codex 的断连、卡住、会话加载、工具启动、索引、SQLite、网络和浏览器控制问题。默认只读，修复须用户要求。
+description: 分层诊断本机 Codex 的断连、卡住、会话加载、工具启动、索引、SQLite、网络、浏览器控制问题。Codex 出问题时用；Orca 或 Claude 问题不用。默认只读。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills

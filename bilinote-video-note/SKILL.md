@@ -1,6 +1,6 @@
 ---
 name: bilinote-video-note
-description: 兼容桩：B站/抖音视频转 BiliNote 笔记的旧入口，已并入 video-intake，新任务用 video-intake；仅供机器人沿用旧脚本路径。
+description: 兼容桩，新任务不要用本条，直接用 video-intake。B站/抖音视频转 BiliNote 笔记的旧入口，仅供机器人沿用旧脚本路径。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
