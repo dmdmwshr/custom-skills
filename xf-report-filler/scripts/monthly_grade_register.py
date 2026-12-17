@@ -59,6 +59,7 @@ MONTHLY_TEMPLATE_KEYS = EXTERNAL_MONTHLY_TEMPLATE_KEYS | BUILTIN_MONTHLY_TEMPLAT
 ALLOWED_DEDUCTION_VALUES = {0.1, 0.2, 0.5, 1.0}
 DESCRIPTION_WARN_LENGTH = 30
 NO_UNQUALIFIED_PRODUCT_CASE_TEXT = "本月未完成不合格消防产品案卷"
+SINGLE_ISSUE_STATE_ENDINGS = ("不规范", "不准确", "不齐全", "不完整", "不全", "缺失", "缺项", "缺少", "不一致", "不清", "模糊", "错误", "不符", "空白", "遗漏")
 INVALID_MONITOR_CONTACTS = {"消防机构", "机构联系人", "联系人"}
 YEAR_MONTH_PATTERN = re.compile(r"(\d{4})年(\d{1,2})月")
 MONTH_ONLY_PATTERN = re.compile(r"(\d{1,2})月")
@@ -1307,8 +1308,16 @@ def product_report_sentence(item):
     broad_issues = unique_text_list(item.get("archive_errors", []))
     if not broad_issues:
         broad_issues = ["案卷材料规范性问题"]
-    issues_text = "、".join(broad_issues)
-    suffix = "" if len(broad_issues) == 1 else "等问题"
+    # 某项问题本身含顿号时用逗号分隔各项，避免读混；其余沿用历史月份的顿号。
+    separator = "，" if any("、" in issue for issue in broad_issues) else "、"
+    issues_text = separator.join(broad_issues)
+    if len(broad_issues) > 1:
+        suffix = "等问题"
+    elif broad_issues[0].endswith(SINGLE_ISSUE_STATE_ENDINGS):
+        suffix = ""
+    else:
+        # 单项问题是“没划掉……”“写错了……”这类分句时，补“的问题”才读得通顺。
+        suffix = "的问题"
     undertaker = str(item.get("立卷人") or "").strip()
     # 缺立卷人时不留“大队承办的”空人名句式，也不猜人；缺口由 report_text_attribution_gaps 上报给用户。
     subject = f"{item['大队']}{undertaker}承办的" if undertaker else f"{item['大队']}的"
