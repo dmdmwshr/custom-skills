@@ -57,6 +57,9 @@ TARGETS = (
      'label': 'CodeBuddy ~/.codebuddy/skills（暂不是分发目标）'},
 )
 TARGET_IDS = tuple(t['id'] for t in TARGETS)
+# extra/missing/differs: ordinary known exceptions. deferred: a publication postponed on purpose;
+# it only tolerates *content* differing from the source repository (never missing or extra).
+EXCEPTION_KINDS = {'extra', 'missing', 'differs', 'deferred'}
 OPENCODE_CONFIGS = ('.config/opencode/opencode.jsonc', '.config/opencode/opencode.json')
 
 
@@ -81,9 +84,18 @@ def load_manifest(path: Path) -> dict:
         raise DeclarationError('manifest_malformed:known_exceptions_not_list')
     for item in exceptions:
         if (not isinstance(item, dict) or item.get('target') not in TARGET_IDS
-                or item.get('kind') not in {'extra', 'missing', 'differs'}
+                or item.get('kind') not in EXCEPTION_KINDS
                 or not isinstance(item.get('skill'), str) or not item.get('reason')):
             raise DeclarationError('manifest_malformed:known_exception_invalid:' + json.dumps(item, ensure_ascii=False))
+        if item['kind'] == 'deferred':
+            # A deferral must name a declared skill, say why, and say which event ends it (no dates).
+            problem = ('skill_not_declared' if item['skill'] not in manifest['skills'] else
+                       'reason_required' if not isinstance(item['reason'], str) or not item['reason'].strip() else
+                       'release_when_required' if not isinstance(item.get('release_when'), str)
+                       or not item['release_when'].strip() else None)
+            if problem:
+                raise DeclarationError('manifest_malformed:deferred_invalid:%s:%s' % (
+                    problem, json.dumps(item, ensure_ascii=False)))
     try:
         for name, entry in manifest['skills'].items():
             ai_platforms_for(entry, name)
@@ -327,7 +339,11 @@ def evaluate_target(target: dict, directory: Path | None, home_state: str, manif
               'path': str(directory) if directory else None, 'home_state': home_state,
               'status': 'checked', 'expected': expected, 'ok': [], 'missing': [], 'extra': [],
               'differs': [], 'pending_source_dirty': [], 'dangling': [], 'unreadable': [], 'known_exceptions': [],
+              'deferred': [{'name': d['skill'], 'reason': d['reason'], 'release_when': d.get('release_when'),
+                            'state': 'unchecked'}
+                           for d in exceptions if d['target'] == target['id'] and d['kind'] == 'deferred'],
               'non_custom': [], 'notes': []}
+    deferred = {d['name']: d for d in result['deferred']}
     if target.get('presence_only'):
         result['notes'].append('只核对是否在场；内容差异见 codex-windows 一节，不重复计数')
     if not compare_content:
@@ -351,7 +367,7 @@ def evaluate_target(target: dict, directory: Path | None, home_state: str, manif
     result['unreadable'] = [{**u, 'declared': u['name'] in manifest['skills']} for u in unreadable]
     by_kind = {}
     for item in exceptions:
-        if item['target'] == target['id']:
+        if item['target'] == target['id'] and item['kind'] != 'deferred':
             by_kind[(item['skill'], item['kind'])] = item
     used = set()
 
@@ -372,6 +388,8 @@ def evaluate_target(target: dict, directory: Path | None, home_state: str, manif
     for name in expected:
         if name in dangling_names or name in unreadable_names:
             continue
+        if name in deferred and name in expected and name not in entries:
+            deferred[name]['state'] = 'not_installed'  # a deferral never hides a missing install
         if name not in entries:
             if not known(name, 'missing'):
                 result['missing'].append({'name': name, 'reason': '声明应装但没装'})
@@ -384,6 +402,8 @@ def evaluate_target(target: dict, directory: Path | None, home_state: str, manif
             result['ok'].append(name)  # present with an entry point; content deliberately not compared
             continue
         if not info['has_skill_md']:
+            if name in deferred:
+                deferred[name]['state'] = 'broken_install'  # no SKILL.md: not a content difference
             if not known(name, 'differs'):
                 result['differs'].append({'name': name, 'reason': '目录存在但没有 SKILL.md', 'link': info['link']})
             continue
@@ -395,6 +415,11 @@ def evaluate_target(target: dict, directory: Path | None, home_state: str, manif
             result['differs'].append({'name': name, 'reason': '源仓里没有该目录，无法比对', 'link': info['link']})
         elif installed == reference:
             result['ok'].append(name)
+            if name in deferred:
+                deferred[name]['state'] = 'expired'
+        elif name in deferred:
+            deferred[name]['state'] = 'active'
+            deferred[name]['detail'] = diff_detail(installed, reference)
         else:
             detail = {'name': name, 'reason': '整目录树哈希与源仓工作树不同', 'link': info['link'],
                       **diff_detail(installed, reference)}
@@ -419,6 +444,9 @@ def evaluate_target(target: dict, directory: Path | None, home_state: str, manif
     for key, item in by_kind.items():
         if key not in used:
             result['notes'].append('已知例外未触发（可清理）：%s/%s' % key)
+    for name, item in deferred.items():
+        if name not in expected:
+            item['state'] = 'not_expected'  # registered for a skill this directory is not meant to hold
     return result
 
 
@@ -427,6 +455,8 @@ def counts(item: dict) -> dict:
             'extra': len(item['extra']), 'differs': len(item['differs']),
             'pending_source_dirty': len(item['pending_source_dirty']),
             'dangling': len(item['dangling']), 'unreadable': len(item['unreadable']), 'known_exceptions': len(item['known_exceptions']),
+            'deferred': sum(1 for d in item['deferred'] if d['state'] == 'active'),
+            'deferred_expired': sum(1 for d in item['deferred'] if d['state'] == 'expired'),
             'non_custom': len(item['non_custom'])}
 
 
@@ -468,6 +498,7 @@ def build_report(manifest: dict, source: Path, host: str, roots: dict, platforms
     problems = ai_platform_declaration_problems(manifest)
     drift = sum(drift_count(t, strict) for t in targets) + len(problems)
     drift += sum(1 for t in targets if t.get('premise_is_drift'))
+    deferred = [{'target': t['id'], **d} for t in targets for d in t['deferred']]
     return {'schema': SCHEMA, 'host': host, 'strict': strict, 'content_compared': compare_content,
             'source': {'path': str(source), 'commit': git['commit'],
                        'dirty_skills': None if git['dirty'] is None else sorted(n for n in git['dirty'] if n in manifest['skills']),
@@ -477,6 +508,9 @@ def build_report(manifest: dict, source: Path, host: str, roots: dict, platforms
             'declared': {p: [n for n, e in manifest['skills'].items() if p in ai_platforms_for(e, n)]
                          for p in AI_PLATFORMS},
             'declaration_problems': problems,
+            'deferred': deferred,
+            'deferred_active': sum(1 for d in deferred if d['state'] == 'active'),
+            'deferred_expired': [d['target'] + '/' + d['name'] for d in deferred if d['state'] == 'expired'],
             'targets': [{**t, 'counts': counts(t)} for t in targets],
             'drift_total': drift, 'exit_code': 1 if drift else 0}
 
@@ -494,17 +528,31 @@ def render_text(report: dict) -> str:
         '- 各平台声明数：' + '，'.join('%s %d' % (p, len(v)) for p, v in report['declared'].items()), '']
     if report['declaration_problems']:
         out += ['## 声明自检失败（算漂移）', ''] + ['- ' + p for p in report['declaration_problems']] + ['']
-    out += ['## 总览', '', '| 平台 | 目录 | 应装 | 一致 | 缺装 | 多装 | 不一致 | 待提交发布 | 悬空 | 已知例外 | 非自建 |',
-            '|---|---|---|---|---|---|---|---|---|---|---|']
+    out += ['## 总览', '', '| 平台 | 目录 | 应装 | 一致 | 缺装 | 多装 | 不一致 | 待提交发布 | 延期发布 | 悬空 | 已知例外 | 非自建 |',
+            '|---|---|---|---|---|---|---|---|---|---|---|---|']
     for t in report['targets']:
         if t['status'] == 'checked':
             c = t['counts']
             row = [c['expected'], c['ok'], c['missing'], c['extra'], c['differs'], c['pending_source_dirty'],
-                   c['dangling'], c['known_exceptions'], c['non_custom']]
+                   c['deferred'], c['dangling'], c['known_exceptions'], c['non_custom']]
         else:
             tag = {'skipped': '已跳过', 'directory_unreadable': '目录读取失败'}.get(t['status'], '目录不存在')
-            row = [len(t['expected']), tag] + ['-'] * 7
+            row = [len(t['expected']), tag] + ['-'] * 8
         out.append('| %s | %s | ' % (t['ai_platform'], t['id']) + ' | '.join(map(str, row)) + ' |')
+    out.append('')
+    states = {'active': '内容与源仓不同，按登记延期，不算漂移',
+              'expired': '已与源仓一致：这条延期登记已过期，可以删除',
+              'unchecked': '本次未能核对内容（目录不可读、被跳过、--no-content 或无法比对）',
+              'not_installed': '没装：缺装照常算漂移，延期不掩盖',
+              'broken_install': '目录没有 SKILL.md：不是内容差异，照常算漂移',
+              'not_expected': '该目录本不应装这本，登记无效，可以删除'}
+    out += ['## 延期发布（已登记的有意延期；每次都列出）', '']
+    if report['deferred']:
+        for d in report['deferred']:
+            out += ['- %s / %s：%s' % (d['target'], d['name'], states[d['state']]),
+                    '  - 原因：' + str(d['reason']), '  - 解除条件：' + str(d['release_when'])]
+    else:
+        out.append('- 无')
     out.append('')
     by_platform: dict = {}
     for t in report['targets']:
@@ -545,7 +593,7 @@ def render_text(report: dict) -> str:
             out.append('')
     verdict = '发现 %d 项真实漂移，退出码 1' % report['drift_total'] if report['drift_total'] else '没有真实漂移，退出码 0'
     out += ['## 结论', '', verdict + ('（--strict：待提交发布也算）' if report['strict'] else
-                                       '；已知例外、非自建项、待提交发布、非声明项悬空链接不计入'), '']
+                                       '；已知例外、延期发布、非自建项、待提交发布、非声明项悬空链接不计入'), '']
     return '\n'.join(out)
 
 

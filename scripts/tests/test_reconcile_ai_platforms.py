@@ -532,8 +532,14 @@ class RealManifestAndPrerequisites(unittest.TestCase):
             self.assertIn(item['target'], rec.TARGET_IDS)
             self.assertIn(item['skill'], manifest['skills'])
             self.assertTrue(item['reason'])
-        self.assertEqual({(i['skill']) for i in manifest['ai_platform_known_exceptions']},
-                         {'linux-computer-control', 'research-data-ops'})
+        kinds = {(i['skill'], i['kind']) for i in manifest['ai_platform_known_exceptions']}
+        self.assertEqual(kinds, {('linux-computer-control', 'extra'), ('research-data-ops', 'extra'),
+                                 ('xfrhtx-cli', 'deferred'), ('xf-report-filler', 'deferred')})
+        for item in manifest['ai_platform_known_exceptions']:
+            if item['kind'] == 'deferred':
+                self.assertEqual(item['target'], 'codex-windows')
+                self.assertTrue(item['release_when'].strip())
+                self.assertNotRegex(json.dumps(item, ensure_ascii=False), r'\d{4}-\d{2}-\d{2}.*到期|expires|deadline')
 
     def test_target_table_is_well_formed(self):
         self.assertEqual(len(set(rec.TARGET_IDS)), len(rec.TARGETS))
@@ -541,6 +547,232 @@ class RealManifestAndPrerequisites(unittest.TestCase):
         for target in rec.TARGETS:
             self.assertIn(target['home'], {'wsl', 'win'})
             self.assertIn(target['expect'], {'ai', 'managed_wsl', 'none'})
+
+
+def deferral(skill='beta', target='codex-windows', **overrides):
+    item = {'target': target, 'skill': skill, 'kind': 'deferred', 'reason': '主人决定：先不发布',
+            'release_when': '某事件发生后一并发布'}
+    item.update(overrides)
+    return item
+
+
+class DeferredReleases(Fixture):
+    def defer(self, *items):
+        self.manifest['ai_platform_known_exceptions'] = list(items or [deferral()])
+
+    def stale_beta(self):
+        (self.codex / 'beta/references/notes.md').write_text('older installed copy', encoding='utf-8')
+
+    def state(self, report, target='codex-windows', name='beta'):
+        return next(d for d in self.target(report, target)['deferred'] if d['name'] == name)
+
+    def test_content_difference_is_tolerated_and_listed(self):
+        self.stale_beta()
+        self.defer()
+        report = self.report()
+        item = self.target(report, 'codex-windows')
+        self.assertEqual((item['differs'], item['pending_source_dirty']), ([], []))
+        deferred = self.state(report)
+        self.assertEqual(deferred['state'], 'active')
+        self.assertEqual(deferred['detail']['changed'], ['references/notes.md'])
+        self.assertEqual((report['drift_total'], report['exit_code'], report['deferred_active']), (0, 0, 1))
+        self.assertEqual(item['counts']['deferred'], 1)
+
+    def test_without_the_registration_the_same_difference_is_drift(self):
+        self.stale_beta()
+        self.assertEqual(self.report()['exit_code'], 1)
+
+    def test_deferral_does_not_hide_a_missing_install(self):
+        shutil.rmtree(self.codex / 'beta')
+        self.defer()
+        report = self.report()
+        self.assertEqual([m['name'] for m in self.target(report, 'codex-windows')['missing']], ['beta'])
+        self.assertEqual(self.state(report)['state'], 'not_installed')
+        self.assertEqual(report['exit_code'], 1)
+
+    def test_deferral_does_not_hide_an_extra_install(self):
+        shutil.copytree(self.source / 'gamma', self.codex / 'gamma')   # gamma is not for codex
+        self.defer(deferral('gamma'))
+        report = self.report()
+        item = self.target(report, 'codex-windows')
+        self.assertEqual([e['name'] for e in item['extra']], ['gamma'])
+        self.assertEqual(self.state(report, name='gamma')['state'], 'not_expected')
+        self.assertEqual(report['exit_code'], 1)
+
+    def test_deferral_is_limited_to_the_named_directory(self):
+        # alpha is stale in two directories; only the codex-windows copy is deferred
+        (self.codex / 'alpha/references/notes.md').write_text('old', encoding='utf-8')
+        (self.store / 'alpha/references/notes.md').write_text('old', encoding='utf-8')
+        self.defer(deferral('alpha'))
+        report = self.report()
+        self.assertEqual(self.target(report, 'codex-windows')['differs'], [])
+        self.assertEqual([d['name'] for d in self.target(report, 'claude-wsl-store')['differs']], ['alpha'])
+        self.assertEqual(self.target(report, 'claude-wsl-store')['deferred'], [])
+        self.assertEqual(report['exit_code'], 1)
+
+    def test_deferral_is_limited_to_the_named_skill(self):
+        self.stale_beta()
+        (self.codex / 'alpha/references/notes.md').write_text('old', encoding='utf-8')
+        self.defer()
+        item = self.target(self.report(), 'codex-windows')
+        self.assertEqual([d['name'] for d in item['differs']], ['alpha'])
+
+    def test_expired_deferral_is_flagged_but_is_not_drift(self):
+        self.defer()                                   # beta already equals the source
+        report = self.report()
+        self.assertEqual(self.state(report)['state'], 'expired')
+        self.assertEqual((report['drift_total'], report['exit_code']), (0, 0))
+        self.assertEqual(report['deferred_expired'], ['codex-windows/beta'])
+        self.assertEqual(self.target(report, 'codex-windows')['counts']['deferred_expired'], 1)
+        text = rec.render_text(report)
+        self.assertIn('过期', text)
+        self.assertIn('可以删除', text)
+
+    def test_deferral_does_not_turn_a_missing_skill_md_into_a_content_difference(self):
+        (self.codex / 'beta/SKILL.md').unlink()
+        self.defer()
+        report = self.report()
+        self.assertEqual([d['name'] for d in self.target(report, 'codex-windows')['differs']], ['beta'])
+        self.assertEqual(self.state(report)['state'], 'broken_install')
+        self.assertEqual(report['exit_code'], 1)
+
+    def test_deferral_wins_over_the_dirty_source_classification(self):
+        self.stale_beta()
+        self.defer()
+        report = self.report(git={'commit': 'abc', 'dirty': {'beta'}})
+        item = self.target(report, 'codex-windows')
+        self.assertEqual(item['pending_source_dirty'], [])
+        self.assertEqual(self.state(report)['state'], 'active')
+        self.assertEqual(report['exit_code'], 0)
+
+    def test_no_content_mode_cannot_judge_a_deferral(self):
+        self.stale_beta()
+        self.defer()
+        report = rec.build_report(self.manifest, self.source, 'wsl', {'wsl': self.wsl, 'win': self.win},
+                                  compare_content=False)
+        self.assertEqual(self.state(report)['state'], 'unchecked')
+        self.assertEqual(report['exit_code'], 0)
+
+    def test_deferral_is_listed_even_when_the_directory_is_missing(self):
+        shutil.rmtree(self.codex)
+        self.defer()
+        report = self.report()
+        self.assertEqual(self.state(report)['state'], 'unchecked')
+        self.assertEqual(report['exit_code'], 1)       # the directory itself is still drift
+
+    def test_every_run_prints_reason_and_release_condition(self):
+        self.stale_beta()
+        self.defer()
+        for variant in ('active', 'expired', 'none'):
+            if variant == 'expired':
+                (self.codex / 'beta/references/notes.md').write_text('v1', encoding='utf-8')
+            if variant == 'none':
+                self.manifest['ai_platform_known_exceptions'] = []
+            text = rec.render_text(self.report())
+            self.assertIn('## 延期发布', text)
+            if variant == 'none':
+                self.assertIn('- 无', text)
+            else:
+                self.assertIn('主人决定：先不发布', text)
+                self.assertIn('某事件发生后一并发布', text)
+
+    def test_json_carries_the_deferred_fields(self):
+        self.stale_beta()
+        self.defer()
+        path = self.root / 'platforms.json'
+        path.write_text(json.dumps(self.manifest), encoding='utf-8')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = rec.main(['--manifest', str(path), '--source', str(self.source), '--windows-home', str(self.win),
+                             '--wsl-home', str(self.wsl), '--json'])
+        data = json.loads(out.getvalue())
+        self.assertEqual(code, 0)
+        self.assertEqual(data['deferred'], [{'target': 'codex-windows', 'name': 'beta', 'reason': '主人决定：先不发布',
+                                             'release_when': '某事件发生后一并发布', 'state': 'active',
+                                             'detail': data['deferred'][0]['detail']}])
+        self.assertEqual((data['deferred_active'], data['deferred_expired']), (1, []))
+        (self.codex / 'beta/references/notes.md').write_text('v1', encoding='utf-8')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rec.main(['--manifest', str(path), '--source', str(self.source), '--windows-home', str(self.win),
+                      '--wsl-home', str(self.wsl), '--json'])
+        self.assertEqual(json.loads(out.getvalue())['deferred_expired'], ['codex-windows/beta'])
+
+    def test_registration_mistakes_are_declaration_failures(self):
+        good = deferral()
+        bad = [dict(good, reason=''), dict(good, reason='   '), {k: v for k, v in good.items() if k != 'reason'},
+               dict(good, release_when=''), dict(good, release_when='  '), dict(good, release_when=7),
+               {k: v for k, v in good.items() if k != 'release_when'},
+               dict(good, kind='deferd'), dict(good, kind='Deferred'),
+               dict(good, target='codex-windwos'), dict(good, target='nowhere'), {k: v for k, v in good.items() if k != 'target'},
+               dict(good, skill='not-declared'), dict(good, skill=5), 'beta']
+        path = self.root / 'platforms.json'
+        for item in bad:
+            with self.subTest(item=item):
+                self.manifest['ai_platform_known_exceptions'] = [item]
+                path.write_text(json.dumps(self.manifest), encoding='utf-8')
+                with self.assertRaises(rec.DeclarationError):
+                    rec.load_manifest(path)
+        self.manifest['ai_platform_known_exceptions'] = [good]
+        path.write_text(json.dumps(self.manifest), encoding='utf-8')
+        self.assertEqual(rec.load_manifest(path)['ai_platform_known_exceptions'], [good])
+
+    def test_registration_mistake_stops_the_run_with_exit_2(self):
+        self.manifest['ai_platform_known_exceptions'] = [deferral(release_when='')]
+        path = self.root / 'platforms.json'
+        path.write_text(json.dumps(self.manifest), encoding='utf-8')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = rec.main(['--manifest', str(path), '--source', str(self.source), '--json'])
+        self.assertEqual(code, 2)
+        self.assertIn('release_when_required', json.loads(out.getvalue())['error'])
+
+
+class RealRegistrations(unittest.TestCase):
+    """The two deferrals in the real platforms.json, applied to fake directories."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='reconcile-real.', dir='/tmp')
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        real = rec.load_manifest(Path(__file__).resolve().parents[2] / 'platforms.json')
+        names = ('xfrhtx-cli', 'xf-report-filler')
+        self.manifest = {'schema_version': 2, 'managed_wsl_order': [],
+                         'skills': {n: real['skills'][n] for n in names},
+                         'ai_platform_known_exceptions': [e for e in real['ai_platform_known_exceptions']
+                                                          if e['skill'] in names]}
+        self.source, self.win = root / 'source', root / 'win'
+        self.codex = self.win / '.codex/skills'
+        for name in names:
+            write_skill(self.source / name, name, note='new')
+            write_skill(self.codex / name, name, note='old')
+        self.roots = {'wsl': root / 'wsl', 'win': self.win}
+
+    def report(self):
+        return rec.build_report(self.manifest, self.source, 'wsl', self.roots, ['codex'], git=CLEAN_GIT)
+
+    def test_both_stale_copies_are_deferred_and_listed(self):
+        report = self.report()
+        self.assertEqual((report['exit_code'], report['deferred_active']), (0, 2))
+        self.assertEqual(sorted(d['name'] for d in report['deferred']), ['xf-report-filler', 'xfrhtx-cli'])
+        self.assertTrue(all(d['target'] == 'codex-windows' and d['release_when'] for d in report['deferred']))
+
+    def test_if_xf_report_filler_goes_missing_the_tool_still_reports_drift(self):
+        shutil.rmtree(self.codex / 'xf-report-filler')
+        report = self.report()
+        self.assertEqual(report['exit_code'], 1)
+        missing = next(t for t in report['targets'] if t['id'] == 'codex-windows')['missing']
+        self.assertEqual([m['name'] for m in missing], ['xf-report-filler'])
+
+    def test_once_published_the_registration_is_reported_as_expired(self):
+        shutil.rmtree(self.codex / 'xfrhtx-cli')
+        shutil.copytree(self.source / 'xfrhtx-cli', self.codex / 'xfrhtx-cli')
+        report = self.report()
+        self.assertEqual((report['exit_code'], report['deferred_expired']), (0, ['codex-windows/xfrhtx-cli']))
+
+    def test_removing_the_registrations_restores_the_drift(self):
+        self.manifest['ai_platform_known_exceptions'] = []
+        self.assertEqual(self.report()['exit_code'], 1)
 
 
 if __name__ == '__main__':

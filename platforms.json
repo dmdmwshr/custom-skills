@@ -48,6 +48,20 @@
       "skill": "research-data-ops",
       "kind": "extra",
       "reason": "Declared for linux/wsl only, but already installed in Windows Codex; kept on purpose (decision 2026-12-17, item 83). Reported, not counted as drift."
+    },
+    {
+      "target": "codex-windows",
+      "skill": "xfrhtx-cli",
+      "kind": "deferred",
+      "reason": "主人 2026-12-17（第二批发布时）：“12 月通报还在进行，消防业务（xf 开头）的 skill 不动。”xfrhtx-cli（消防融合通信查询）属消防业务，Windows Codex 里的旧版暂不更新，随 xf- 开头的一并处理。",
+      "release_when": "12 月通报做完后，经主人同意，随 xf- 开头的消防类手册一并发布到 Windows；发布后人工删除本条登记"
+    },
+    {
+      "target": "codex-windows",
+      "skill": "xf-report-filler",
+      "kind": "deferred",
+      "reason": "主人 2026-12-17（第二批发布时）：“12 月通报还在进行，消防业务（xf 开头）的 skill 不动。”xf-report-filler 是 12 月通报填报手册，Windows Codex 里的旧版暂不更新。",
+      "release_when": "12 月通报做完后，经主人同意，随 xf- 开头的消防类手册一并发布到 Windows；发布后人工删除本条登记"
     }
   ],
   "skills": {
