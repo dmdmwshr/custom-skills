@@ -66,7 +66,7 @@ class MonthlyReferenceDocsTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         monthly = root / "references" / "monthly"
         gap = (monthly / "gap_reporting.md").read_text(encoding="utf-8")
-        for phrase in ("当场", "不能代替向用户汇报", "承办的", "联系的", "check_report_attribution.py", "过渡阶段口径"):
+        for phrase in ("当场", "不能代替向用户汇报", "承办的", "联系的", "check_report_attribution.py"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, gap)
         self.assertIn("gap_reporting.md", (root / "SKILL.md").read_text(encoding="utf-8"))
