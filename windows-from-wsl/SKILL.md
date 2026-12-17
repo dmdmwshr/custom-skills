@@ -1,6 +1,6 @@
 ---
 name: windows-from-wsl
-description: 从 WSL 操作 Windows 项目：挂载盘读写、SSH 原生命令、编码与 Git、Windows Codex 派发。跨主机实施和排障时用；纯 WSL 项目不用。
+description: 从 WSL 操作 Windows 项目：挂载盘读写、WSL 互通入口（Orca 自动化里直接运行 powershell.exe/pwsh.exe、乱码、时区、会话）、SSH 原生命令、编码与 Git、Windows Codex 派发。跨主机实施和排障时用；纯 WSL 项目不用。
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
@@ -14,7 +14,7 @@ metadata:
 
 - [ ] 读取目标项目的 `AGENTS.md`、`PROJECT_HANDOFF.md`，核对目录、授权、实时差异及当前写入者；挂载可见不扩大业务权限。
 - [ ] 分清 WSL 路径 `/mnt/d/ws/...`、Windows 路径 `D:/ws/...` 和 SSH Git Bash 路径 `/d/ws/...`，不能直接互换命令参数。
-- [ ] 核对 SSH 目标是 `windows-host-codex`，用 BatchMode 失败即回报；不索取、复制或打印私钥及认证资料。
+- [ ] 无需桌面的 Windows 命令可走 SSH：核对目标是 `windows-host-codex`，用 BatchMode 失败即回报；不索取、复制或打印私钥及认证资料。要碰用户桌面、读计划任务、在 Orca 自动化会话里跑 Windows 命令时，用下面的“WSL 互通入口”，不用 SSH。
 - [ ] 需要构建、ADB、GPU、Windows 服务或界面时，在 Windows 执行；读取文件可直接走挂载盘。
 
 现行入口与分工见[协作能力与通道](/srv/work/claude-codex/协作能力与通道.md)的“调用通道”“同一项目的协作”；目录与登记见[工作台规则](/srv/workspaces/03-env/03-01-workbench/AGENTS.md)。实际路径和能力与示例不同时按现场核对。
@@ -28,6 +28,25 @@ metadata:
 | drvfs 写入 | 不依赖 `chmod`/`fchmod` 或写入器的权限复制；对本次目标原地写入并回读，不套用含 chmod 的原子替换助手 |
 | 换行 | 仓库常有 CRLF，按原文件和 `.gitattributes` 保持；避免整仓换行变化 |
 | 中文脚本 | 默认 UTF-8；优先 `pwsh`。Windows PowerShell 5.1 可能误读无 BOM 中文脚本；确需 5.1 时单独核对其编码兼容性，不整仓加 BOM |
+
+## WSL 互通入口（直接运行 Windows 程序）
+
+Orca 自动化、Claude 工作代理都在 WSL 里运行；直接写 `powershell.exe`、`pwsh.exe`、`cmd.exe` 或任一 `*.exe` 就走 WSL 互通，不需要 SSH。下列各项 2026-12-18 在本机 Orca 自动化的 WSL Claude 会话里逐项实测（未标“未验”的都验过）：
+
+| 事项 | 做法与已验事实 |
+| --- | --- |
+| 在哪个会话 | 互通进程跑在用户的交互桌面会话 1（探针输出 `session=1`）；`ssh windows-host-codex` 落在 0 号会话，点不了桌面、读不到桌面空闲。要碰桌面（Cua Driver、Windows-MCP、截图、Ego 页面等）一律用互通，不用 SSH。若探针显示 `session=0`，说明这次 WSL 不是从桌面会话启动的，先停下核对 |
+| 中文乱码 | 互通进程的控制台默认输出是 GBK（按字节核过：“中文测试”输出 D6D0 CEC4 B2E2 CAD4）。PowerShell 命令开头先写 `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;`；Windows Python 加 `-X utf8`；读写文件显式用 UTF-8。`cmd.exe` 的代码页未验 |
+| 引号与 `$` | bash 双引号里 PowerShell 的 `$` 要写成 `\$`，或整条命令用单引号。复杂脚本先写成 `.ps1`（第一行同样要设 `[Console]::OutputEncoding`，否则脚本输出仍是 GBK），再 `pwsh.exe -NoProfile -File 'D:\路径\x.ps1'`（`pwsh.exe` 是 PowerShell 7.x，默认按 UTF-8 读脚本，已核；`powershell.exe` 5.1 会把无 BOM 的中文脚本按 GBK 误读，已核：“中文脚本测试”变成“涓枃鑴氭湰娴嬭瘯”，必须用 5.1 时脚本保持纯 ASCII） |
+| 计划任务 | 读上次运行：把 `Get-ScheduledTask -TaskName <名>` 的结果用管道交给 `Get-ScheduledTaskInfo`（一条命令里两段，管道符前后各一个命令）。任务在子文件夹（如 `\DevProjects\DISASTERSHEET\AUTO\`）时，直接 `Get-ScheduledTaskInfo <名>` 会报“系统找不到指定的文件”，要么管道传，要么加 `-TaskPath`；根目录任务两种写法都行（同一台机上逐一核过） |
+| 等待 | 前台单独的 `sleep N` 或 `sleep N; 命令` 会被命令工具拦截；等待写成同一条命令里的 `for`/`until` 循环加短 `sleep` 并带超时，或用后台命令加 Monitor |
+| 时间 | WSL 的 `date` 默认是 PST，比北京时间晚 16 小时（核到 12-18 01:03 CST 时它显示 12-17 09:03 PST）。汇报起止时间和用时一律用 `TZ=Asia/Shanghai date '+%F %T'` |
+| PATH | Orca 新建的自动化会话 PATH 里没有 `~/.local/bin`，要用 `ego-browser` 等先 `export PATH="$HOME/.local/bin:$PATH"` |
+| Python | WSL 自带 `python3` 没有 openpyxl、python-docx。读写 Excel/Word 用 Windows Python（`C:/Users/12070/AppData/Local/Programs/Python/Python312/python.exe -X utf8 -B`，已带 openpyxl 3.1.5），或 `python3 /srv/workspaces/03-env/03-02-claude-codex-collab/scripts/document_tools.py exec -- python <脚本>`（已带 openpyxl、python-docx、pandas） |
+| 路径 | `D:/ws/...` ⇄ `/mnt/d/ws/...`，`C:/Users/12070` ⇄ `/mnt/c/Users/12070`。传给 Windows 程序的参数用 Windows 路径，WSL 命令用挂载路径，`wslpath -w` 可互转 |
+| 桌面空闲探针 | GUI 类任务先看用户是否在用电脑：`cp scripts/desktop_idle_probe.ps1 /mnt/c/Users/12070/AppData/Local/Temp/` 后运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:/Users/12070/AppData/Local/Temp/desktop_idle_probe.ps1'`，输出 `session=1 idle_seconds=N`；N 很小说明用户正在操作，让出，不抢鼠标、键盘和焦点 |
+
+未验：互通启动的具体 GUI 程序是否在用户桌面上正常显示、Cua Driver / Windows-MCP 经互通的完整调用（命名管道与自启守护进程）、`cmd.exe` 代码页。这几项在对应任务真实运行并回读后再补；做 GUI 操作时仍按 `native-gui-control` 的最小读取和单一控制者规则。
 
 ## SSH 原生命令
 
@@ -51,7 +70,7 @@ ssh -o BatchMode=yes windows-host-codex \
 - 穿越目录联接的移动/删除若被 SSH 重定向保护拒绝，先解析真实源、目标、恢复点和当前效果，再在同一授权范围内走一次性用户会话计划任务。该路径不能绕过平台强制限制或扩大删除范围。
 - 命令提交成功、计划任务退出码为零不等于界面或文件迁移已验收；未知结果保留任务身份及断点，先对账再收尾。
 - 本机 Cua Driver 0.34.0 对 WPS 表格 12.1.0.28802 的后台 `hotkey ctrl+s`（未指定 `delivery_mode`）曾被当作字符 `s` 送入编辑框，文件未写入；回执仅为 `effect=unverifiable`、`route=synthetic_events`、“via PostMessage”，不足以证明保存。该样本保存优先用已验证的工具栏保存图标（UIA 后台点击），再回读文件字节/摘要并关闭重开核对单元格；若出现异常字符，先 `Esc` 撤销并核对原单元格值。内部修饰键原因未证，前台 Ctrl+S 未测，其他 WPS 版本或应用需自行验证，不据此改变其他界面的通用做法。
-- 已有交互会话入口优先复用。确需经 SSH 启动 GUI 而无法显示到用户桌面时，按 `windows-task-scheduler` 的当前权限与范围使用一次性用户交互任务；核实登录用户及真实窗口/结果后删除精确自建任务并回读，不用 SYSTEM 或持久定时器代替。常驻自动化及依赖 Codex 产品专属会话、授权的步骤仍沿现行分工；独立 CLI/SSH 不要求先委派。
+- 已有交互会话入口优先复用；从 WSL 直接互通启动的进程本来就在会话 1（见上节），通常不需要绕行。确需经 SSH 启动 GUI 而无法显示到用户桌面时，按 `windows-task-scheduler` 的当前权限与范围使用一次性用户交互任务；核实登录用户及真实窗口/结果后删除精确自建任务并回读，不用 SYSTEM 或持久定时器代替。常驻自动化及依赖 Codex 产品专属会话、授权的步骤仍沿现行分工；独立 CLI/SSH 不要求先委派。
 - `D:\工作备份\移动硬盘` 是业务主资料，E 盘仅备份；不把备份当活动主目录，也不顺带同步资料。
 - 设备和模拟器按项目独占；先回读 `adb devices -l`、`emulator -list-avds`，运行中的模拟器再用 `adb -s <序列号> emu avd name` 确认真实 AVD。未核实归属前不启动、停止、重置或接管其他项目设备。
 

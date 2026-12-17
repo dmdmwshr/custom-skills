@@ -81,7 +81,7 @@
         "linux": "not_supported_by_current_workflow",
         "windows": "remote_payload_only_mutating_workflows_unverified_this_change"
       },
-      "dependencies": "WSL mount access to the authorized Windows project; existing BatchMode SSH route windows-host-codex, Git Bash and pwsh; workbench win-codex for native delegation. No Windows credentials or services are installed."
+      "dependencies": "WSL mount access to the authorized Windows project; WSL interop (powershell.exe, pwsh.exe, cmd.exe running in the interactive desktop session 1, verified 2026-12-18); existing BatchMode SSH route windows-host-codex, Git Bash and pwsh for commands that need no desktop; workbench win-codex for native delegation. No Windows credentials or services are installed."
     },
     "claude-session-ops": {
       "category": "business_specific",
