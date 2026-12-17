@@ -171,12 +171,12 @@ class HeadBaseline(GitFixture):
         self.assertFalse(report['source']['git_state_known'])
         self.assertEqual(report['exit_code'], 1)
         text = rec.render_text(report)
-        self.assertIn('git 状态未知', text)
+        self.assertIn('本次基线不是源仓已提交版本', text)
         self.assertIn('工作树', text)
 
     def test_git_failing_midway_degrades_to_the_worktree_per_skill(self):
         self.stale('beta')
-        with patch.object(rec, 'head_tree', side_effect=rec.GitError('boom')):
+        with patch.object(rec, 'head_digests', side_effect=rec.GitError('boom', 'git_timeout')):
             report = self.real()
         self.assertEqual(report['source']['baseline'], 'worktree')
         self.assertIn('beta', report['source']['baseline_fallbacks'])
@@ -281,6 +281,7 @@ class HashExclusions(Base):
     def test_source_side_directories_the_publisher_would_ship_are_compared(self):
         (self.source / 'beta/node_modules').mkdir()
         (self.source / 'beta/node_modules/a.js').write_text('x', encoding='utf-8')
+        self.commit()
         self.assertEqual(self.report()['exit_code'], 1)
 
     def test_publisher_excluded_names_never_cause_a_difference(self):
@@ -501,7 +502,7 @@ class Robustness(Base):
                 raise PermissionError(13, 'denied')
             return real_read(path)
         with patch.object(Path, 'read_bytes', read_bytes):
-            report = self.report()
+            report = self.report(git=CLEAN_GIT)         # only the working-tree fallback reads the source side from disk
         detail = self.target(report, 'codex-windows')['differs'][0]
         self.assertEqual((detail['name'], detail['unreadable_installed'], detail['unreadable_source']),
                          ('alpha', ['secret.txt'], ['secret.txt']))
@@ -621,6 +622,7 @@ class ReviewGaps(Base):
     def test_hidden_file_content_differences_are_caught(self):
         (self.source / 'beta/.hidden').write_text('one', encoding='utf-8')
         (self.codex / 'beta/.hidden').write_text('one', encoding='utf-8')
+        self.commit()
         self.assertEqual(self.report()['exit_code'], 0)
         (self.codex / 'beta/.hidden').write_text('two', encoding='utf-8')
         self.assertEqual(self.report()['exit_code'], 1)
@@ -632,6 +634,7 @@ class ReviewGaps(Base):
         for base in (self.source, self.codex):
             (base / 'beta/scripts').mkdir()
             (base / 'beta/scripts/run.py').write_text('print(1)', encoding='utf-8')
+        self.commit()
         self.assertEqual(self.report()['exit_code'], 0)
         (self.codex / 'beta/scripts/run.py').write_text('print(2)', encoding='utf-8')
         report = self.report()
@@ -658,6 +661,7 @@ class ReviewGaps(Base):
         (self.source / 'beta/linked').mkdir()
         (self.source / 'beta/linked/data.txt').write_text('A', encoding='utf-8')
         (self.codex / 'beta/linked').symlink_to(outside, target_is_directory=True)
+        self.commit()
         self.assertEqual(self.report()['exit_code'], 0)            # same content seen through the link
         (outside / 'data.txt').write_text('B', encoding='utf-8')
         report = self.report()
@@ -703,12 +707,13 @@ class ReviewGaps(Base):
         self.assertEqual(report['drift_total'], 3)
 
     def test_a_plain_known_exception_never_swallows_a_missing_source_directory(self):
-        shutil.rmtree(self.source / 'beta')
+        self.manifest['skills']['zeta'] = {'execution_platforms': ['windows'], 'managed_wsl': False}   # never committed anywhere
+        write_skill(self.codex / 'zeta', 'zeta')
         self.manifest['ai_platform_known_exceptions'] = [
-            {'target': 'codex-windows', 'skill': 'beta', 'kind': 'differs', 'reason': 'x'}]
+            {'target': 'codex-windows', 'skill': 'zeta', 'kind': 'differs', 'reason': 'x'}]
         report = self.report()
         item = self.target(report, 'codex-windows')
-        self.assertEqual([d['name'] for d in item['differs']], ['beta'])
+        self.assertEqual([d['name'] for d in item['differs']], ['zeta'])
         self.assertIn('源仓里没有该目录', item['differs'][0]['reason'])
         self.assertEqual(report['exit_code'], 1)
 

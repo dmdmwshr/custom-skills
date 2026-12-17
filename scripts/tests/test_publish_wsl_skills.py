@@ -14,14 +14,14 @@ from publish_wsl_skills import files, require_published_source, require_tracked_
 
 class RuntimePathTests(unittest.TestCase):
     def test_current_home_is_used_when_codex_home_is_unset(self):
-        with tempfile.TemporaryDirectory(prefix='skill-home.', dir='/tmp') as directory:
+        with tempfile.TemporaryDirectory(prefix='skill-home.') as directory:
             with patch.dict(os.environ, {'HOME': directory}, clear=True):
                 install, records = runtime_paths(Path(directory) / 'absent-config.json')
             self.assertEqual(install, Path(directory) / '.codex/skills')
             self.assertEqual(records, Path(directory) / 'Documents/work/host-baseline/skill-releases')
 
     def test_explicit_state_and_legacy_alias_resolve_to_one_installation(self):
-        with tempfile.TemporaryDirectory(prefix='skill-home.', dir='/tmp') as directory:
+        with tempfile.TemporaryDirectory(prefix='skill-home.') as directory:
             root = Path(directory)
             (root / 'active').mkdir()
             (root / 'legacy').symlink_to(root / 'active', target_is_directory=True)
@@ -31,7 +31,7 @@ class RuntimePathTests(unittest.TestCase):
             self.assertEqual(records, root / 'Documents/work/host-baseline/skill-releases')
 
     def test_skill_install_root_replaces_only_the_install_directory(self):
-        with tempfile.TemporaryDirectory(prefix='skill-home.', dir='/tmp') as directory:
+        with tempfile.TemporaryDirectory(prefix='skill-home.') as directory:
             store = Path(directory) / 'claude-skill-store'
             store.mkdir()
             env = {'HOME': directory, 'CODEX_HOME': str(Path(directory) / 'ignored'), 'SKILL_INSTALL_ROOT': str(store)}
@@ -41,13 +41,13 @@ class RuntimePathTests(unittest.TestCase):
             self.assertEqual(records, Path(directory) / 'Documents/work/host-baseline/skill-releases')
 
     def test_relative_skill_install_root_is_rejected(self):
-        with tempfile.TemporaryDirectory(prefix='skill-home.', dir='/tmp') as directory:
+        with tempfile.TemporaryDirectory(prefix='skill-home.') as directory:
             with patch.dict(os.environ, {'HOME': directory, 'SKILL_INSTALL_ROOT': 'relative/store'}, clear=True):
                 with self.assertRaises(ValueError):
                     runtime_paths(Path(directory) / 'absent-config.json')
 
     def test_empty_skill_install_root_keeps_the_default(self):
-        with tempfile.TemporaryDirectory(prefix='skill-home.', dir='/tmp') as directory:
+        with tempfile.TemporaryDirectory(prefix='skill-home.') as directory:
             with patch.dict(os.environ, {'HOME': directory, 'SKILL_INSTALL_ROOT': ''}, clear=True):
                 install, _ = runtime_paths(Path(directory) / 'absent-config.json')
             self.assertEqual(install, Path(directory) / '.codex/skills')
@@ -55,7 +55,7 @@ class RuntimePathTests(unittest.TestCase):
 
 class PublishedSourceTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='skill-release-test.', dir='/tmp')
+        self.temp = tempfile.TemporaryDirectory(prefix='skill-release-test.')
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         self.remote = root / 'remote.git'

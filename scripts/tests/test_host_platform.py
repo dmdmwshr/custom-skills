@@ -43,7 +43,7 @@ class PlatformTests(unittest.TestCase):
             external.assert_not_called()
 
     def test_public_work_root_and_private_codex_home_are_independent(self):
-        with tempfile.TemporaryDirectory(prefix='host-paths.', dir='/tmp') as directory:
+        with tempfile.TemporaryDirectory(prefix='host-paths.') as directory:
             root = Path(directory)
             cfg = root / 'paths.json'
             cfg.write_text(json.dumps({'project_root': str(root/'projects'), 'work_root': str(root/'shared-work')}))
@@ -53,7 +53,7 @@ class PlatformTests(unittest.TestCase):
             self.assertEqual(records, root/'shared-work/host-baseline/skill-releases')
 
     def test_relative_public_path_is_rejected(self):
-        with tempfile.TemporaryDirectory(prefix='host-paths.', dir='/tmp') as directory:
+        with tempfile.TemporaryDirectory(prefix='host-paths.') as directory:
             with patch.dict(os.environ, {'HOME': directory, 'CODEX_WORK_ROOT': 'relative'}, clear=True):
                 with self.assertRaisesRegex(ValueError, 'host_path_must_be_absolute'):
                     host_paths(Path(directory)/'absent')

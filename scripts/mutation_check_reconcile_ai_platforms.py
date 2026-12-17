@@ -10,12 +10,18 @@ repository is modified. Re-run any time the tool or its tests change:
     python3 -B scripts/mutation_check_reconcile_ai_platforms.py --group new --json
     python3 -B scripts/mutation_check_reconcile_ai_platforms.py --only W07 --verbose
 
-Groups: review (the 14 mutants the independent reviewer found surviving in the first version,
-rewritten), new (protections added in the hardening round), kl (the mutants listed in the earlier
-K and L reports, ported to the current code where they still make sense). Every patch must match
+Groups: review (the 14 mutants reviewer M found surviving in the first version, rewritten), reviewO
+(the 8 mutants reviewer O found surviving in 605a4c8, rewritten), new (protections added in the
+first hardening round, task N), kl (the mutants of the earlier K and L reports, ported to the
+current code where they still make sense), p (protections added in task P). Every patch must match
 exactly once; a patch that no longer matches is reported as PATTERN_ERROR (and fails the run), so
 the list cannot silently rot. Exit code: 0 all non-equivalent mutants killed, 1 some survived,
 2 baseline red or pattern errors.
+
+Leaves nothing behind: every test child runs with TMPDIR inside this script's own scratch directory
+(tests that build temporary worlds therefore cannot write to /tmp directly), and the scratch
+directory is removed as a whole at the end, also on an exception, Ctrl-C or SIGTERM, and also when a
+mutant makes a test hang until it is killed.
 """
 from __future__ import annotations
 
@@ -24,6 +30,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,8 +38,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
-TEST_MODULES = ['tests.test_ai_platforms', 'tests.test_reconcile_ai_platforms', 'tests.test_reconcile_hardening']
-R, H, S = 'reconcile_ai_platforms.py', 'host_platform.py', 'skill_platforms.py'
+TEST_MODULES = ['tests.test_ai_platforms', 'tests.test_reconcile_ai_platforms', 'tests.test_reconcile_hardening',
+                'tests.test_reconcile_baseline']
+R, H, S, M, D = ('reconcile_ai_platforms.py', 'host_platform.py', 'skill_platforms.py',
+                 'mutation_check_reconcile_ai_platforms.py', 'README.md')
 
 # (id, group, file, old text (must occur exactly once), new text, equivalent?, what it breaks)
 MUTANTS = [
@@ -41,8 +50,7 @@ MUTANTS = [
      "            if _excluded_file(entry.name) or entry.name.startswith('.'):\n                continue\n", False, '点开头的文件不参与哈希'),
     ('N36', 'review', R, "        installed = read_tree(directory / name)\n",
      "        installed = {k: v for k, v in read_tree(directory / name).items() if not any(p.startswith('.') for p in k.split('/'))}\n", False, '比对前滤掉已装隐藏文件'),
-    ('N03', 'review', R, "                if entry.name in HASH_EXCLUDED_DIRS:\n                    continue\n                real =",
-     "                if entry.name in HASH_EXCLUDED_DIRS or entry.name == 'scripts':\n                    continue\n                real =", False, '不看 scripts/ 目录'),
+    ('N03', 'review', R, "                if real is None:\n                    continue\n", "                if real is None or entry.name == 'scripts':\n                    continue\n", False, '不看 scripts/ 目录'),
     ('N05', 'review', R, "            except OSError:\n                files[path] = 'UNREADABLE'\n",
      "            except OSError:\n                continue\n", False, '读不到的文件直接跳过'),
     ('N07', 'review', R, "                is_dir = entry.is_dir()\n", "                is_dir = entry.is_dir(follow_symlinks=False)\n", False, '不跟随符号链接'),
@@ -65,17 +73,16 @@ MUTANTS = [
     ('W02', 'new', R, "        detail = {'name': name, 'link': info['link'], 'installed_tree_sha256': installed_hash,",
      "        if reference['dirty']:\n            result['pending_source_dirty'].append({'name': name, 'link': info['link'], 'reason': 'dirty'})\n            continue\n        detail = {'name': name, 'link': info['link'], 'installed_tree_sha256': installed_hash,", False, '源仓一脏就吞掉差异'),
     ('W03', 'new', R, "['git', '--no-optional-locks', '-C', str(source), *args]", "['git', '-C', str(source), *args]", False, 'git 调用不带 --no-optional-locks'),
-    ('W04', 'new', R, "{**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0'}", "{**os.environ, 'GIT_TERMINAL_PROMPT': '0'}", False, '环境里不设 GIT_OPTIONAL_LOCKS=0'),
+    ('W04', 'new', R, "    env['GIT_OPTIONAL_LOCKS'] = '0'\n", "", False, '环境里不设 GIT_OPTIONAL_LOCKS=0'),
     ('W05', 'new', H, "HASH_EXCLUDED_DIRS = frozenset({'__pycache__', '.pytest_cache', '.git'})", "HASH_EXCLUDED_DIRS = frozenset({'__pycache__', '.pytest_cache', '.git', 'node_modules'})", False, '共用排除集多排一个目录'),
-    ('W06', 'new', R, "                if entry.name in HASH_EXCLUDED_DIRS:\n                    continue\n                real =",
-     "                if entry.name in HASH_EXCLUDED_DIRS or entry.name in {'node_modules', '.ruff_cache'}:\n                    continue\n                real =", False, '工具自己多排 node_modules 等目录'),
+    ('W06', 'new', R, "                if real is None:\n                    continue\n", "                if real is None or entry.name in {'node_modules', '.ruff_cache'}:\n                    continue\n", False, '工具自己多排 node_modules 等目录'),
     ('W07', 'new', R, "            if installed_hash is not None and installed_hash == deferred[name]['pinned_tree_sha256']:", "            if True:", False, '延期不比对钉住的哈希'),
     ('W08', 'new', R, "                deferred[name]['state'] = 'expired'", "                deferred[name]['state'] = 'active'", False, '已一致的延期不提示过期'),
     ('W09', 'new', R, "'coverage': 'partial' if partial else 'complete'", "'coverage': 'complete'", False, 'coverage 恒为 complete'),
     ('W10', 'new', R, "    if platforms:\n        partial.append(", "    if False:\n        partial.append(", False, '--ai-platform 过滤不标部分核对'),
     ('W11', 'new', R, "                if real in ancestors:", "                if False:", False, '遍历不做成环检测'),
     ('W12', 'new', R, "        if depth > MAX_TREE_DEPTH:", "        if False:", False, '遍历没有深度上限'),
-    ('W13', 'new', R, "            if budget[0] < 0:", "            if False:", False, '遍历没有文件数上限'),
+    ('W13', 'new', R, "\n            if budget[0] < 0:", "\n            if False:", False, '遍历没有文件数上限'),
     ('W14', 'new', R, "    return files is not None and not any(k.startswith('!') or v == 'UNREADABLE' for k, v in files.items())",
      "    return files is not None", False, '读不到的文件两侧都记 UNREADABLE 就判相等'),
     ('W15', 'new', R, "stream.reconfigure(encoding='utf-8', errors='backslashreplace')", "stream.reconfigure(encoding='utf-8', errors='strict')", False, '非法 UTF-8 文件名不做转义'),
@@ -91,7 +98,7 @@ MUTANTS = [
     ('W25', 'new', R, "                result['differs'].append(detail)\n        elif not known(name, 'differs', {'detail': detail}):", "                pass\n        elif not known(name, 'differs', {'detail': detail}):", False, '延期之后又变了不算漂移'),
     ('W26', 'new', R, "        if any(part in HASH_EXCLUDED_DIRS for part in relative.split('/')) or Path(relative).suffix in HASH_EXCLUDED_SUFFIXES:\n            continue\n",
      "        if False:\n            continue\n", False, 'HEAD 侧不排除缓存文件'),
-    ('W27', 'new', R, "        if run_git(source, 'rev-parse', '--show-prefix').strip():", "        if False:", False, '源仓是别的仓库的子目录也当作可用'),
+    ('W27', 'new', R, "        if not top or not same_path(top, source):", "        if False:", False, '源仓是别的仓库的子目录也当作可用'),
     ('W28', 'new', R, "        deferred.append({'target': item['target'], **entry})", "        if entry['state'] != 'filtered_out':\n            deferred.append({'target': item['target'], **entry})", False, '平台过滤时丢掉未核对的延期登记'),
     ('W29', 'new', R, "已按平台过滤显示：本次只核对", "按平台过滤：本次只核对", False, '过滤时不注明“已按平台过滤显示”'),
     ('W30', 'new', R, "    return value[:16] if value else '无法完整读取'", "    return value[:17] if value else '无法完整读取'", False, '人读哈希不是前 16 位'),
@@ -122,13 +129,12 @@ MUTANTS = [
     ('K22', 'kl', R, "        item = by_kind.get((name, kind))", "        item = next((v for (n, k), v in by_kind.items() if n == name), None)", False, '已知例外不分类型'),
     ('K23', 'kl', H, "if not isinstance(item, str) or item not in AI_PLATFORMS:", "if not isinstance(item, str):", False, '明确列表不校验未知平台'),
     ('K24', 'kl', R, "    unknown = {'commit': None, 'dirty': None, 'available': False}", "    unknown = {'commit': None, 'dirty': set(), 'available': False}", False, 'git 状态未知时当作干净'),
-    ('K25', 'kl', R, "    except (OSError, UnicodeDecodeError, ValueError) as exc:\n        raise DeclarationError('manifest_unreadable:%s:%s' % (path, exc))",
-     "    except (OSError, UnicodeDecodeError, ValueError) as exc:\n        return {'skills': {}, 'managed_wsl_order': []}", False, '声明文件损坏当作空声明'),
+    ('K25', 'kl', R, "    except ValueError as exc:\n        raise DeclarationError('manifest_unreadable:%s:%s' % (label, exc))", "    except ValueError as exc:\n        return {'skills': {}, 'managed_wsl_order': []}", False, '声明文件损坏当作空声明'),
     ('K26', 'kl', S, "names = skills_for_ai_platform(manifest, args.ai_platform)", "names = list(manifest['skills'])", False, '--ai-platform 过滤失效'),
     ('K27', 'kl', R, "    total += sum(1 for u in item['unreadable'] if u['declared'])\n", "", False, '无法读取的声明项不算漂移'),
     ('K28', 'kl', R, "        except OSError as exc:\n            if link:", "        except ZeroDivisionError as exc:\n            if link:", False, '系统拒绝解析的链接让程序崩溃'),
-    ('K29', 'kl', R, "compare_content=not args.no_content)", "compare_content=True)", False, '--no-content 被忽略'),
-    ('K30', 'kl', R, "        if not args.no_content and not safe_is_dir(source):", "        if False:", False, '读不到源仓也放行'),
+    ('K29', 'kl', R, "        compare = not args.no_content\n", "        compare = True\n", False, '--no-content 被忽略'),
+    ('K30', 'kl', R, "        if compare and not safe_is_dir(source):", "        if False:", False, '读不到源仓也放行'),
     ('K31', 'kl', R, "        result['status'] = 'directory_unreadable'\n        result['directory_missing_is_drift'] = bool(expected)", "        result['status'] = 'directory_unreadable'\n        result['directory_missing_is_drift'] = False", False, '目录读取失败不算漂移'),
     ('K32', 'kl', R, "        if name in dangling_names or name in unreadable_names:", "        if False:", False, '悬空时仍重复算缺装'),
     ('K33', 'kl', R, "'rel': '.config/opencode/skills', 'expect': 'none'", "'rel': '.config/opencode/skills', 'expect': 'ai'", False, 'OpenCode 自有目录也按 ai 期望'),
@@ -151,37 +157,101 @@ MUTANTS = [
     ('L18', 'kl', R, "            deferred[name]['state'] = 'not_installed'  # a deferral never hides a missing install", "            pass", False, '延期时缺装状态不标记'),
     ('L19', 'kl', R, "EXCEPTION_KINDS = {'extra', 'missing', 'differs', 'deferred'}", "EXCEPTION_KINDS = {'extra', 'missing', 'differs'}", False, '种类集合漏 deferred'),
     ('L20', 'kl', R, "        if trees_equal(installed, reference['tree']):", "        if trees_equal(installed, reference['tree']) or name in deferred:", False, '延期时当作一致不比内容'),
+    # ---- reviewO: survivors reviewer O found in 605a4c8, rewritten --------------------------------
+    ('Y05', 'reviewO', R, "sorted(files.items())).encode('utf-8', 'surrogateescape')", "files.items()).encode('utf-8', 'surrogateescape')", False, '树哈希不按排序后的路径算'),
+    ('Y15', 'reviewO', R, "    ok = any(normalize_win_path(p) == wanted for p in paths)", "    ok = bool(paths) and all(normalize_win_path(p) == wanted for p in paths)", False, 'OpenCode paths 要求全部等于而非包含'),
+    ('Y17', 'reviewO', R, "                        files[path] = 'UNREADABLE'\n                    else:\n                        mark('special_file', path)", "                        pass\n                    else:\n                        mark('special_file', path)", False, '已装树里的悬空符号链接被忽略'),
+    ('Y21', 'reviewO', R, "    if report['coverage'] == 'partial':\n        tail +=", "    if False:\n        tail +=", False, '结论句末尾的部分核对提示缺失'),
+    ('Y24', 'reviewO', R, "        return {'commit': commit, 'dirty': None, 'available': True, 'reason': None}", "        return {'commit': commit, 'dirty': set(), 'available': True, 'reason': None}", False, 'git status 失败当作源仓干净'),
+    ('Y25', 'reviewO', R, "'deferred_active': sum(1 for d in deferred if d['state'] == 'active'),", "'deferred_active': sum(1 for d in deferred),", False, 'deferred_active 计全部登记'),
+    ('D01', 'reviewO', D, "**不设到期日**", "**设到期日**", False, 'README 去掉“不设到期日”'),
+    ('D02', 'reviewO', D, "未提交的 `platforms.json`。同时有漂移和未核实时报 1 |", "未提交的 `platforms.json`。同时有漂移和未核实时报 2 |", False, 'README 退出码表把“同时有漂移和未核实报 1”写反'),
+    # ---- p: protections added in task P --------------------------------------------------------------
+    ('P01', 'p', R, "    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}", "    env = dict(os.environ)", False, 'git 子进程不删继承来的 GIT_*（GIT_DIR 泄入）'),
+    ('P02', 'p', R, "if not k.upper().startswith('GIT_')}", "if k.upper() not in ('GIT_DIR', 'GIT_WORK_TREE')}", False, '只删 GIT_DIR 和 GIT_WORK_TREE，少删别的 GIT_*'),
+    ('P03', 'p', R, "    env['GIT_TERMINAL_PROMPT'] = '0'\n", "", False, '环境里不设 GIT_TERMINAL_PROMPT=0'),
+    ('P04', 'p', R, "        if not top or not same_path(top, source):\n            return {**unknown, 'reason': 'not_repo_toplevel'}", "        if not top:\n            return {**unknown, 'reason': 'not_repo_toplevel'}", False, '不核对 show-toplevel 的真实路径'),
+    ('P05', 'p', R, "    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))", "    return str(a) == str(b)", False, 'toplevel 比较不取 realpath'),
+    ('P06', 'p', R, "                if seen == 0 and not ever:", "                if seen == 0:", False, '新手册判定只看 ls-tree 无输出，不看历史'),
+    ('P07', 'p', R, "                if seen == 0 and not ever:", "                if True:", False, 'HEAD 呈空一律当新手册（旧口径）'),
+    ('P08', 'p', R, "'reason': '新手册：源仓里还没有提交，没有可对比的已提交版本；已装目录哈希（前 16 位）：%s' % short(installed_hash)})", "'reason': '新手册：源仓里还没有提交，没有可对比的已提交版本'})", False, '新手册信息行不写已装哈希'),
+    ('P09', 'p', R, "    partial += ['baseline_worktree:' + r for r in baseline_reasons]\n", "    partial += []\n", False, '基线回退时 coverage 仍是 complete'),
+    ('P10', 'p', R, "    unverified += ['baseline_worktree:' + r for r in baseline_reasons]\n", "    unverified += []\n", False, '基线回退且无漂移时退出 0'),
+    ('P11', 'p', R, "    path = source / 'platforms.json'\n    if git.get('available'):", "    path = source / 'platforms.json'\n    if False:", False, '声明读工作树，不读 HEAD'),
+    ('P12', 'p', R, "            dirty = path.read_bytes() != committed", "            dirty = False", False, 'manifest_dirty 不标注'),
+    ('P13', 'p', R, "    if strict and manifest_info['dirty']:", "    if False:", False, '--strict 不把未提交的声明文件算漂移'),
+    ('P14', 'p', R, "                budget[0] -= 1             # a directory costs as much as a file: a \"diamond\" of links has no files\n", "                pass\n", False, '遍历预算不计目录（菱形链接挂住）'),
+    ('P15', 'p', M, "\n    return {**os.environ, 'TMPDIR': str(tmp), 'PYTHONDONTWRITEBYTECODE': '1'}", "\n    return {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}", False, '变异脚本不隔离 TMPDIR'),
+    ('P16', 'p', R, "{'source': 'worktree', 'dirty': None, 'fallback_reason': 'manifest_untracked'}", "{'source': 'worktree', 'dirty': None, 'fallback_reason': None}", False, '声明从未提交时不标回退'),
+    ('P17', 'p', R, "    if src['baseline_reasons']:\n", "    if False:\n", False, '首屏不写“基线不是已提交版本”'),
+    ('P18', 'p', R, "raise GitError('git %s timed out after %ss' % (args[0], timeout), 'git_timeout')", "raise GitError('git %s timed out after %ss' % (args[0], timeout), 'git_error')", False, '超时原因记成 git_error'),
+    ('P19', 'p', R, "raise GitError(str(exc), 'git_not_found')", "raise GitError(str(exc), 'git_error')", False, 'PATH 里没有 git 记成 git_error'),
+    ('P20', 'p', R, "            return {**unknown, 'reason': 'unborn_head' if exc.reason == 'git_error' else exc.reason}", "            return {**unknown, 'reason': exc.reason}", False, '未出生分支的原因丢失'),
+    ('P21', 'p', R, "            if not run_git(source, 'ls-tree', '-z', 'HEAD', '--', 'platforms.json').strip(b'\\0'):", "            if False:", False, '声明文件从未提交时不识别'),
+    ('P22', 'p', R, "        seen += 1\n", "", False, 'HEAD 条目计数丢失（符号链接当成已移出）'),
+    ('P23', 'p', R, "        plain += 1\n", "", False, '“只剩缓存文件”识别丢失'),
+    ('P24', 'p', R, "        if not entry.is_symlink():\n            return os.path.join(parent_real, entry.name)", "        if True:\n            return os.path.join(parent_real, entry.name)", False, '链接目录也当成普通子目录（成环不识别）'),
 ]
 # Mutants from the K/L reports that cannot be reproduced on the current code (their behaviour was redesigned).
 NOT_REPRODUCIBLE = [
     ('K08', '“未提交改动不分流”：旧版把差异分流成待提交发布；新口径改为以 HEAD 为基线，该分支不存在，对应的坏法由 N 组/W02 覆盖'),
     ('L11', '“未提交改动压过延期”：新口径下延期与未提交改动不再互相分流，对应保护由 W02 与钉住哈希测试覆盖'),
 ]
-GROUP_NAMES = {'review': '复核者幸存组', 'new': '新设组', 'kl': 'K/L 旧组'}
+GROUP_NAMES = {'review': '复核者 M 幸存组', 'reviewO': '复核者 O 幸存组', 'new': 'N 新设组', 'kl': 'K/L 旧组', 'p': 'P 新设组'}
+
+
+LIVE: set = set()                      # process groups of the test children that are running right now
+
+
+def child_env(tmp: Path) -> dict:
+    """Environment of a test child: TMPDIR inside our scratch, so nothing it creates can outlive us."""
+    tmp.mkdir(parents=True, exist_ok=True)
+    return {**os.environ, 'TMPDIR': str(tmp), 'PYTHONDONTWRITEBYTECODE': '1'}
+
+
+def kill_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_tests(directory: Path, timeout: int, tmp: Path) -> dict:
+    proc = subprocess.Popen([sys.executable, '-B', '-m', 'unittest', *TEST_MODULES], cwd=directory / 'scripts',
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=child_env(tmp),
+                            start_new_session=True)
+    LIVE.add(proc.pid)
+    try:
+        try:
+            _, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_group(proc.pid)               # a mutant that removes a safety limit may hang a test: stop the whole group
+            proc.communicate()
+            return {'status': 'KILLED', 'by': ['timeout']}
+    finally:
+        LIVE.discard(proc.pid)
+    failed = sorted({line.split(' ')[1] for line in stderr.splitlines() if line.startswith(('FAIL:', 'ERROR:'))})
+    return {'status': 'KILLED' if proc.returncode else 'SURVIVED', 'by': failed[:3], 'failed_tests': len(failed)}
+
+
+def make_copy(work: Path, label: str) -> Path:
+    directory = Path(tempfile.mkdtemp(prefix='mutant-%s-' % label, dir=work))
+    shutil.copytree(ROOT / 'scripts', directory / 'scripts', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    for name in ('platforms.json', 'README.md'):
+        shutil.copy(ROOT / name, directory / name)
+    return directory
 
 
 def run_mutant(work: Path, mutant: tuple, timeout: int) -> dict:
     mutant_id, group, filename, old, new, equivalent, what = mutant
-    directory = Path(tempfile.mkdtemp(prefix='mutant-%s-' % mutant_id, dir=work))
-    shutil.copytree(ROOT / 'scripts', directory / 'scripts', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
-    for name in ('platforms.json', 'README.md'):
-        shutil.copy(ROOT / name, directory / name)
-    path = directory / 'scripts' / filename
+    directory = make_copy(work, mutant_id)
+    path = directory / (filename if filename == D else 'scripts/' + filename)
     text = path.read_text(encoding='utf-8')
     if text.count(old) != 1:
         return {'id': mutant_id, 'group': group, 'what': what, 'status': 'PATTERN_ERROR', 'matches': text.count(old)}
     path.write_text(text.replace(old, new), encoding='utf-8')
-    return {'id': mutant_id, 'group': group, 'what': what, 'equivalent': equivalent, **run_tests(directory, timeout)}
-
-
-def run_tests(directory: Path, timeout: int) -> dict:
-    try:
-        done = subprocess.run([sys.executable, '-B', '-m', 'unittest', *TEST_MODULES], cwd=directory / 'scripts',
-                              capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {'status': 'KILLED', 'by': ['timeout']}
-    failed = sorted({line.split(' ')[1] for line in done.stderr.splitlines() if line.startswith(('FAIL:', 'ERROR:'))})
-    return {'status': 'KILLED' if done.returncode else 'SURVIVED', 'by': failed[:3], 'failed_tests': len(failed)}
+    return {'id': mutant_id, 'group': group, 'what': what, 'equivalent': equivalent,
+            **run_tests(directory, timeout, directory / 'tmp')}
 
 
 def main() -> int:
@@ -198,19 +268,22 @@ def main() -> int:
     if len(set(ids)) != len(ids):
         print('duplicate mutant ids', file=sys.stderr)
         return 2
-    with tempfile.TemporaryDirectory(prefix='reconcile-mutation.') as scratch:
-        work = Path(scratch)
-        baseline = work / 'baseline'
-        baseline.mkdir()
-        shutil.copytree(ROOT / 'scripts', baseline / 'scripts', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
-        for name in ('platforms.json', 'README.md'):
-            shutil.copy(ROOT / name, baseline / name)
-        base = run_tests(baseline, args.timeout)
+    scratch = Path(tempfile.mkdtemp(prefix='reconcile-mutation.'))
+    previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # SIGTERM cleans up like Ctrl-C does
+    pool = ThreadPoolExecutor(max_workers=max(1, args.jobs))
+    try:
+        baseline = make_copy(scratch, 'baseline')
+        base = run_tests(baseline, args.timeout, baseline / 'tmp')
         if base['status'] != 'SURVIVED':          # "survived" here means: the unmodified tests pass
             print('基线测试没有全过，先修测试再做变异检查：', base.get('by'), file=sys.stderr)
             return 2
-        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-            results = list(pool.map(lambda m: run_mutant(work, m, args.timeout), chosen))
+        results = list(pool.map(lambda m: run_mutant(scratch, m, args.timeout), chosen))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+        for pid in list(LIVE):
+            kill_group(pid)
+        signal.signal(signal.SIGTERM, previous)
+        shutil.rmtree(scratch, ignore_errors=True)
     summary = {}
     for group in GROUP_NAMES:
         rows = [r for r in results if r['group'] == group]
@@ -239,7 +312,9 @@ def main() -> int:
                 '（' + '、'.join(item['survived']) + '；其中等价 ' + (', '.join(item['survived_equivalent']) or '无') + '）' if item['survived'] else '',
                 '；模式失配 ' + ', '.join(item['pattern_errors']) if item['pattern_errors'] else ''))
         print('合计 %d 种；无法在现行代码复现、未计入的旧变异：%s' % (len(results), '、'.join(i for i, _ in NOT_REPRODUCIBLE)))
-    return 1 if bad and any(r['status'] != 'PATTERN_ERROR' for r in bad) else (2 if bad else 0)
+    if any(r['status'] == 'SURVIVED' and not r['equivalent'] for r in bad):
+        return 1
+    return 2 if bad else 0
 
 
 if __name__ == '__main__':

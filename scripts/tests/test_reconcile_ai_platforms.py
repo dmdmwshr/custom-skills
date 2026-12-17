@@ -15,8 +15,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import reconcile_ai_platforms as rec
 
-# git unavailable: the tool reads the working tree (used by the plain, non-git fixtures)
-CLEAN_GIT = {'commit': None, 'dirty': None, 'available': False}
+# git unavailable: the tool reads the working tree and says so (only the tests of that fallback use this)
+CLEAN_GIT = {'commit': None, 'dirty': None, 'available': False, 'reason': 'git_not_found'}
 FRONT = '---\nname: %s\ndescription: demo\nmetadata:\n  x-custom-skill: true\n  x-source-repo: dmdmwshr/custom-skills\n---\n\n# %s\n'
 
 MANIFEST = {
@@ -50,7 +50,7 @@ def write_skill(directory: Path, name: str, marker: bool = True, note: str = 'v1
 
 class Fixture(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='reconcile-test.', dir='/tmp')
+        self.temp = tempfile.TemporaryDirectory(prefix='reconcile-test.')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.source = self.root / 'source'
@@ -75,8 +75,12 @@ class Fixture(unittest.TestCase):
             '{\n  // borrowed directory\n  "skills": {"paths": ["%s"],},\n  "url": "http://x//y"\n}\n'
             % (str(codex).replace('\\', '/')), encoding='utf-8')
         self.store, self.links, self.codex = store, links, codex
+        commit_source(self.source)            # the source is a real repository whose HEAD is what is installed
 
-    def report(self, host='wsl', git=CLEAN_GIT, platforms=None, strict=False, wsl='default', win='default'):
+    def commit(self, message='edit'):
+        commit_source(self.source, message)
+
+    def report(self, host='wsl', git='real', platforms=None, strict=False, wsl='default', win='default'):
         roots = {'wsl': self.wsl if wsl == 'default' else wsl, 'win': self.win if win == 'default' else win}
         git = None if git == 'real' else git   # 'real': let the tool ask git about self.source
         return rec.build_report(self.manifest, self.source, host, roots, platforms, strict, git)
@@ -162,6 +166,7 @@ class MissingExtraDiffer(Fixture):
         (self.codex / 'alpha/stale.txt').write_text('old', encoding='utf-8')
         (self.codex / 'alpha/references/notes.md').touch()
         (self.source / 'alpha/new.md').write_text('new', encoding='utf-8')
+        self.commit()
         report = self.report()
         item = self.target(report, 'codex-windows')['differs'][0]
         self.assertEqual(item['name'], 'alpha')
@@ -188,8 +193,10 @@ class MissingExtraDiffer(Fixture):
 
     def test_source_directory_missing_is_reported_not_crashed(self):
         shutil.rmtree(self.source / 'beta')
+        self.commit('beta removed')
         item = self.target(self.report(), 'codex-windows')
         self.assertEqual([d['name'] for d in item['differs']], ['beta'])
+        self.assertIn('已被移出跟踪', item['differs'][0]['reason'])
 
     def test_marker_must_sit_under_metadata(self):
         directory = self.codex / 'zeta'
@@ -361,9 +368,6 @@ class ExceptionsDirtySource(Fixture):
 
         def git(*args):
             subprocess.run(['git', '-C', str(self.source), *args], check=True, capture_output=True, env=env)
-        git('init', '-q')
-        git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'add', '-A')
-        git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'init')
         self.assertEqual(rec.git_state(self.source)['dirty'], set())
         (self.source / 'beta/references/notes.md').write_text('edit', encoding='utf-8')
         (self.source / 'gamma/new.md').write_text('new', encoding='utf-8')
@@ -373,7 +377,8 @@ class ExceptionsDirtySource(Fixture):
         self.assertRegex(state['commit'], '^[0-9a-f]{7,}$')
 
     def test_not_a_git_repository(self):
-        self.assertEqual(rec.git_state(self.root / 'wsl-home'), {'commit': None, 'dirty': None, 'available': False})
+        self.assertEqual(rec.git_state(self.root / 'wsl-home'),
+                         {'commit': None, 'dirty': None, 'available': False, 'reason': 'not_a_repository'})
 
 
 class OpenCodePremise(Fixture):
@@ -747,7 +752,7 @@ class RealRegistrations(unittest.TestCase):
     """The two deferrals in the real platforms.json, applied to fake directories."""
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='reconcile-real.', dir='/tmp')
+        self.temp = tempfile.TemporaryDirectory(prefix='reconcile-real.')
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         real = rec.load_manifest(Path(__file__).resolve().parents[2] / 'platforms.json')
@@ -765,9 +770,10 @@ class RealRegistrations(unittest.TestCase):
             if item['kind'] == 'deferred':         # re-pin the real registration to this fake install
                 item['installed_tree_sha256'] = rec.tree_hash(rec.read_tree(self.codex / item['skill']))
         self.roots = {'wsl': root / 'wsl', 'win': self.win}
+        commit_source(self.source)          # the stale installed copies are older than HEAD
 
     def report(self):
-        return rec.build_report(self.manifest, self.source, 'wsl', self.roots, ['codex'], git=CLEAN_GIT)
+        return rec.build_report(self.manifest, self.source, 'wsl', self.roots, ['codex'])
 
     def test_both_stale_copies_are_deferred_and_listed(self):
         report = self.report()

@@ -54,11 +54,14 @@ platforms.json 是受管平台清单；scripts/skill_platforms.py 提供只读�
 #### 对账的比对口径
 
 - **应装版本 = 源仓 HEAD 已提交的、被 git 跟踪的文件**，不是工作树里的任何东西（通过 `git ls-tree` + `git cat-file --batch` 在内存读取，不落盘）。已装目录整树哈希等于 HEAD 版本 → 一致；不等于 → **真实漂移，不论源仓脏不脏**（源仓该手册同时有未提交改动时，详情里补一句提示，不改判定）。被 `.gitignore` 忽略的文件（如 `.venv`）、未跟踪文件不在 HEAD 里，不参与比对。
-- “待提交发布”是信息行（`--strict` 才算漂移）：①已装 == HEAD，但源仓工作树该手册有未提交改动（此时它仍计入“一致”）；②新手册：目录在源仓里存在，但 HEAD 里没有任何被跟踪的文件，不要求已装。
-- git 不可用（源仓不是 git 仓的顶层、没有提交或 `git` 起不来）时退回读工作树，报告写明“git 状态未知”，差异照真实漂移算。
+- **声明文件也按 HEAD 读**：默认读源仓 HEAD 里已提交的 `platforms.json`，不读工作树文件，所以没提交的声明改动（例如临时加一条已知例外）不能替漂移开脱。工作树版本与 HEAD 不同时，首屏和 JSON（`source.manifest_dirty: true`）写明“platforms.json 有未提交改动，本次按已提交版本核对”，`--strict` 才算漂移；工作树文件被删也算有未提交改动。HEAD 里没有 `platforms.json`（从未提交）→ 退回读工作树文件并按基线回退处理（原因 `manifest_untracked`）。显式 `--manifest <路径>` 照原样读该文件，JSON 里 `manifest.source` 是 `explicit`，`manifest_dirty` 为空，不算部分核对。JSON 的 `manifest.source` 取值：`head`、`worktree`、`explicit`。
+- **哪些地方按 HEAD、哪些按工作树**：手册内容、声明文件按 HEAD；工作树只用于三件带标注的事——①“有未提交改动”的提示名单（`git status`，只是信息；`git status` 失败时写“无法确定源仓工作树是否有未提交改动”，不当作“干净”，也不影响退出码）；②区分“新手册”与“源仓里根本没有这个目录”；③git 不可用时的回退（见下）。
+- “待提交发布”是信息行（`--strict` 才算漂移）：①已装 == HEAD，但源仓工作树该手册有未提交改动（此时它仍计入“一致”）；②**新手册**（`new_skill_uncommitted`）：必须同时满足 `git ls-tree -r HEAD -- <名>` 没有任何输出、`git log -1 HEAD -- <名>` 也没有输出（该路径在 HEAD 历史里从未出现过）、且目录在工作树里存在，才不要求已装；信息行写出已装目录哈希前 16 位（没装则写“未装”）。其余“HEAD 呈空”的情形**不是**新手册，按 HEAD 侧内容正常比对，已装有内容就判漂移（退出码 1），详情写明原因：HEAD 里该手册是符号链接或子模块、曾提交过但已被移出跟踪（`git rm --cached`）、只剩被排除的缓存文件；已装也不存在则照常报缺装。
+- **基线回退不冒充“一致”**：git 不在 `PATH`（`git_not_found`）、git 超过 120 秒（`git_timeout`）、git 报错含属主不符或 `safe.directory` 被拒（`git_error`）、源仓不是 git 仓库（`not_a_repository`）、源仓不是所在仓库的顶层目录（`not_repo_toplevel`，用 `git rev-parse --show-toplevel` 的真实路径核对）、还没有任何提交（`unborn_head`）、声明文件从未提交（`manifest_untracked`）——任何一种使手册或声明改读工作树时，JSON 的 `coverage` 为 `partial`，`partial_reasons` 与 `unverified` 都加 `baseline_worktree:<原因>`，首屏加粗写“本次基线不是源仓已提交版本”。**有真实漂移仍是退出码 1；没有漂移时是退出码 2（无法证明一致），不是 0。**
+- **git 环境净化**：对账起的每个 git 子进程，环境里先删掉所有名字以 `GIT_` 开头的变量（`GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_OBJECT_DIRECTORY`、`GIT_NAMESPACE`、`GIT_COMMON_DIR` 等都会把 git 指到别的仓库），只设 `GIT_OPTIONAL_LOCKS=0` 与 `GIT_TERMINAL_PROMPT=0`；这样从 git 钩子或带 `GIT_DIR` 的工具里启动也读不到别的仓库。
 - 工具只读：每次 git 调用都带 `--no-optional-locks` 并设 `GIT_OPTIONAL_LOCKS=0`，不会创建、也不会碰 `.git/index.lock`；别的会话正持有锁时照常工作。
-- **整树哈希排除什么**：目录 `__pycache__`、`.pytest_cache`、`.git`，文件后缀 `.pyc`、`.pyo`——常量在 `scripts/host_platform.py`，发布器与对账工具共用，所以与发布器一致。`node_modules`、`.ruff_cache`、`.mypy_cache` 等**不排除**，已装目录里多出这些会报不一致。跟随符号链接；成环、超过文件数或深度上限（10 万文件、40 层）、读不到的文件、特殊文件（管道等）算“无法完整读取”，按漂移处理，且读不到的文件在两侧都读不到也不算相同。哈希公式：对排序后的 `相对路径<TAB>文件sha256` 各行用换行连接再取 sha256。
-- 已知局限（不处理，只记录）：①自建出处标记识别偏窄——已装的旧拷贝若 SKILL.md 没有 `metadata.x-custom-skill: true`，会被归入“非自建”，不触发多装；②哈希不看文件权限位，也不看空目录。
+- **整树哈希排除什么**：目录 `__pycache__`、`.pytest_cache`、`.git`，文件后缀 `.pyc`、`.pyo`——常量在 `scripts/host_platform.py`，发布器与对账工具共用，所以与发布器一致。`node_modules`、`.ruff_cache`、`.mypy_cache` 等**不排除**，已装目录里多出这些会报不一致。跟随符号链接；成环、**文件数与目录数合计**超过上限（10 万）或深度超过 40 层、读不到的文件、特殊文件（管道等）算“无法完整读取”，按漂移处理，且读不到的文件在两侧都读不到也不算相同。目录也计入预算，所以“只有目录、没有文件”的菱形链接结构（每层两个链接指向下一层）同样会很快结束并报漂移，不会挂住。哈希公式：对排序后的 `相对路径<TAB>文件sha256` 各行用换行连接再取 sha256。
+- 已知局限（不处理，只记录）：①自建出处标记识别偏窄——已装的旧拷贝若 SKILL.md 没有 `metadata.x-custom-skill: true`，会被归入“非自建”，不触发多装；②哈希不看文件权限位，也不看空目录；③仓里有 `.gitattributes` 做换行转换（例如 `* text eol=crlf`）时，HEAD 里存的字节与已装副本字节不同，会一直判不一致；④树内符号链接在 HEAD 里存的是“链接目标文本”，已装侧是跟随链接后的内容，会判不一致（发布器本就禁止树内链接，实际不会出现）；⑤git 子进程的输出没有大小上限，只有 120 秒的时间上限。
 
 #### 延期发布
 
@@ -74,5 +77,13 @@ platforms.json 是受管平台清单；scripts/skill_platforms.py 提供只读�
 
 - 只读列表：`python3 -B scripts/skill_platforms.py --ai-platform claude` 列出该平台应装的手册（并分出缺省推导与显式声明）。
 - 只读对账：`python3 -I -B scripts/reconcile_ai_platforms.py [--json] [--ai-platform 名] [--strict] [--no-content]`；`--windows-home`、`--wsl-home`、`--manifest`、`--source` 可显式指定位置。对每个 AI 平台的每个安装目录报：声明应装没装、装了没声明（只算 frontmatter 带 `metadata.x-custom-skill` 的自建项，非自建单列）、内容不一致、悬空链接、延期发布、已知例外。工具不写任何目录，也不发布、不安装。
-- **退出码**：`0` 没有真实漂移；`1` 有真实漂移（缺装、多装、内容不一致、声明项的悬空或无法读取、应有目录不存在或读不了、OpenCode 前提不成立、**声明自检不过**——例如 claude 写在没有 `managed_wsl` 的条目上）；`2` 无法给出可信结论（`platforms.json` 损坏或**登记格式写错**——含延期登记缺字段、kind 写错、到期日键、未知键；读不到源仓；OpenCode 的前提读不到配置而“未核实”且没有别的漂移；程序内部出错）。“声明自检不过”是声明内容和现实规则矛盾，算漂移 1；“登记格式写错”是文件本身不合格式，算无法对账 2。同时有漂移和未核实时报 1。
-- **部分核对**：`--no-content`、Windows 本机运行（WSL 目录被跳过）、`--ai-platform` 过滤三种情况下，文本第一屏和 JSON 都标出（`coverage` 为 `partial`，`partial_reasons` 列原因），退出码规则不变，所以只看退出码的每周任务不要带这三个选项；默认的 `complete` 才是全量。WSL 经 `/mnt/c` 读 Windows 目录；Windows 没有源仓副本时只能 `--no-content`。
+- **退出码**（工具实现为 `1 if 有漂移 else (2 if 无法核实 else 0)`）：
+
+| 退出码 | 含义 |
+|---|---|
+| `0` | 没有真实漂移，且整张核对都有依据（基线是源仓已提交版本） |
+| `1` | 有真实漂移：缺装、多装、内容不一致、声明项的悬空或无法读取、应有目录不存在或读不了、OpenCode 前提不成立、**声明自检不过**（例如 claude 写在没有 `managed_wsl` 的条目上）、`--strict` 下的待提交发布与未提交的 `platforms.json`。同时有漂移和未核实时报 1 |
+| `2` | 无法给出可信结论：`platforms.json` 损坏或**登记格式写错**（含延期登记缺字段、kind 写错、到期日键、未知键）；读不到源仓；OpenCode 的前提读不到配置而“未核实”且没有别的漂移；**基线不是已提交版本**（`baseline_worktree:*`）且没有别的漂移；程序内部出错 |
+
+“声明自检不过”是声明内容和现实规则矛盾，算漂移 1；“登记格式写错”是文件本身不合格式，算无法对账 2。同时有漂移和未核实时报 1。
+- **部分核对**：`--no-content`、Windows 本机运行（WSL 目录被跳过）、`--ai-platform` 过滤三种情况下，文本第一屏和 JSON 都标出（`coverage` 为 `partial`，`partial_reasons` 列原因），退出码规则不变（无漂移仍可 0），所以只看退出码的每周任务不要带这三个选项；默认的 `complete` 才是全量。基线回退（`baseline_worktree:*`）也标 `partial`，但无漂移时退出码是 2。WSL 经 `/mnt/c` 读 Windows 目录；Windows 没有源仓副本时只能 `--no-content`。

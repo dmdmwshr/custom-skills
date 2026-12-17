@@ -9,9 +9,11 @@ or any install directory (git is always run with --no-optional-locks and GIT_OPT
 it never creates .git/index.lock either).
 
 The version a skill *should* have is the one committed in the source repository's HEAD (only
-tracked files); the working tree is read only when git is unavailable. Exit code: 0 no drift,
-1 real drift, 2 the check could not give a trustworthy answer (corrupt platforms.json, unreadable
-source, OpenCode's borrowed-directory premise unverified, or an unexpected internal error).
+tracked files), and the declaration (platforms.json) is read from HEAD too; the working tree is read
+only when git is unusable, and then the report says so (partial coverage, never exit 0). Exit code:
+0 no drift, 1 real drift, 2 the check could not give a trustworthy answer (corrupt platforms.json,
+unreadable source, OpenCode's borrowed-directory premise unverified, a baseline that is not the
+committed version, or an unexpected internal error).
 
 Runs on WSL (Windows directories are read through /mnt/c) and on Windows (WSL directories are
 skipped because they are not reachable from there; the report then says its coverage is partial).
@@ -35,7 +37,7 @@ from host_platform import (AI_PLATFORMS, HASH_EXCLUDED_DIRS, HASH_EXCLUDED_SUFFI
 SOURCE = Path(__file__).resolve().parents[1]
 SCHEMA = 'AiPlatformReconcileV1'
 USERS_ROOT = Path('/mnt/c/Users')
-MAX_TREE_FILES = 100_000   # a skill tree larger than this (or deeper than MAX_TREE_DEPTH) is "not fully readable"
+MAX_TREE_FILES = 100_000   # files + directories visited per tree; more (or deeper than MAX_TREE_DEPTH) is "not fully readable"
 MAX_TREE_DEPTH = 40
 GIT_TIMEOUT = 120
 
@@ -83,7 +85,14 @@ class _TreeLimit(Exception):
 
 
 class GitError(Exception):
-    """A git call failed or git is not usable for the source repository."""
+    """A git call failed or git is not usable for the source repository.
+
+    reason: git_not_found | git_timeout | git_error | not_a_repository | not_repo_toplevel | unborn_head
+    """
+
+    def __init__(self, message: str, reason: str = 'git_error'):
+        super().__init__(message)
+        self.reason = reason
 
 
 # ---------------------------------------------------------------- declaration -----------------
@@ -119,11 +128,19 @@ def exception_problem(item, skills: dict) -> str | None:
 
 def load_manifest(path: Path) -> dict:
     try:
-        manifest = json.loads(path.read_text(encoding='utf-8'))
+        text = path.read_text(encoding='utf-8')
     except FileNotFoundError:
         raise DeclarationError('manifest_missing:' + str(path))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise DeclarationError('manifest_unreadable:%s:%s' % (path, exc))
+    return parse_manifest(text, str(path))
+
+
+def parse_manifest(text: str, label: str) -> dict:
+    try:
+        manifest = json.loads(text)
+    except ValueError as exc:
+        raise DeclarationError('manifest_unreadable:%s:%s' % (label, exc))
     if not isinstance(manifest, dict) or not isinstance(manifest.get('skills'), dict) or not manifest['skills']:
         raise DeclarationError('manifest_malformed:skills_object_required')
     if not isinstance(manifest.get('managed_wsl_order'), list):
@@ -151,6 +168,35 @@ def load_manifest(path: Path) -> dict:
     except ValueError as exc:
         raise DeclarationError(str(exc))
     return manifest
+
+
+def read_declaration(source: Path, explicit: str | None, git: dict) -> tuple[dict, dict]:
+    """The declaration to reconcile against, and where it came from.
+
+    Default: platforms.json as committed in the source repository's HEAD (an uncommitted edit of it
+    must not be able to excuse drift); the working-tree file is read only when git is unusable or the
+    file was never committed, and that is reported. --manifest <path> reads exactly that file.
+    """
+    if explicit:
+        return load_manifest(Path(explicit)), {'source': 'explicit', 'dirty': None, 'fallback_reason': None}
+    path = source / 'platforms.json'
+    if git.get('available'):
+        try:
+            if not run_git(source, 'ls-tree', '-z', 'HEAD', '--', 'platforms.json').strip(b'\0'):
+                return load_manifest(path), {'source': 'worktree', 'dirty': None, 'fallback_reason': 'manifest_untracked'}
+            committed = run_git(source, 'cat-file', 'blob', 'HEAD:platforms.json')
+        except GitError as exc:
+            return load_manifest(path), {'source': 'worktree', 'dirty': None, 'fallback_reason': exc.reason}
+        try:
+            dirty = path.read_bytes() != committed
+        except OSError:
+            dirty = True
+        try:
+            text = committed.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise DeclarationError('manifest_unreadable:HEAD:platforms.json:%s' % exc)
+        return parse_manifest(text, 'HEAD:platforms.json'), {'source': 'head', 'dirty': dirty, 'fallback_reason': None}
+    return load_manifest(path), {'source': 'worktree', 'dirty': None, 'fallback_reason': None}
 
 
 def safe_is_dir(path: Path) -> bool:
@@ -182,6 +228,16 @@ def read_tree(root: Path) -> dict[str, str]:
     """
     files: dict[str, str] = {}
     budget = [MAX_TREE_FILES]
+    resolved: dict[str, str] = {}      # link target -> real path, so a "diamond" of links is not resolved again and again
+
+    def real_of(entry, parent_real: str) -> str:
+        """Real path of a sub-directory entry that lives physically in parent_real (a real, link-free path)."""
+        if not entry.is_symlink():
+            return os.path.join(parent_real, entry.name)
+        target = os.path.join(parent_real, os.readlink(entry.path))
+        if target not in resolved:
+            resolved[target] = os.path.realpath(target)
+        return resolved[target]
 
     def mark(why: str, relative: str) -> None:
         files['!incomplete:%s:%s' % (why, relative or '.')] = 'INCOMPLETE'
@@ -200,16 +256,20 @@ def read_tree(root: Path) -> dict[str, str]:
             path = (relative + '/' if relative else '') + entry.name
             try:
                 is_dir = entry.is_dir()
+                real = real_of(entry, ancestors[-1]) if is_dir and entry.name not in HASH_EXCLUDED_DIRS else None
             except OSError:
                 mark('unreadable_entry', path)
                 continue
             if is_dir:
-                if entry.name in HASH_EXCLUDED_DIRS:
+                if real is None:
                     continue
-                real = os.path.realpath(entry.path)
                 if real in ancestors:
                     mark('symlink_cycle', path)
                     continue
+                budget[0] -= 1             # a directory costs as much as a file: a "diamond" of links has no files
+                if budget[0] < 0:
+                    mark('directory_limit', path)
+                    raise _TreeLimit
                 walk(entry.path, path, ancestors + (real,), depth + 1)
                 continue
             if _excluded_file(entry.name):
@@ -288,8 +348,16 @@ def is_custom_skill(skill_dir: Path) -> bool:
 
 
 # ---------------------------------------------------------------- git (never takes a lock) ----
+NO_GIT = {'commit': None, 'dirty': None, 'available': False, 'reason': None}
+
+
 def git_env() -> dict:
-    return {**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0'}
+    """Environment for every git child: no inherited GIT_* (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE ... would
+    point git at some other repository), only the two switches that keep it read-only and non-interactive."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
+    env['GIT_OPTIONAL_LOCKS'] = '0'
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    return env
 
 
 def run_git(source: Path, *args: str, stdin: bytes | None = None, timeout: int = GIT_TIMEOUT) -> bytes:
@@ -297,30 +365,44 @@ def run_git(source: Path, *args: str, stdin: bytes | None = None, timeout: int =
     command = ['git', '--no-optional-locks', '-C', str(source), *args]
     try:
         done = subprocess.run(command, input=stdin, capture_output=True, env=git_env(), timeout=timeout)
+    except FileNotFoundError as exc:
+        raise GitError(str(exc), 'git_not_found')
+    except subprocess.TimeoutExpired as exc:
+        raise GitError('git %s timed out after %ss' % (args[0], timeout), 'git_timeout')
     except (OSError, subprocess.SubprocessError) as exc:
-        raise GitError(str(exc))
+        raise GitError(str(exc), 'git_error')
     if done.returncode != 0:
-        raise GitError('git %s failed (%d)' % (args[0], done.returncode))
+        refused = b'not a git repository' in done.stderr
+        raise GitError('git %s failed (%d)' % (args[0], done.returncode), 'not_a_repository' if refused else 'git_error')
     return done.stdout
+
+
+def same_path(a: str | Path, b: str | Path) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
 def git_state(source: Path) -> dict:
     """HEAD commit and the top-level directories with uncommitted work (None when unknown).
 
-    'available' is false when the source is not the top of a git repository with a commit; the
-    tool then falls back to the working tree and says the git state is unknown.
+    'available' is false (with a 'reason') unless git runs, the source IS the top level of its
+    repository (checked by realpath, not by trusting what the environment says) and HEAD has a commit;
+    the tool then falls back to the working tree and says its baseline is not the committed version.
     """
     unknown = {'commit': None, 'dirty': None, 'available': False}
     try:
-        if run_git(source, 'rev-parse', '--show-prefix').strip():
-            return unknown
-        commit = run_git(source, 'rev-parse', '--short', 'HEAD').decode('utf-8', 'replace').strip()
-    except GitError:
-        return unknown
+        top = run_git(source, 'rev-parse', '--show-toplevel').decode('utf-8', 'surrogateescape').strip()
+        if not top or not same_path(top, source):
+            return {**unknown, 'reason': 'not_repo_toplevel'}
+        try:
+            commit = run_git(source, 'rev-parse', '--verify', '--short', 'HEAD').decode('utf-8', 'replace').strip()
+        except GitError as exc:
+            return {**unknown, 'reason': 'unborn_head' if exc.reason == 'git_error' else exc.reason}
+    except GitError as exc:
+        return {**unknown, 'reason': exc.reason}
     try:
         raw = run_git(source, 'status', '--porcelain=v1', '--untracked-files=all', '-z').decode('utf-8', 'surrogateescape')
     except GitError:
-        return {'commit': commit, 'dirty': None, 'available': True}
+        return {'commit': commit, 'dirty': None, 'available': True, 'reason': None}
     dirty, skip = set(), False
     for token in raw.split('\0'):
         if skip:
@@ -329,25 +411,37 @@ def git_state(source: Path) -> dict:
         if len(token) > 3 and token[2] == ' ':
             dirty.add(token[3:].split('/')[0])
             skip = token[0] in 'RC' or token[1] in 'RC'
-    return {'commit': commit, 'dirty': dirty, 'available': True}
+    return {'commit': commit, 'dirty': dirty, 'available': True, 'reason': None}
 
 
-def head_tree(source: Path, name: str) -> dict[str, str]:
-    """Tracked files of one skill directory at HEAD -> sha256, read from git objects (nothing on disk)."""
+def head_entries(source: Path, name: str) -> tuple[dict[str, str], int, int]:
+    """Tracked files of one skill directory at HEAD -> blob sha, how many HEAD entries sit at that path, how
+    many of them are plain files under it (before the cache exclusions).
+
+    The counts tell "nothing at all" (a new skill, or one that was removed) from "something that is
+    not a plain directory of files" (a symlink, a submodule) and from "only excluded cache files".
+    """
     listing = run_git(source, 'ls-tree', '-r', '-z', 'HEAD', '--', name).split(b'\0')
-    prefix, blobs = name + '/', {}
+    prefix, blobs, seen, plain = name + '/', {}, 0, 0
     for record in listing:
         if not record:
             continue
+        seen += 1
         meta, _, raw_path = record.partition(b'\t')
         mode, kind, sha = meta.decode('ascii', 'replace').split(' ')
         path = raw_path.decode('utf-8', 'surrogateescape')
         if kind != 'blob' or not path.startswith(prefix):
-            continue                      # submodules and anything outside the skill directory
+            continue                      # symlinks, submodules and anything outside the skill directory
+        plain += 1
         relative = path[len(prefix):]
         if any(part in HASH_EXCLUDED_DIRS for part in relative.split('/')) or Path(relative).suffix in HASH_EXCLUDED_SUFFIXES:
             continue
         blobs[relative] = sha
+    return blobs, seen, plain
+
+
+def head_digests(source: Path, blobs: dict[str, str]) -> dict[str, str]:
+    """relative path -> sha256 of the blob content, read from git objects (nothing on disk)."""
     if not blobs:
         return {}
     unique = sorted(set(blobs.values()))
@@ -364,13 +458,25 @@ def head_tree(source: Path, name: str) -> dict[str, str]:
     return {relative: digests[sha] for relative, sha in blobs.items()}
 
 
+def head_tree(source: Path, name: str) -> dict[str, str]:
+    """Tracked files of one skill directory at HEAD -> sha256 (kept for callers that only want the tree)."""
+    return head_digests(source, head_entries(source, name)[0])
+
+
+HEAD_EMPTY_WHY = {
+    'removed': 'HEAD 里该手册已被移出跟踪（曾提交过，现在 HEAD 里没有）',
+    'not_plain': 'HEAD 里该手册不是普通文件目录（符号链接或子模块）',
+    'only_excluded': 'HEAD 里该手册只剩被排除的缓存文件，没有可比对的内容',
+}
+
+
 class SourceView:
     """What each skill *should* look like: HEAD's tracked files when git works, else the working tree."""
 
     def __init__(self, source: Path, git: dict):
         self.source, self.git = source, git
         self.cache: dict[str, dict] = {}
-        self.fallbacks: list[str] = []
+        self.fallbacks: dict[str, str] = {}      # skill -> why this one was read from the working tree
 
     def lookup(self, name: str) -> dict:
         if name in self.cache:
@@ -380,23 +486,32 @@ class SourceView:
         return info
 
     def new_uncommitted(self, name: str) -> bool:
-        """A skill directory that exists in the working tree but has no tracked file in HEAD (git mode only)."""
+        """A skill that has never been committed (git mode only): HEAD has nothing at that path and never had."""
         return self.git.get('available') and name not in self.fallbacks and self.lookup(name)['mode'] == 'new_uncommitted'
 
     def _lookup(self, name: str) -> dict:
         directory = self.source / name
         if self.git.get('available'):
             try:
-                tracked = head_tree(self.source, name)
-            except (GitError, ValueError):
-                self.fallbacks.append(name)
+                blobs, seen, plain = head_entries(self.source, name)
+                if blobs:
+                    tracked = head_digests(self.source, blobs)
+                else:
+                    tracked = {}
+                    # HEAD has no usable file here: it is a new skill only if the path never appeared in HEAD's history
+                    ever = bool(run_git(self.source, 'log', '-1', '--format=%H', 'HEAD', '--', name).strip())
+            except (GitError, ValueError) as exc:
+                self.fallbacks[name] = exc.reason if isinstance(exc, GitError) else 'git_error'
             else:
                 dirty = self.git['dirty']
                 if tracked:
                     return {'mode': 'head', 'tree': tracked, 'dirty': None if dirty is None else name in dirty}
-                if safe_is_dir(directory):
-                    return {'mode': 'new_uncommitted', 'tree': None, 'dirty': True}
-                return {'mode': 'missing', 'tree': None, 'dirty': None}
+                if seen == 0 and not ever:
+                    if safe_is_dir(directory):
+                        return {'mode': 'new_uncommitted', 'tree': None, 'dirty': True}
+                    return {'mode': 'missing', 'tree': None, 'dirty': None}
+                why = 'removed' if seen == 0 else ('only_excluded' if plain else 'not_plain')
+                return {'mode': 'head_empty', 'tree': {}, 'why': why, 'dirty': None if dirty is None else name in dirty}
         if safe_is_dir(directory):
             return {'mode': 'worktree', 'tree': read_tree(directory), 'dirty': None}
         return {'mode': 'missing', 'tree': None, 'dirty': None}
@@ -613,7 +728,8 @@ def evaluate_target(target: dict, directory: Path | None, home_state: str, manif
             deferred[name]['state'] = 'not_installed'  # a deferral never hides a missing install
         if name not in entries and view.new_uncommitted(name):
             result['pending_source_dirty'].append({'name': name, 'link': None, 'kind': 'new_skill_uncommitted',
-                                                   'reason': '新手册：源仓里还没有提交，不要求已装（--strict 才算漂移）'})
+                                                   'installed_tree_sha256': None,
+                                                   'reason': '新手册：源仓里还没有提交，不要求已装（--strict 才算漂移）；已装目录哈希：未装'})
             continue
         if name not in entries:
             if not known(name, 'missing'):
@@ -642,8 +758,9 @@ def evaluate_target(target: dict, directory: Path | None, home_state: str, manif
             result['differs'].append({'name': name, 'reason': '源仓里没有该目录，无法比对', 'link': info['link']})
             continue
         if reference['mode'] == 'new_uncommitted':
-            result['pending_source_dirty'].append({'name': name, 'link': info['link'], 'kind': 'new_skill_uncommitted',
-                                                   'reason': '新手册：源仓里还没有提交，没有可对比的已提交版本'})
+            result['pending_source_dirty'].append({
+                'name': name, 'link': info['link'], 'kind': 'new_skill_uncommitted', 'installed_tree_sha256': installed_hash,
+                'reason': '新手册：源仓里还没有提交，没有可对比的已提交版本；已装目录哈希（前 16 位）：%s' % short(installed_hash)})
             continue
         head_hash = tree_hash(reference['tree'])
         if name in deferred:
@@ -658,8 +775,11 @@ def evaluate_target(target: dict, directory: Path | None, home_state: str, manif
                     'reason': '已装与源仓已提交版本一致，但源仓工作树有未提交改动（待提交发布，信息行）'})
             continue
         detail = {'name': name, 'link': info['link'], 'installed_tree_sha256': installed_hash,
-                  'reason': '整目录树哈希与源仓%s不同' % ('已提交版本（HEAD）' if reference['mode'] == 'head' else '工作树（git 状态未知）'),
+                  'reason': '整目录树哈希与源仓%s不同' % ('已提交版本（HEAD）' if reference['mode'] in ('head', 'head_empty')
+                                                          else '工作树（基线不是已提交版本）'),
                   **diff_detail(installed, reference['tree'])}
+        if reference['mode'] == 'head_empty':
+            detail['reason'] += '；' + HEAD_EMPTY_WHY[reference['why']]
         if reference['dirty']:
             detail['reason'] += '；源仓该手册同时有未提交改动（仅提示，不改变判定）'
         if name in deferred:
@@ -716,9 +836,11 @@ def drift_count(item: dict, strict: bool) -> int:
 
 
 def build_report(manifest: dict, source: Path, host: str, roots: dict, platforms: list[str] | None = None,
-                 strict: bool = False, git: dict | None = None, compare_content: bool = True) -> dict:
+                 strict: bool = False, git: dict | None = None, compare_content: bool = True,
+                 manifest_info: dict | None = None) -> dict:
     if git is None:
-        git = git_state(source) if compare_content else {'commit': None, 'dirty': None, 'available': False}
+        git = git_state(source) if compare_content else NO_GIT
+    manifest_info = manifest_info or {'source': 'explicit', 'dirty': None, 'fallback_reason': None}
     view = SourceView(source, git)
     exceptions = manifest.get('ai_platform_known_exceptions', [])
     codex_dir = roots['win'] / '.codex/skills' if roots['win'] else None
@@ -742,6 +864,8 @@ def build_report(manifest: dict, source: Path, host: str, roots: dict, platforms
     problems = ai_platform_declaration_problems(manifest)
     drift = sum(drift_count(t, strict) for t in targets) + len(problems)
     drift += sum(1 for t in targets if t.get('premise_is_drift'))
+    if strict and manifest_info['dirty']:
+        drift += 1                    # --strict: an uncommitted platforms.json is work not yet published
     # An OpenCode premise that could not be read leaves its 52 skills without any basis: not clean.
     unverified = ['opencode_premise:' + premise['detail'] for t in targets
                   if t['id'] == 'opencode-borrowed' and premise['status'] == 'unverified' and t['expected']]
@@ -756,6 +880,16 @@ def build_report(manifest: dict, source: Path, host: str, roots: dict, platforms
                      'pinned_tree_sha256': item['installed_tree_sha256'], 'current_tree_sha256': None,
                      'head_tree_sha256': None, 'state': 'filtered_out'}
         deferred.append({'target': item['target'], **entry})
+    # The baseline is "not the committed version" whenever a skill (or the declaration) was read from the working tree.
+    baseline_reasons = []
+    if compare_content:
+        if not git.get('available'):
+            baseline_reasons.append(git.get('reason') or 'git_unavailable')
+        baseline_reasons += sorted(set(view.fallbacks.values()))
+        if manifest_info['fallback_reason']:
+            baseline_reasons.append(manifest_info['fallback_reason'])
+        baseline_reasons = list(dict.fromkeys(baseline_reasons))
+    unverified += ['baseline_worktree:' + r for r in baseline_reasons]
     partial = []
     if not compare_content:
         partial.append('no_content')
@@ -764,16 +898,21 @@ def build_report(manifest: dict, source: Path, host: str, roots: dict, platforms
         partial.append('skipped_targets:' + ','.join(skipped))
     if platforms:
         partial.append('ai_platform_filter:' + ','.join(platforms))
+    partial += ['baseline_worktree:' + r for r in baseline_reasons]
     exit_code = 1 if drift else (2 if unverified else 0)
     return {'schema': SCHEMA, 'host': host, 'strict': strict, 'content_compared': compare_content,
             'coverage': 'partial' if partial else 'complete', 'partial_reasons': partial,
             'source': {'path': str(source), 'commit': git['commit'],
                        'baseline': 'head' if git.get('available') and not view.fallbacks else 'worktree',
-                       'baseline_fallbacks': view.fallbacks,
+                       'baseline_reasons': baseline_reasons,
+                       'baseline_fallbacks': sorted(view.fallbacks),
+                       'baseline_fallback_reasons': dict(sorted(view.fallbacks.items())),
+                       'git_available': bool(git.get('available')),
                        'dirty_skills': None if git['dirty'] is None else sorted(n for n in git['dirty'] if n in manifest['skills']),
-                       'git_state_known': git['dirty'] is not None},
+                       'git_state_known': git['dirty'] is not None,
+                       'manifest_dirty': manifest_info['dirty']},
             'manifest': {'schema_version': manifest.get('schema_version'), 'skills': len(manifest['skills']),
-                         'managed_wsl': len(manifest['managed_wsl_order'])},
+                         'managed_wsl': len(manifest['managed_wsl_order']), 'source': manifest_info['source']},
             'declared': {p: [n for n, e in manifest['skills'].items() if p in ai_platforms_for(e, n)]
                          for p in AI_PLATFORMS},
             'declaration_problems': problems,
@@ -798,20 +937,39 @@ DEFERRED_STATES = {
 }
 PARTIAL_TEXT = {'no_content': '--no-content：未比对内容',
                 'skipped_targets': '本机读不到而跳过的目录：',
-                'ai_platform_filter': '--ai-platform 过滤，只核对：'}
+                'ai_platform_filter': '--ai-platform 过滤，只核对：',
+                'baseline_worktree': '基线不是已提交版本，原因：'}
+BASELINE_REASON_TEXT = {
+    'git_not_found': 'PATH 里找不到 git', 'git_timeout': 'git 超时', 'git_error': 'git 报错（含属主不符/safe.directory 被拒）',
+    'not_a_repository': '源仓不是 git 仓库', 'not_repo_toplevel': '源仓不是所在 git 仓库的顶层目录',
+    'unborn_head': '源仓还没有任何提交（HEAD 未出生）', 'manifest_untracked': 'platforms.json 从未提交过，只能读工作树文件',
+    'git_unavailable': 'git 不可用'}
 
 
 def render_text(report: dict) -> str:
     out = ['# AI 平台声明对实际对账（只读）', '']
     src = report['source']
-    dirty = '未知（git 不可用）' if not src['git_state_known'] else (', '.join(src['dirty_skills']) or '无')
+    if src['git_state_known']:
+        dirty = ', '.join(src['dirty_skills']) or '无'
+    elif src['git_available']:
+        dirty = '无法确定源仓工作树是否有未提交改动（git status 失败；不影响退出码）'
+    else:
+        dirty = '未知（git 不可用）'
     baseline = ('源仓 HEAD 已提交版本（只含被 git 跟踪的文件）' if src['baseline'] == 'head' else
-                '源仓工作树（git 不可用，git 状态未知，差异按真实漂移算）')
-    if report['coverage'] == 'partial':
+                '源仓工作树（**不是已提交版本**；差异仍按真实漂移算）')
+    other = [r for r in report['partial_reasons'] if not r.startswith('baseline_worktree:')]
+    if other:
         out += ['**本次是部分核对，退出码 0 不代表全部没问题：** ' + '；'.join(
-            PARTIAL_TEXT[r.split(':')[0]] + (r.split(':', 1)[1] if ':' in r else '') for r in report['partial_reasons']), '']
+            PARTIAL_TEXT[r.split(':')[0]] + (r.split(':', 1)[1] if ':' in r else '') for r in other), '']
+    if src['baseline_reasons']:
+        out += ['**本次基线不是源仓已提交版本（原因：%s）：有漂移仍是退出码 1，没有漂移也只能退出码 2（无法证明一致），不会是 0。**' % '；'.join(
+            BASELINE_REASON_TEXT.get(r, r) for r in src['baseline_reasons']), '']
+    if src['manifest_dirty']:
+        out += ['**platforms.json 有未提交改动，本次按已提交版本（HEAD）核对**%s' % (
+            '；--strict：这一条也算漂移' if report['strict'] else '（--strict 才算漂移）'), '']
     out += ['- 覆盖范围：%s' % ('完整' if report['coverage'] == 'complete' else '部分'),
-            '- 声明：platforms.json schema_version %s，%d 本，受管 WSL %d 本' % (
+            '- 声明：platforms.json（%s）schema_version %s，%d 本，受管 WSL %d 本' % (
+        {'head': '源仓 HEAD 已提交版本', 'worktree': '工作树文件', 'explicit': '--manifest 指定文件'}[report['manifest']['source']],
         report['manifest']['schema_version'], report['manifest']['skills'], report['manifest']['managed_wsl']),
         '- 源仓：%s @ %s；有未提交改动的声明项：%s' % (src['path'], src['commit'] or '未知', dirty),
         '- 运行主机：%s；口径：%s' % (report['host'], '整目录树 sha256（跟随链接；排除目录 %s、文件后缀 %s，与发布器一致），以%s为准' % (
@@ -894,7 +1052,7 @@ def render_text(report: dict) -> str:
         verdict = '**无法核实，退出码 2**：' + '；'.join(report['unverified']) + '（没有别的漂移，但这些部分没有依据，不能说是干净）'
     else:
         verdict = '没有真实漂移，退出码 0'
-    tail = ('（--strict：待提交发布也算）' if report['strict'] else
+    tail = ('（--strict：待提交发布与未提交的 platforms.json 也算）' if report['strict'] else
             '；已知例外、延期发布、非自建项、待提交发布、非声明项悬空链接不计入')
     if report['coverage'] == 'partial':
         tail += '；**本次只是部分核对（%s），0 不代表全部没问题**' % '、'.join(report['partial_reasons'])
@@ -917,7 +1075,7 @@ def main(argv: list[str] | None = None) -> int:
                         help='presence-only mode (partial coverage) for hosts that cannot read the source repository')
     parser.add_argument('--strict', action='store_true', help='count skills pending commit/publish as drift too')
     parser.add_argument('--source', default=str(SOURCE), help='source repository (default: this repository)')
-    parser.add_argument('--manifest', help='platforms.json to read (default: <source>/platforms.json)')
+    parser.add_argument('--manifest', help='platforms.json to read (default: the version committed in <source>\'s HEAD)')
     parser.add_argument('--windows-home', help='Windows user profile (default: auto-detect under /mnt/c/Users)')
     parser.add_argument('--wsl-home', help='WSL user home (default: this user on WSL; unavailable on Windows)')
     args = parser.parse_args(argv)
@@ -932,15 +1090,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         source = Path(args.source)
         host = detect_platform()
+        compare = not args.no_content
+        git = git_state(source) if compare and safe_is_dir(source) else NO_GIT
         try:
-            manifest = load_manifest(Path(args.manifest) if args.manifest else source / 'platforms.json')
+            manifest, manifest_info = read_declaration(source, args.manifest, git)
         except DeclarationError as exc:
             return fail(str(exc), '无法对账：声明文件有问题：' + str(exc))
-        if not args.no_content and not safe_is_dir(source):
+        if compare and not safe_is_dir(source):
             return fail('source_unreadable:' + str(source),
                         '无法对账：读不到源仓 %s（只想核对在场情况请加 --no-content）' % source)
         report = build_report(manifest, source, host, resolve_roots(host, args.wsl_home, args.windows_home),
-                              args.ai_platform, args.strict, compare_content=not args.no_content)
+                              args.ai_platform, args.strict, git=git, compare_content=compare, manifest_info=manifest_info)
         emit(json.dumps(report, ensure_ascii=False, indent=2) if args.json else render_text(report))
         return report['exit_code']
     except Exception as exc:      # an unexpected failure must not look like "drift" (exit 1)
