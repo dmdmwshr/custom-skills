@@ -4,7 +4,7 @@
 
 - 本机 Word/Excel/PPT/PDF 的编辑、排版、文档互转、PDF 处理与 AI 校对优先使用本 Skill，按实际能力、会员权益和数据去向选入口。WPS 不可用、能力不足或无法满足本地处理要求时，沿当前官方 documents、Spreadsheets、Presentations、pdf 及对应专用 Skill 回退，业务 Skill、模板及用户指定工具优先。普通新建不默认加载已停用的旧 docx/xlsx 流程。
 - 桌面个人版、金山云文档与 WPS365 权限分别核验。查看不重算或写回，编辑后检查保存重开、公式及版式；优先既有受管运行时，不额外全局安装。
-- 文字层 PDF 读取以官方 pdf 的本地解析为主，轻量正文检索备用 markitdown-local，其输出不能证明原表格结构。已获本次云端处理授权的扫描或 OCR 转换用已验 WPS 桌面入口；复杂表格或本地处理限制沿 docling-local、mineru-local 的专用边界，未实测层明确保留。zerox-local 是本机启动远端模型的专用入口，不默认承担所有转 Markdown；不能因本机/local 命名推导原文、原图或含原值成品的外传授权。文字、关键数字和表结构分别核对。
+- 文字层 PDF 读取以官方 pdf 的本地解析为主，轻量正文检索备用 markitdown-local，其输出不能证明原表格结构。扫描或 OCR 转换按需用已验 WPS 桌面入口（云端处理可用，主人 2026-12-18：资料读取不设限）；复杂表格沿 docling-local、mineru-local 的专用能力，未实测层明确保留。zerox-local 是本机启动远端模型的专用入口，不默认承担所有转 Markdown；“本机/local”只是入口属性，不作为允许或拒绝的理由。文字、关键数字和表结构分别核对。
 
 ## 公文版式
 
