@@ -54,14 +54,16 @@
       "skill": "xfrhtx-cli",
       "kind": "deferred",
       "reason": "主人 2026-12-17（第二批发布时）：“12 月通报还在进行，消防业务（xf 开头）的 skill 不动。”xfrhtx-cli（消防融合通信查询）属消防业务，Windows Codex 里的旧版暂不更新，随 xf- 开头的一并处理。",
-      "release_when": "12 月通报做完后，经主人同意，随 xf- 开头的消防类手册一并发布到 Windows；发布后人工删除本条登记"
+      "release_when": "12 月通报做完后，经主人同意，随 xf- 开头的消防类手册一并发布到 Windows；发布后人工删除本条登记",
+      "installed_tree_sha256": "7f71b0f6cbf1b5018ad3e7fd44f8796ebcbc4dd7277df7f2e77d49fa94d9221b"
     },
     {
       "target": "codex-windows",
       "skill": "xf-report-filler",
       "kind": "deferred",
       "reason": "主人 2026-12-17（第二批发布时）：“12 月通报还在进行，消防业务（xf 开头）的 skill 不动。”xf-report-filler 是 12 月通报填报手册，Windows Codex 里的旧版暂不更新。",
-      "release_when": "12 月通报做完后，经主人同意，随 xf- 开头的消防类手册一并发布到 Windows；发布后人工删除本条登记"
+      "release_when": "12 月通报做完后，经主人同意，随 xf- 开头的消防类手册一并发布到 Windows；发布后人工删除本条登记",
+      "installed_tree_sha256": "2bcd13ef543975ed58200d1857315723f9ccb874e67fc919f7962270012f7ac0"
     }
   ],
   "skills": {

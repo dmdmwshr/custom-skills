@@ -4,12 +4,17 @@
 Per AI platform (codex, claude, opencode, codebuddy) and per install directory it reports:
 missing (declared but not installed), extra (installed but not declared; only custom skills are
 counted, third-party ones are listed apart), differing content (whole-tree sha256), dangling
-symlinks and known exceptions. Nothing is written to the source repository or any install
-directory. Exit code: 0 no drift, 1 real drift, 2 the check itself could not run (for example a
-corrupt platforms.json).
+symlinks, deferred publications and known exceptions. Nothing is written to the source repository
+or any install directory (git is always run with --no-optional-locks and GIT_OPTIONAL_LOCKS=0, so
+it never creates .git/index.lock either).
+
+The version a skill *should* have is the one committed in the source repository's HEAD (only
+tracked files); the working tree is read only when git is unavailable. Exit code: 0 no drift,
+1 real drift, 2 the check could not give a trustworthy answer (corrupt platforms.json, unreadable
+source, OpenCode's borrowed-directory premise unverified, or an unexpected internal error).
 
 Runs on WSL (Windows directories are read through /mnt/c) and on Windows (WSL directories are
-skipped because they are not reachable from there).
+skipped because they are not reachable from there; the report then says its coverage is partial).
 """
 from __future__ import annotations
 
@@ -24,13 +29,15 @@ import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from host_platform import (AI_PLATFORMS, ai_platform_declaration_problems, ai_platforms_for,
-                           detect_platform)
+from host_platform import (AI_PLATFORMS, HASH_EXCLUDED_DIRS, HASH_EXCLUDED_SUFFIXES,
+                           ai_platform_declaration_problems, ai_platforms_for, detect_platform)
 
 SOURCE = Path(__file__).resolve().parents[1]
-IGNORED_DIRS = {'__pycache__', '.git', 'node_modules', '.ruff_cache', '.pytest_cache', '.mypy_cache'}
-IGNORED_SUFFIXES = ('.pyc', '.pyo')
 SCHEMA = 'AiPlatformReconcileV1'
+USERS_ROOT = Path('/mnt/c/Users')
+MAX_TREE_FILES = 100_000   # a skill tree larger than this (or deeper than MAX_TREE_DEPTH) is "not fully readable"
+MAX_TREE_DEPTH = 40
+GIT_TIMEOUT = 120
 
 # id, AI platform, which user home, directory relative to it, how the expectation is computed.
 #   ai          skills whose effective ai_platforms contain the target's AI platform
@@ -58,8 +65,12 @@ TARGETS = (
 )
 TARGET_IDS = tuple(t['id'] for t in TARGETS)
 # extra/missing/differs: ordinary known exceptions. deferred: a publication postponed on purpose;
-# it only tolerates *content* differing from the source repository (never missing or extra).
+# it only tolerates the installed tree staying exactly as pinned (never missing or extra).
 EXCEPTION_KINDS = {'extra', 'missing', 'differs', 'deferred'}
+EXCEPTION_KEYS = {'target', 'skill', 'kind', 'reason'}
+DEFERRED_KEYS = EXCEPTION_KEYS | {'release_when', 'installed_tree_sha256'}
+EXPIRY_KEY = re.compile(r'expir|deadline|(^|_)due|until|ttl|valid_?(to|until)|not_?after')
+SHA256 = re.compile(r'^[0-9a-f]{64}$')
 OPENCODE_CONFIGS = ('.config/opencode/opencode.jsonc', '.config/opencode/opencode.json')
 
 
@@ -67,7 +78,45 @@ class DeclarationError(Exception):
     """platforms.json is unreadable or malformed: the reconciliation cannot run."""
 
 
+class _TreeLimit(Exception):
+    """Internal: the file budget of one tree ran out."""
+
+
+class GitError(Exception):
+    """A git call failed or git is not usable for the source repository."""
+
+
 # ---------------------------------------------------------------- declaration -----------------
+def exception_problem(item, skills: dict) -> str | None:
+    """Why one ai_platform_known_exceptions entry is malformed (None when fine)."""
+    if not isinstance(item, dict):
+        return 'not_an_object'
+    if item.get('target') not in TARGET_IDS:
+        return 'target_unknown'
+    if item.get('kind') not in EXCEPTION_KINDS:
+        return 'kind_unknown'
+    if not isinstance(item.get('skill'), str):
+        return 'skill_required'
+    if not item.get('reason'):
+        return 'reason_required'
+    deferred = item['kind'] == 'deferred'
+    for key in item:
+        if key not in (DEFERRED_KEYS if deferred else EXCEPTION_KEYS):
+            return ('expiry_key_not_allowed:' if EXPIRY_KEY.search(str(key).lower()) else 'unknown_key:') + str(key)
+    if deferred:
+        # A deferral names a declared skill, says why, says which event ends it (never a date) and
+        # pins the installed tree it tolerates.
+        if item['skill'] not in skills:
+            return 'skill_not_declared'
+        if not isinstance(item['reason'], str) or not item['reason'].strip():
+            return 'reason_required'
+        if not isinstance(item.get('release_when'), str) or not item['release_when'].strip():
+            return 'release_when_required'
+        if not isinstance(item.get('installed_tree_sha256'), str) or not SHA256.match(item['installed_tree_sha256']):
+            return 'installed_tree_sha256_required'
+    return None
+
+
 def load_manifest(path: Path) -> dict:
     try:
         manifest = json.loads(path.read_text(encoding='utf-8'))
@@ -79,23 +128,23 @@ def load_manifest(path: Path) -> dict:
         raise DeclarationError('manifest_malformed:skills_object_required')
     if not isinstance(manifest.get('managed_wsl_order'), list):
         raise DeclarationError('manifest_malformed:managed_wsl_order_list_required')
+    for name in manifest['managed_wsl_order']:
+        if not isinstance(name, str) or name not in manifest['skills']:
+            raise DeclarationError('manifest_malformed:managed_wsl_order_unknown_skill:' + json.dumps(name, ensure_ascii=False))
     exceptions = manifest.get('ai_platform_known_exceptions', [])
     if not isinstance(exceptions, list):
         raise DeclarationError('manifest_malformed:known_exceptions_not_list')
+    seen = set()
     for item in exceptions:
-        if (not isinstance(item, dict) or item.get('target') not in TARGET_IDS
-                or item.get('kind') not in EXCEPTION_KINDS
-                or not isinstance(item.get('skill'), str) or not item.get('reason')):
-            raise DeclarationError('manifest_malformed:known_exception_invalid:' + json.dumps(item, ensure_ascii=False))
-        if item['kind'] == 'deferred':
-            # A deferral must name a declared skill, say why, and say which event ends it (no dates).
-            problem = ('skill_not_declared' if item['skill'] not in manifest['skills'] else
-                       'reason_required' if not isinstance(item['reason'], str) or not item['reason'].strip() else
-                       'release_when_required' if not isinstance(item.get('release_when'), str)
-                       or not item['release_when'].strip() else None)
-            if problem:
-                raise DeclarationError('manifest_malformed:deferred_invalid:%s:%s' % (
-                    problem, json.dumps(item, ensure_ascii=False)))
+        problem = exception_problem(item, manifest['skills'])
+        if problem is None:
+            identity = (item['target'], item['skill'], item['kind'])
+            problem = 'duplicate_registration' if identity in seen else None
+            seen.add(identity)
+        if problem:
+            raise DeclarationError('manifest_malformed:%s_invalid:%s:%s' % (
+                'deferred' if isinstance(item, dict) and item.get('kind') == 'deferred' else 'known_exception',
+                problem, json.dumps(item, ensure_ascii=False)))
     try:
         for name, entry in manifest['skills'].items():
             ai_platforms_for(entry, name)
@@ -118,23 +167,103 @@ def safe_is_file(path: Path) -> bool:
         return False
 
 
-# ---------------------------------------------------------------- trees and markers -----------
-def tree(root: Path) -> dict[str, str]:
-    """Relative path -> sha256 over a whole skill directory (symlinks followed, caches excluded)."""
-    result: dict[str, str] = {}
-    root = root.resolve()
-    for current, dirs, names in os.walk(root, followlinks=True):
-        dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
-        for name in sorted(names):
-            if name.endswith(IGNORED_SUFFIXES):
-                continue
-            path = Path(current) / name
-            relative = path.relative_to(root).as_posix()
+# ---------------------------------------------------------------- trees ------------------------
+def _excluded_file(name: str) -> bool:
+    return name in HASH_EXCLUDED_DIRS or Path(name).suffix in HASH_EXCLUDED_SUFFIXES
+
+
+def read_tree(root: Path) -> dict[str, str]:
+    """Relative path -> sha256 over a whole skill directory (symlinks followed).
+
+    Excludes exactly what the publisher excludes (host_platform.HASH_EXCLUDED_*). A tree that cannot
+    be read completely (unreadable file or directory, symlink cycle, special file, size or depth
+    limit) carries marker entries: 'UNREADABLE' values and '!incomplete:<why>:<path>' keys. Such a
+    tree never compares equal to anything (see trees_equal).
+    """
+    files: dict[str, str] = {}
+    budget = [MAX_TREE_FILES]
+
+    def mark(why: str, relative: str) -> None:
+        files['!incomplete:%s:%s' % (why, relative or '.')] = 'INCOMPLETE'
+
+    def walk(directory: str, relative: str, ancestors: tuple, depth: int) -> None:
+        if depth > MAX_TREE_DEPTH:
+            mark('depth_limit', relative)
+            return
+        try:
+            with os.scandir(directory) as scan:
+                entries = sorted(scan, key=lambda e: e.name)
+        except OSError:
+            mark('unreadable_directory', relative)
+            return
+        for entry in entries:
+            path = (relative + '/' if relative else '') + entry.name
             try:
-                result[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+                is_dir = entry.is_dir()
             except OSError:
-                result[relative] = 'UNREADABLE'
-    return result
+                mark('unreadable_entry', path)
+                continue
+            if is_dir:
+                if entry.name in HASH_EXCLUDED_DIRS:
+                    continue
+                real = os.path.realpath(entry.path)
+                if real in ancestors:
+                    mark('symlink_cycle', path)
+                    continue
+                walk(entry.path, path, ancestors + (real,), depth + 1)
+                continue
+            if _excluded_file(entry.name):
+                continue
+            budget[0] -= 1
+            if budget[0] < 0:
+                mark('file_limit', path)
+                raise _TreeLimit
+            try:
+                if not entry.is_file():
+                    if entry.is_symlink():          # dangling link inside the tree
+                        files[path] = 'UNREADABLE'
+                    else:
+                        mark('special_file', path)
+                    continue
+                files[path] = hashlib.sha256(Path(entry.path).read_bytes()).hexdigest()
+            except OSError:
+                files[path] = 'UNREADABLE'
+
+    try:
+        walk(str(root), '', (os.path.realpath(root),), 0)
+    except _TreeLimit:
+        pass
+    return files
+
+
+tree = read_tree
+
+
+def tree_complete(files: dict | None) -> bool:
+    return files is not None and not any(k.startswith('!') or v == 'UNREADABLE' for k, v in files.items())
+
+
+def trees_equal(a: dict | None, b: dict | None) -> bool:
+    """Equal only when both sides were read completely; an unreadable file is never 'the same'."""
+    return tree_complete(a) and tree_complete(b) and a == b
+
+
+def tree_hash(files: dict | None) -> str | None:
+    """Whole-tree sha256 (None for a tree that was not read completely)."""
+    if not tree_complete(files):
+        return None
+    return hashlib.sha256('\n'.join('%s\t%s' % (k, v) for k, v in sorted(files.items())).encode('utf-8', 'surrogateescape')).hexdigest()
+
+
+def diff_detail(installed: dict, source: dict) -> dict:
+    keys = set(installed) & set(source)
+    return {'only_installed': sorted(k for k in set(installed) - set(source) if not k.startswith('!')),
+            'only_source': sorted(k for k in set(source) - set(installed) if not k.startswith('!')),
+            'changed': sorted(k for k in keys if installed[k] != source[k] or installed[k] == 'UNREADABLE'),
+            'unreadable_installed': sorted(k for k, v in installed.items() if v == 'UNREADABLE'),
+            'unreadable_source': sorted(k for k, v in source.items() if v == 'UNREADABLE'),
+            'incomplete_installed': sorted(k for k in installed if k.startswith('!')),
+            'incomplete_source': sorted(k for k in source if k.startswith('!'))}
 
 
 def is_custom_skill(skill_dir: Path) -> bool:
@@ -158,25 +287,119 @@ def is_custom_skill(skill_dir: Path) -> bool:
     return False
 
 
-def git_state(source: Path) -> dict:
-    """Commit and the set of top-level directories with uncommitted changes (None when unknown)."""
-    env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+# ---------------------------------------------------------------- git (never takes a lock) ----
+def git_env() -> dict:
+    return {**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0'}
+
+
+def run_git(source: Path, *args: str, stdin: bytes | None = None, timeout: int = GIT_TIMEOUT) -> bytes:
+    """The only way this tool runs git: read-only, no optional locks (so no .git/index.lock)."""
+    command = ['git', '--no-optional-locks', '-C', str(source), *args]
     try:
-        commit = subprocess.check_output(['git', '-C', str(source), 'rev-parse', '--short', 'HEAD'], text=True,
-                                         encoding='utf-8', env=env, timeout=30, stderr=subprocess.DEVNULL).strip()
-        raw = subprocess.check_output(['git', '-C', str(source), 'status', '--porcelain=v1', '--untracked-files=all', '-z'],
-                                      text=True, encoding='utf-8', env=env, timeout=60, stderr=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
-        return {'commit': None, 'dirty': None}
-    dirty, tokens, skip = set(), raw.split('\0'), False
-    for token in tokens:
+        done = subprocess.run(command, input=stdin, capture_output=True, env=git_env(), timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GitError(str(exc))
+    if done.returncode != 0:
+        raise GitError('git %s failed (%d)' % (args[0], done.returncode))
+    return done.stdout
+
+
+def git_state(source: Path) -> dict:
+    """HEAD commit and the top-level directories with uncommitted work (None when unknown).
+
+    'available' is false when the source is not the top of a git repository with a commit; the
+    tool then falls back to the working tree and says the git state is unknown.
+    """
+    unknown = {'commit': None, 'dirty': None, 'available': False}
+    try:
+        if run_git(source, 'rev-parse', '--show-prefix').strip():
+            return unknown
+        commit = run_git(source, 'rev-parse', '--short', 'HEAD').decode('utf-8', 'replace').strip()
+    except GitError:
+        return unknown
+    try:
+        raw = run_git(source, 'status', '--porcelain=v1', '--untracked-files=all', '-z').decode('utf-8', 'surrogateescape')
+    except GitError:
+        return {'commit': commit, 'dirty': None, 'available': True}
+    dirty, skip = set(), False
+    for token in raw.split('\0'):
         if skip:
             skip = False
             continue
         if len(token) > 3 and token[2] == ' ':
             dirty.add(token[3:].split('/')[0])
             skip = token[0] in 'RC' or token[1] in 'RC'
-    return {'commit': commit, 'dirty': dirty}
+    return {'commit': commit, 'dirty': dirty, 'available': True}
+
+
+def head_tree(source: Path, name: str) -> dict[str, str]:
+    """Tracked files of one skill directory at HEAD -> sha256, read from git objects (nothing on disk)."""
+    listing = run_git(source, 'ls-tree', '-r', '-z', 'HEAD', '--', name).split(b'\0')
+    prefix, blobs = name + '/', {}
+    for record in listing:
+        if not record:
+            continue
+        meta, _, raw_path = record.partition(b'\t')
+        mode, kind, sha = meta.decode('ascii', 'replace').split(' ')
+        path = raw_path.decode('utf-8', 'surrogateescape')
+        if kind != 'blob' or not path.startswith(prefix):
+            continue                      # submodules and anything outside the skill directory
+        relative = path[len(prefix):]
+        if any(part in HASH_EXCLUDED_DIRS for part in relative.split('/')) or Path(relative).suffix in HASH_EXCLUDED_SUFFIXES:
+            continue
+        blobs[relative] = sha
+    if not blobs:
+        return {}
+    unique = sorted(set(blobs.values()))
+    out = run_git(source, 'cat-file', '--batch', stdin=('\n'.join(unique) + '\n').encode('ascii'))
+    digests, position = {}, 0
+    for sha in unique:
+        end = out.index(b'\n', position)
+        header = out[position:end].split(b' ')
+        if len(header) != 3 or header[1] != b'blob':
+            raise GitError('cat-file returned no blob for ' + sha)
+        size = int(header[2])
+        digests[sha] = hashlib.sha256(out[end + 1:end + 1 + size]).hexdigest()
+        position = end + 1 + size + 1
+    return {relative: digests[sha] for relative, sha in blobs.items()}
+
+
+class SourceView:
+    """What each skill *should* look like: HEAD's tracked files when git works, else the working tree."""
+
+    def __init__(self, source: Path, git: dict):
+        self.source, self.git = source, git
+        self.cache: dict[str, dict] = {}
+        self.fallbacks: list[str] = []
+
+    def lookup(self, name: str) -> dict:
+        if name in self.cache:
+            return self.cache[name]
+        info = self._lookup(name)
+        self.cache[name] = info
+        return info
+
+    def new_uncommitted(self, name: str) -> bool:
+        """A skill directory that exists in the working tree but has no tracked file in HEAD (git mode only)."""
+        return self.git.get('available') and name not in self.fallbacks and self.lookup(name)['mode'] == 'new_uncommitted'
+
+    def _lookup(self, name: str) -> dict:
+        directory = self.source / name
+        if self.git.get('available'):
+            try:
+                tracked = head_tree(self.source, name)
+            except (GitError, ValueError):
+                self.fallbacks.append(name)
+            else:
+                dirty = self.git['dirty']
+                if tracked:
+                    return {'mode': 'head', 'tree': tracked, 'dirty': None if dirty is None else name in dirty}
+                if safe_is_dir(directory):
+                    return {'mode': 'new_uncommitted', 'tree': None, 'dirty': True}
+                return {'mode': 'missing', 'tree': None, 'dirty': None}
+        if safe_is_dir(directory):
+            return {'mode': 'worktree', 'tree': read_tree(directory), 'dirty': None}
+        return {'mode': 'missing', 'tree': None, 'dirty': None}
 
 
 # ---------------------------------------------------------------- opencode premise ------------
@@ -273,16 +496,15 @@ def locate_windows_home(explicit: str | None, host: str) -> Path | None:
         return Path(os.environ['WINDOWS_HOME'])
     if host == 'windows':
         return Path.home()
-    users = Path('/mnt/c/Users')
-    if not safe_is_dir(users):
+    if not safe_is_dir(USERS_ROOT):
         return None
     markers = ('.codex', '.codebuddy', '.config/opencode', '.claude')
     try:
-        found = [d for d in sorted(users.iterdir())
+        found = [d for d in sorted(USERS_ROOT.iterdir())
                  if safe_is_dir(d) and not d.name.startswith('.') and any((d / m).exists() for m in markers)]
     except OSError:
         return None
-    return found[0] if len(found) == 1 else None
+    return found[0] if len(found) == 1 else None   # several candidates: do not guess
 
 
 def resolve_roots(host: str, wsl_home: str | None, windows_home: str | None) -> dict:
@@ -297,12 +519,6 @@ def expected_names(manifest: dict, target: dict) -> list[str]:
     if target['expect'] == 'managed_wsl':
         return [n for n in manifest['managed_wsl_order'] if n in manifest['skills']]
     return [n for n, e in manifest['skills'].items() if target['ai'] in ai_platforms_for(e, n)]
-
-
-def diff_detail(installed: dict, source: dict) -> dict:
-    return {'only_installed': sorted(set(installed) - set(source)),
-            'only_source': sorted(set(source) - set(installed)),
-            'changed': sorted(k for k in set(installed) & set(source) if installed[k] != source[k])}
 
 
 def scan_directory(directory: Path) -> tuple[dict, list, list]:
@@ -332,17 +548,22 @@ def scan_directory(directory: Path) -> tuple[dict, list, list]:
     return entries, dangling, unreadable
 
 
-def evaluate_target(target: dict, directory: Path | None, home_state: str, manifest: dict, source: Path,
-                    git: dict, source_trees: dict, exceptions: list, compare_content: bool = True) -> dict:
+def short(value: str | None) -> str:
+    return value[:16] if value else '无法完整读取'
+
+
+def evaluate_target(target: dict, directory: Path | None, home_state: str, manifest: dict, view: SourceView,
+                    exceptions: list, compare_content: bool = True) -> dict:
     expected = expected_names(manifest, target)
     result = {'id': target['id'], 'ai_platform': target['ai'], 'label': target['label'],
               'path': str(directory) if directory else None, 'home_state': home_state,
               'status': 'checked', 'expected': expected, 'ok': [], 'missing': [], 'extra': [],
               'differs': [], 'pending_source_dirty': [], 'dangling': [], 'unreadable': [], 'known_exceptions': [],
               'deferred': [{'name': d['skill'], 'reason': d['reason'], 'release_when': d.get('release_when'),
-                            'state': 'unchecked'}
+                            'pinned_tree_sha256': d.get('installed_tree_sha256'),
+                            'current_tree_sha256': None, 'head_tree_sha256': None, 'state': 'unchecked'}
                            for d in exceptions if d['target'] == target['id'] and d['kind'] == 'deferred'],
-              'non_custom': [], 'notes': []}
+              'tree_sha256': {}, 'non_custom': [], 'notes': []}
     deferred = {d['name']: d for d in result['deferred']}
     if target.get('presence_only'):
         result['notes'].append('只核对是否在场；内容差异见 codex-windows 一节，不重复计数')
@@ -388,8 +609,12 @@ def evaluate_target(target: dict, directory: Path | None, home_state: str, manif
     for name in expected:
         if name in dangling_names or name in unreadable_names:
             continue
-        if name in deferred and name in expected and name not in entries:
+        if name in deferred and name not in entries:
             deferred[name]['state'] = 'not_installed'  # a deferral never hides a missing install
+        if name not in entries and view.new_uncommitted(name):
+            result['pending_source_dirty'].append({'name': name, 'link': None, 'kind': 'new_skill_uncommitted',
+                                                   'reason': '新手册：源仓里还没有提交，不要求已装（--strict 才算漂移）'})
+            continue
         if name not in entries:
             if not known(name, 'missing'):
                 result['missing'].append({'name': name, 'reason': '声明应装但没装'})
@@ -407,27 +632,46 @@ def evaluate_target(target: dict, directory: Path | None, home_state: str, manif
             if not known(name, 'differs'):
                 result['differs'].append({'name': name, 'reason': '目录存在但没有 SKILL.md', 'link': info['link']})
             continue
-        installed = tree(directory / name)
-        if name not in source_trees:
-            source_trees[name] = tree(source / name) if safe_is_dir(source / name) else None
-        reference = source_trees[name]
-        if reference is None:
+        installed = read_tree(directory / name)
+        installed_hash = tree_hash(installed)
+        result['tree_sha256'][name] = installed_hash
+        if name in deferred:
+            deferred[name]['current_tree_sha256'] = installed_hash
+        reference = view.lookup(name)
+        if reference['mode'] == 'missing':
             result['differs'].append({'name': name, 'reason': '源仓里没有该目录，无法比对', 'link': info['link']})
-        elif installed == reference:
+            continue
+        if reference['mode'] == 'new_uncommitted':
+            result['pending_source_dirty'].append({'name': name, 'link': info['link'], 'kind': 'new_skill_uncommitted',
+                                                   'reason': '新手册：源仓里还没有提交，没有可对比的已提交版本'})
+            continue
+        head_hash = tree_hash(reference['tree'])
+        if name in deferred:
+            deferred[name]['head_tree_sha256'] = head_hash
+        if trees_equal(installed, reference['tree']):
             result['ok'].append(name)
             if name in deferred:
                 deferred[name]['state'] = 'expired'
-        elif name in deferred:
-            deferred[name]['state'] = 'active'
-            deferred[name]['detail'] = diff_detail(installed, reference)
-        else:
-            detail = {'name': name, 'reason': '整目录树哈希与源仓工作树不同', 'link': info['link'],
-                      **diff_detail(installed, reference)}
-            if git['dirty'] is not None and name in git['dirty']:
-                detail['reason'] += '；源仓该技能有未提交改动，视为待提交发布'
-                result['pending_source_dirty'].append(detail)
-            elif not known(name, 'differs', {'detail': detail}):
+            if reference['dirty']:
+                result['pending_source_dirty'].append({
+                    'name': name, 'link': info['link'], 'kind': 'dirty_source', 'also_ok': True,
+                    'reason': '已装与源仓已提交版本一致，但源仓工作树有未提交改动（待提交发布，信息行）'})
+            continue
+        detail = {'name': name, 'link': info['link'], 'installed_tree_sha256': installed_hash,
+                  'reason': '整目录树哈希与源仓%s不同' % ('已提交版本（HEAD）' if reference['mode'] == 'head' else '工作树（git 状态未知）'),
+                  **diff_detail(installed, reference['tree'])}
+        if reference['dirty']:
+            detail['reason'] += '；源仓该手册同时有未提交改动（仅提示，不改变判定）'
+        if name in deferred:
+            if installed_hash is not None and installed_hash == deferred[name]['pinned_tree_sha256']:
+                deferred[name]['state'] = 'active'
+                deferred[name]['detail'] = diff_detail(installed, reference['tree'])
+            else:
+                deferred[name]['state'] = 'changed_since_pin'
+                detail['reason'] = '延期登记之后已装目录又变了（与登记钉住的哈希不符，也不等于源仓版本）；' + detail['reason']
                 result['differs'].append(detail)
+        elif not known(name, 'differs', {'detail': detail}):
+            result['differs'].append(detail)
     if not target.get('presence_only'):
         for name, info in entries.items():
             if name in expected:
@@ -474,9 +718,9 @@ def drift_count(item: dict, strict: bool) -> int:
 def build_report(manifest: dict, source: Path, host: str, roots: dict, platforms: list[str] | None = None,
                  strict: bool = False, git: dict | None = None, compare_content: bool = True) -> dict:
     if git is None:
-        git = git_state(source) if compare_content else {'commit': None, 'dirty': None}
+        git = git_state(source) if compare_content else {'commit': None, 'dirty': None, 'available': False}
+    view = SourceView(source, git)
     exceptions = manifest.get('ai_platform_known_exceptions', [])
-    source_trees: dict = {}
     codex_dir = roots['win'] / '.codex/skills' if roots['win'] else None
     premise = opencode_premise(roots['win'], codex_dir)
     targets = []
@@ -489,7 +733,7 @@ def build_report(manifest: dict, source: Path, host: str, roots: dict, platforms
             directory = None
         else:
             state, directory = 'ok', home / target['rel']
-        item = evaluate_target(target, directory, state, manifest, source, git, source_trees, exceptions, compare_content)
+        item = evaluate_target(target, directory, state, manifest, view, exceptions, compare_content)
         if target['id'] == 'opencode-borrowed':
             item['premise'] = premise
             if premise['status'] == 'broken':
@@ -498,9 +742,34 @@ def build_report(manifest: dict, source: Path, host: str, roots: dict, platforms
     problems = ai_platform_declaration_problems(manifest)
     drift = sum(drift_count(t, strict) for t in targets) + len(problems)
     drift += sum(1 for t in targets if t.get('premise_is_drift'))
-    deferred = [{'target': t['id'], **d} for t in targets for d in t['deferred']]
+    # An OpenCode premise that could not be read leaves its 52 skills without any basis: not clean.
+    unverified = ['opencode_premise:' + premise['detail'] for t in targets
+                  if t['id'] == 'opencode-borrowed' and premise['status'] == 'unverified' and t['expected']]
+    evaluated = {t['id']: {d['name']: d for d in t['deferred']} for t in targets}
+    deferred = []
+    for item in exceptions:           # every registration, in manifest order, even when its target was not checked
+        if item['kind'] != 'deferred':
+            continue
+        entry = evaluated.get(item['target'], {}).get(item['skill'])
+        if entry is None:
+            entry = {'name': item['skill'], 'reason': item['reason'], 'release_when': item['release_when'],
+                     'pinned_tree_sha256': item['installed_tree_sha256'], 'current_tree_sha256': None,
+                     'head_tree_sha256': None, 'state': 'filtered_out'}
+        deferred.append({'target': item['target'], **entry})
+    partial = []
+    if not compare_content:
+        partial.append('no_content')
+    skipped = [t['id'] for t in targets if t['status'] == 'skipped']
+    if skipped:
+        partial.append('skipped_targets:' + ','.join(skipped))
+    if platforms:
+        partial.append('ai_platform_filter:' + ','.join(platforms))
+    exit_code = 1 if drift else (2 if unverified else 0)
     return {'schema': SCHEMA, 'host': host, 'strict': strict, 'content_compared': compare_content,
+            'coverage': 'partial' if partial else 'complete', 'partial_reasons': partial,
             'source': {'path': str(source), 'commit': git['commit'],
+                       'baseline': 'head' if git.get('available') and not view.fallbacks else 'worktree',
+                       'baseline_fallbacks': view.fallbacks,
                        'dirty_skills': None if git['dirty'] is None else sorted(n for n in git['dirty'] if n in manifest['skills']),
                        'git_state_known': git['dirty'] is not None},
             'manifest': {'schema_version': manifest.get('schema_version'), 'skills': len(manifest['skills']),
@@ -508,27 +777,53 @@ def build_report(manifest: dict, source: Path, host: str, roots: dict, platforms
             'declared': {p: [n for n, e in manifest['skills'].items() if p in ai_platforms_for(e, n)]
                          for p in AI_PLATFORMS},
             'declaration_problems': problems,
+            'unverified': unverified,
             'deferred': deferred,
             'deferred_active': sum(1 for d in deferred if d['state'] == 'active'),
             'deferred_expired': [d['target'] + '/' + d['name'] for d in deferred if d['state'] == 'expired'],
             'targets': [{**t, 'counts': counts(t)} for t in targets],
-            'drift_total': drift, 'exit_code': 1 if drift else 0}
+            'drift_total': drift, 'exit_code': exit_code}
 
 
 # ---------------------------------------------------------------- output ----------------------
+DEFERRED_STATES = {
+    'active': '已装目录仍是登记钉住的版本，落后于源仓，按登记延期，不算漂移',
+    'expired': '已与源仓已提交版本一致：这条延期登记已过期，可以删除',
+    'changed_since_pin': '延期登记之后已装目录又变了：算真实漂移',
+    'unchecked': '本次未能核对内容（目录不可读、被跳过、--no-content 或无法比对）',
+    'not_installed': '没装：缺装照常算漂移，延期不掩盖',
+    'broken_install': '目录没有 SKILL.md：不是内容差异，照常算漂移',
+    'not_expected': '该目录本不应装这本，登记无效，可以删除',
+    'filtered_out': '本次按平台过滤，未核对这条',
+}
+PARTIAL_TEXT = {'no_content': '--no-content：未比对内容',
+                'skipped_targets': '本机读不到而跳过的目录：',
+                'ai_platform_filter': '--ai-platform 过滤，只核对：'}
+
+
 def render_text(report: dict) -> str:
     out = ['# AI 平台声明对实际对账（只读）', '']
     src = report['source']
     dirty = '未知（git 不可用）' if not src['git_state_known'] else (', '.join(src['dirty_skills']) or '无')
-    out += ['- 声明：platforms.json schema_version %s，%d 本，受管 WSL %d 本' % (
+    baseline = ('源仓 HEAD 已提交版本（只含被 git 跟踪的文件）' if src['baseline'] == 'head' else
+                '源仓工作树（git 不可用，git 状态未知，差异按真实漂移算）')
+    if report['coverage'] == 'partial':
+        out += ['**本次是部分核对，退出码 0 不代表全部没问题：** ' + '；'.join(
+            PARTIAL_TEXT[r.split(':')[0]] + (r.split(':', 1)[1] if ':' in r else '') for r in report['partial_reasons']), '']
+    out += ['- 覆盖范围：%s' % ('完整' if report['coverage'] == 'complete' else '部分'),
+            '- 声明：platforms.json schema_version %s，%d 本，受管 WSL %d 本' % (
         report['manifest']['schema_version'], report['manifest']['skills'], report['manifest']['managed_wsl']),
         '- 源仓：%s @ %s；有未提交改动的声明项：%s' % (src['path'], src['commit'] or '未知', dirty),
-        '- 运行主机：%s；口径：%s' % (report['host'], '整目录树 sha256（跟随链接，排除缓存目录与 *.pyc），以源仓工作树为准'
+        '- 运行主机：%s；口径：%s' % (report['host'], '整目录树 sha256（跟随链接；排除目录 %s、文件后缀 %s，与发布器一致），以%s为准' % (
+            '/'.join(sorted(HASH_EXCLUDED_DIRS)), '/'.join(sorted(HASH_EXCLUDED_SUFFIXES)), baseline)
                                   if report['content_compared'] else '--no-content，只核对在场/悬空/出处标记，**未比对内容**'),
         '- 各平台声明数：' + '，'.join('%s %d' % (p, len(v)) for p, v in report['declared'].items()), '']
     if report['declaration_problems']:
         out += ['## 声明自检失败（算漂移）', ''] + ['- ' + p for p in report['declaration_problems']] + ['']
-    out += ['## 总览', '', '| 平台 | 目录 | 应装 | 一致 | 缺装 | 多装 | 不一致 | 待提交发布 | 延期发布 | 悬空 | 已知例外 | 非自建 |',
+    if report['unverified']:
+        out += ['## 无法核实（退出码 2）', ''] + ['- ' + u for u in report['unverified']] + ['']
+    out += ['## 总览', '', '“一致”已包含“待提交发布”里已装与 HEAD 相同的那些。', '',
+            '| 平台 | 目录 | 应装 | 一致 | 缺装 | 多装 | 不一致 | 待提交发布 | 延期发布 | 悬空 | 已知例外 | 非自建 |',
             '|---|---|---|---|---|---|---|---|---|---|---|---|']
     for t in report['targets']:
         if t['status'] == 'checked':
@@ -540,17 +835,16 @@ def render_text(report: dict) -> str:
             row = [len(t['expected']), tag] + ['-'] * 8
         out.append('| %s | %s | ' % (t['ai_platform'], t['id']) + ' | '.join(map(str, row)) + ' |')
     out.append('')
-    states = {'active': '内容与源仓不同，按登记延期，不算漂移',
-              'expired': '已与源仓一致：这条延期登记已过期，可以删除',
-              'unchecked': '本次未能核对内容（目录不可读、被跳过、--no-content 或无法比对）',
-              'not_installed': '没装：缺装照常算漂移，延期不掩盖',
-              'broken_install': '目录没有 SKILL.md：不是内容差异，照常算漂移',
-              'not_expected': '该目录本不应装这本，登记无效，可以删除'}
-    out += ['## 延期发布（已登记的有意延期；每次都列出）', '']
+    out += ['## 延期发布（已登记的有意延期；每次都列出）' + ('（已按平台过滤显示：本次只核对 %s，下面仍列出全部登记）' % ','.join(
+        r.split(':', 1)[1] for r in report['partial_reasons'] if r.startswith('ai_platform_filter')) if any(
+            r.startswith('ai_platform_filter') for r in report['partial_reasons']) else ''), '']
     if report['deferred']:
         for d in report['deferred']:
-            out += ['- %s / %s：%s' % (d['target'], d['name'], states[d['state']]),
-                    '  - 原因：' + str(d['reason']), '  - 解除条件：' + str(d['release_when'])]
+            out += ['- %s / %s：%s' % (d['target'], d['name'], DEFERRED_STATES[d['state']]),
+                    '  - 原因：' + str(d['reason']), '  - 解除条件：' + str(d['release_when']),
+                    '  - 哈希（前 16 位）：登记钉住 %s；当前已装 %s；源仓 HEAD %s' % (
+                        short(d['pinned_tree_sha256']), short(d['current_tree_sha256']) if d['current_tree_sha256'] else '未取得',
+                        short(d['head_tree_sha256']) if d['head_tree_sha256'] else '未取得')]
     else:
         out.append('- 无')
     out.append('')
@@ -572,9 +866,12 @@ def render_text(report: dict) -> str:
                 tag = '待提交发布' if i in t['pending_source_dirty'] else '不一致'
                 more = ''
                 if 'changed' in i:
-                    more = '（源仓独有 %d、已装独有 %d、内容不同 %d：%s）' % (
+                    more = '（源仓独有 %d、已装独有 %d、内容不同 %d：%s；已装哈希 %s）' % (
                         len(i['only_source']), len(i['only_installed']), len(i['changed']),
-                        ', '.join((i['changed'] + i['only_source'] + i['only_installed'])[:5]))
+                        ', '.join((i['changed'] + i['only_source'] + i['only_installed'] + i['incomplete_installed'])[:5]),
+                        short(i.get('installed_tree_sha256')))
+                    if i['unreadable_installed'] or i['unreadable_source']:
+                        more += '（读不到的文件：已装侧 %d 个，源侧 %d 个）' % (len(i['unreadable_installed']), len(i['unreadable_source']))
                 out.append('- %s：%s：%s%s' % (tag, i['name'], i['reason'], more))
             for i in t['dangling']:
                 scope = '声明项，算漂移' if i['declared'] else '非自建，不算漂移'
@@ -588,47 +885,67 @@ def render_text(report: dict) -> str:
             if 'premise' in t:
                 p = t['premise']
                 out.append('- OpenCode 前提（skills.paths 含 Windows Codex 目录）：%s（%s）%s' % (
-                    {'ok': '成立', 'broken': '不成立，算漂移', 'unverified': '未核实'}[p['status']], p['detail'],
+                    {'ok': '成立', 'broken': '不成立，算漂移', 'unverified': '未核实，退出码 2'}[p['status']], p['detail'],
                     ('；paths=' + ', '.join(p['paths'])) if p['paths'] else ''))
             out.append('')
-    verdict = '发现 %d 项真实漂移，退出码 1' % report['drift_total'] if report['drift_total'] else '没有真实漂移，退出码 0'
-    out += ['## 结论', '', verdict + ('（--strict：待提交发布也算）' if report['strict'] else
-                                       '；已知例外、延期发布、非自建项、待提交发布、非声明项悬空链接不计入'), '']
+    if report['exit_code'] == 1:
+        verdict = '发现 %d 项真实漂移，退出码 1' % report['drift_total']
+    elif report['exit_code'] == 2:
+        verdict = '**无法核实，退出码 2**：' + '；'.join(report['unverified']) + '（没有别的漂移，但这些部分没有依据，不能说是干净）'
+    else:
+        verdict = '没有真实漂移，退出码 0'
+    tail = ('（--strict：待提交发布也算）' if report['strict'] else
+            '；已知例外、延期发布、非自建项、待提交发布、非声明项悬空链接不计入')
+    if report['coverage'] == 'partial':
+        tail += '；**本次只是部分核对（%s），0 不代表全部没问题**' % '、'.join(report['partial_reasons'])
+    out += ['## 结论', '', verdict + tail, '']
     return '\n'.join(out)
+
+
+def emit(text: str) -> None:
+    """Print without ever dying on odd file names (lone surrogates become \\udcXX escapes)."""
+    sys.stdout.write(text + '\n')
+    sys.stdout.flush()
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--json', action='store_true', help='print machine-readable JSON instead of the table')
     parser.add_argument('--ai-platform', action='append', choices=AI_PLATFORMS,
-                        help='limit to one AI platform; repeat to select several')
+                        help='limit to one AI platform (partial coverage); repeat to select several')
     parser.add_argument('--no-content', action='store_true',
-                        help='presence-only mode for hosts that cannot read the source repository (no content comparison)')
+                        help='presence-only mode (partial coverage) for hosts that cannot read the source repository')
     parser.add_argument('--strict', action='store_true', help='count skills pending commit/publish as drift too')
     parser.add_argument('--source', default=str(SOURCE), help='source repository (default: this repository)')
     parser.add_argument('--manifest', help='platforms.json to read (default: <source>/platforms.json)')
     parser.add_argument('--windows-home', help='Windows user profile (default: auto-detect under /mnt/c/Users)')
     parser.add_argument('--wsl-home', help='WSL user home (default: this user on WSL; unavailable on Windows)')
     args = parser.parse_args(argv)
-    if hasattr(sys.stdout, 'reconfigure'):
-        sys.stdout.reconfigure(encoding='utf-8')
-    source = Path(args.source)
-    host = detect_platform()
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='backslashreplace')
+
+    def fail(error: str, human: str) -> int:
+        emit(json.dumps({'schema': SCHEMA, 'error': error, 'exit_code': 2}, ensure_ascii=False, indent=2)
+             if args.json else human)
+        return 2
     try:
-        manifest = load_manifest(Path(args.manifest) if args.manifest else source / 'platforms.json')
-    except DeclarationError as exc:
-        message = {'schema': SCHEMA, 'error': str(exc), 'exit_code': 2}
-        print(json.dumps(message, ensure_ascii=False, indent=2) if args.json else '无法对账：声明文件有问题：' + str(exc))
-        return 2
-    if not args.no_content and not safe_is_dir(source):
-        message = {'schema': SCHEMA, 'error': 'source_unreadable:' + str(source), 'exit_code': 2}
-        print(json.dumps(message, ensure_ascii=False, indent=2) if args.json else
-              '无法对账：读不到源仓 %s（只想核对在场情况请加 --no-content）' % source)
-        return 2
-    report = build_report(manifest, source, host, resolve_roots(host, args.wsl_home, args.windows_home),
-                          args.ai_platform, args.strict, compare_content=not args.no_content)
-    print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else render_text(report))
-    return report['exit_code']
+        source = Path(args.source)
+        host = detect_platform()
+        try:
+            manifest = load_manifest(Path(args.manifest) if args.manifest else source / 'platforms.json')
+        except DeclarationError as exc:
+            return fail(str(exc), '无法对账：声明文件有问题：' + str(exc))
+        if not args.no_content and not safe_is_dir(source):
+            return fail('source_unreadable:' + str(source),
+                        '无法对账：读不到源仓 %s（只想核对在场情况请加 --no-content）' % source)
+        report = build_report(manifest, source, host, resolve_roots(host, args.wsl_home, args.windows_home),
+                              args.ai_platform, args.strict, compare_content=not args.no_content)
+        emit(json.dumps(report, ensure_ascii=False, indent=2) if args.json else render_text(report))
+        return report['exit_code']
+    except Exception as exc:      # an unexpected failure must not look like "drift" (exit 1)
+        return fail('internal_error:%s:%s' % (type(exc).__name__, str(exc)[:200]),
+                    '无法对账：程序内部出错（%s: %s），退出码 2；不是漂移结论' % (type(exc).__name__, str(exc)[:200]))
 
 
 if __name__ == '__main__':

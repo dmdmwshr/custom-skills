@@ -15,7 +15,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import reconcile_ai_platforms as rec
 
-CLEAN_GIT = {'commit': 'abc1234', 'dirty': set()}
+# git unavailable: the tool reads the working tree (used by the plain, non-git fixtures)
+CLEAN_GIT = {'commit': None, 'dirty': None, 'available': False}
 FRONT = '---\nname: %s\ndescription: demo\nmetadata:\n  x-custom-skill: true\n  x-source-repo: dmdmwshr/custom-skills\n---\n\n# %s\n'
 
 MANIFEST = {
@@ -29,6 +30,15 @@ MANIFEST = {
     },
 }
 # derived: alpha codex+claude+opencode, beta codex+opencode, gamma claude, delta codex only (store still has it)
+
+
+def commit_source(source: Path, message: str = 'commit') -> None:
+    """Make `source` a git repository (once) and commit everything currently in it."""
+    env = {**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_SYSTEM': '/dev/null'}
+    if not (source / '.git').exists():
+        subprocess.run(['git', '-C', str(source), 'init', '-q', '-b', 'main'], check=True, capture_output=True, env=env)
+    for args in (['add', '-A'], ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', message]):
+        subprocess.run(['git', '-C', str(source), *args], check=True, capture_output=True, env=env)
 
 
 def write_skill(directory: Path, name: str, marker: bool = True, note: str = 'v1'):
@@ -68,6 +78,7 @@ class Fixture(unittest.TestCase):
 
     def report(self, host='wsl', git=CLEAN_GIT, platforms=None, strict=False, wsl='default', win='default'):
         roots = {'wsl': self.wsl if wsl == 'default' else wsl, 'win': self.win if win == 'default' else win}
+        git = None if git == 'real' else git   # 'real': let the tool ask git about self.source
         return rec.build_report(self.manifest, self.source, host, roots, platforms, strict, git)
 
     def target(self, report, name):
@@ -338,23 +349,9 @@ class ExceptionsDirtySource(Fixture):
         self.assertEqual((item['missing'], item['differs']), ([], []))
         self.assertEqual(len(item['known_exceptions']), 2)
 
-    def test_dirty_source_difference_is_pending_not_drift_unless_strict(self):
-        (self.codex / 'beta/references/notes.md').write_text('installed older', encoding='utf-8')
-        git = {'commit': 'abc', 'dirty': {'beta'}}
-        report = self.report(git=git)
-        item = self.target(report, 'codex-windows')
-        self.assertEqual([p['name'] for p in item['pending_source_dirty']], ['beta'])
-        self.assertEqual(item['differs'], [])
-        self.assertEqual(report['exit_code'], 0)
-        self.assertEqual(self.report(git=git, strict=True)['exit_code'], 1)
-
-    def test_same_difference_is_drift_when_the_source_is_clean(self):
-        (self.codex / 'beta/references/notes.md').write_text('installed older', encoding='utf-8')
-        self.assertEqual(self.report()['exit_code'], 1)
-
     def test_unknown_git_state_does_not_hide_differences(self):
         (self.codex / 'beta/references/notes.md').write_text('installed older', encoding='utf-8')
-        report = self.report(git={'commit': None, 'dirty': None})
+        report = self.report(git={'commit': None, 'dirty': None, 'available': False})
         self.assertEqual(report['exit_code'], 1)
         self.assertFalse(report['source']['git_state_known'])
         self.assertIn('未知（git 不可用）', rec.render_text(report))
@@ -376,7 +373,7 @@ class ExceptionsDirtySource(Fixture):
         self.assertRegex(state['commit'], '^[0-9a-f]{7,}$')
 
     def test_not_a_git_repository(self):
-        self.assertEqual(rec.git_state(self.root / 'wsl-home'), {'commit': None, 'dirty': None})
+        self.assertEqual(rec.git_state(self.root / 'wsl-home'), {'commit': None, 'dirty': None, 'available': False})
 
 
 class OpenCodePremise(Fixture):
@@ -397,11 +394,11 @@ class OpenCodePremise(Fixture):
         self.config().write_text('{"model": "x"}', encoding='utf-8')
         self.assertEqual(self.report()['exit_code'], 1)
 
-    def test_unparseable_or_missing_config_is_unverified_not_drift(self):
+    def test_unparseable_or_missing_config_is_unverified_exit_2(self):
         self.config().write_text('{ not json', encoding='utf-8')
         report = self.report()
         self.assertEqual(self.target(report, 'opencode-borrowed')['premise']['status'], 'unverified')
-        self.assertEqual(report['exit_code'], 0)
+        self.assertEqual(report['exit_code'], 2)          # 52 skills without a basis are not "clean"
         self.config().unlink()
         self.assertEqual(self.target(self.report(), 'opencode-borrowed')['premise']['status'], 'unverified')
 
@@ -551,14 +548,18 @@ class RealManifestAndPrerequisites(unittest.TestCase):
 
 def deferral(skill='beta', target='codex-windows', **overrides):
     item = {'target': target, 'skill': skill, 'kind': 'deferred', 'reason': '主人决定：先不发布',
-            'release_when': '某事件发生后一并发布'}
+            'release_when': '某事件发生后一并发布', 'installed_tree_sha256': None}   # None: filled from the live install
     item.update(overrides)
     return item
 
 
 class DeferredReleases(Fixture):
     def defer(self, *items):
-        self.manifest['ai_platform_known_exceptions'] = list(items or [deferral()])
+        items = [dict(i) for i in (items or [deferral()])]
+        for item in items:
+            if item.get('installed_tree_sha256') is None:    # pin what is installed right now
+                item['installed_tree_sha256'] = rec.tree_hash(rec.read_tree(self.codex / item['skill']))
+        self.manifest['ai_platform_known_exceptions'] = items
 
     def stale_beta(self):
         (self.codex / 'beta/references/notes.md').write_text('older installed copy', encoding='utf-8')
@@ -636,12 +637,13 @@ class DeferredReleases(Fixture):
         self.assertEqual(self.state(report)['state'], 'broken_install')
         self.assertEqual(report['exit_code'], 1)
 
-    def test_deferral_wins_over_the_dirty_source_classification(self):
+    def test_a_pinned_deferral_stays_active_when_the_source_is_also_dirty(self):
+        commit_source(self.source)
+        (self.source / 'beta/new.md').write_text('uncommitted', encoding='utf-8')
         self.stale_beta()
         self.defer()
-        report = self.report(git={'commit': 'abc', 'dirty': {'beta'}})
-        item = self.target(report, 'codex-windows')
-        self.assertEqual(item['pending_source_dirty'], [])
+        report = self.report(git='real')
+        self.assertEqual(self.target(report, 'codex-windows')['pending_source_dirty'], [])
         self.assertEqual(self.state(report)['state'], 'active')
         self.assertEqual(report['exit_code'], 0)
 
@@ -687,9 +689,12 @@ class DeferredReleases(Fixture):
                              '--wsl-home', str(self.wsl), '--json'])
         data = json.loads(out.getvalue())
         self.assertEqual(code, 0)
-        self.assertEqual(data['deferred'], [{'target': 'codex-windows', 'name': 'beta', 'reason': '主人决定：先不发布',
-                                             'release_when': '某事件发生后一并发布', 'state': 'active',
-                                             'detail': data['deferred'][0]['detail']}])
+        entry = data['deferred'][0]
+        self.assertEqual({k: entry[k] for k in ('target', 'name', 'reason', 'release_when', 'state')},
+                         {'target': 'codex-windows', 'name': 'beta', 'reason': '主人决定：先不发布',
+                          'release_when': '某事件发生后一并发布', 'state': 'active'})
+        self.assertRegex(entry['pinned_tree_sha256'], '^[0-9a-f]{64}$')
+        self.assertEqual(entry['current_tree_sha256'], entry['pinned_tree_sha256'])
         self.assertEqual((data['deferred_active'], data['deferred_expired']), (1, []))
         (self.codex / 'beta/references/notes.md').write_text('v1', encoding='utf-8')
         out = io.StringIO()
@@ -699,13 +704,19 @@ class DeferredReleases(Fixture):
         self.assertEqual(json.loads(out.getvalue())['deferred_expired'], ['codex-windows/beta'])
 
     def test_registration_mistakes_are_declaration_failures(self):
-        good = deferral()
+        good = deferral(installed_tree_sha256='a' * 64)
         bad = [dict(good, reason=''), dict(good, reason='   '), {k: v for k, v in good.items() if k != 'reason'},
                dict(good, release_when=''), dict(good, release_when='  '), dict(good, release_when=7),
                {k: v for k, v in good.items() if k != 'release_when'},
                dict(good, kind='deferd'), dict(good, kind='Deferred'),
                dict(good, target='codex-windwos'), dict(good, target='nowhere'), {k: v for k, v in good.items() if k != 'target'},
-               dict(good, skill='not-declared'), dict(good, skill=5), 'beta']
+               dict(good, skill='not-declared'), dict(good, skill=5), 'beta',
+               {k: v for k, v in good.items() if k != 'installed_tree_sha256'}, dict(good, installed_tree_sha256=None),
+               dict(good, installed_tree_sha256='abc'), dict(good, installed_tree_sha256='A' * 64),
+               dict(good, installed_tree_sha256=7), dict(good, installed_tree_sha256='a' * 63 + 'g'),
+               dict(good, expires='2026-12-31'), dict(good, deadline='2027-01-01'), dict(good, due_date='x'),
+               dict(good, valid_until='x'), dict(good, ttl=3), dict(good, note='unknown extra key'),
+               dict(deferral(installed_tree_sha256='a' * 64, reason='r'), kind='extra', release_when='x')]
         path = self.root / 'platforms.json'
         for item in bad:
             with self.subTest(item=item):
@@ -716,6 +727,10 @@ class DeferredReleases(Fixture):
         self.manifest['ai_platform_known_exceptions'] = [good]
         path.write_text(json.dumps(self.manifest), encoding='utf-8')
         self.assertEqual(rec.load_manifest(path)['ai_platform_known_exceptions'], [good])
+        self.manifest['ai_platform_known_exceptions'] = [good, dict(good)]    # the same registration twice
+        path.write_text(json.dumps(self.manifest), encoding='utf-8')
+        with self.assertRaisesRegex(rec.DeclarationError, 'duplicate_registration'):
+            rec.load_manifest(path)
 
     def test_registration_mistake_stops_the_run_with_exit_2(self):
         self.manifest['ai_platform_known_exceptions'] = [deferral(release_when='')]
@@ -746,6 +761,9 @@ class RealRegistrations(unittest.TestCase):
         for name in names:
             write_skill(self.source / name, name, note='new')
             write_skill(self.codex / name, name, note='old')
+        for item in self.manifest['ai_platform_known_exceptions']:
+            if item['kind'] == 'deferred':         # re-pin the real registration to this fake install
+                item['installed_tree_sha256'] = rec.tree_hash(rec.read_tree(self.codex / item['skill']))
         self.roots = {'wsl': root / 'wsl', 'win': self.win}
 
     def report(self):

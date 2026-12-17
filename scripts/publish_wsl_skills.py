@@ -12,7 +12,8 @@ import shutil
 import subprocess
 import tempfile
 
-from host_platform import detect_platform, host_paths, require_skill_platform
+from host_platform import (HASH_EXCLUDED_DIRS, HASH_EXCLUDED_SUFFIXES, detect_platform, host_paths,
+                           require_skill_platform)
 
 SOURCE = Path(__file__).resolve().parents[1]
 
@@ -44,7 +45,7 @@ def files(path: Path) -> dict[str, str]:
         raise ValueError('skill_symlink_rejected')
     result = {}
     for entry in sorted(path.rglob('*')):
-        if any(part in {'__pycache__', '.pytest_cache', '.git'} for part in entry.relative_to(path).parts) or entry.suffix in {'.pyc', '.pyo'}:
+        if any(part in HASH_EXCLUDED_DIRS for part in entry.relative_to(path).parts) or entry.suffix in HASH_EXCLUDED_SUFFIXES:
             continue
         if entry.is_symlink():
             raise ValueError('skill_symlink_rejected')
@@ -151,7 +152,7 @@ def main() -> None:
                 raise ValueError('installed_copy_modified_keep_existing')
         with tempfile.TemporaryDirectory(prefix='.wsl-skill-', dir=INSTALL) as temporary:
             staged = Path(temporary) / name
-            shutil.copytree(SOURCE / name, staged, ignore=shutil.ignore_patterns('__pycache__', '.pytest_cache', '*.pyc', '*.pyo', '.git'))
+            shutil.copytree(SOURCE / name, staged, ignore=shutil.ignore_patterns(*sorted(HASH_EXCLUDED_DIRS), *('*' + s for s in sorted(HASH_EXCLUDED_SUFFIXES))))
             if files(staged) != tree:
                 raise ValueError('staged_tree_mismatch')
             backup = run / name

@@ -8,6 +8,11 @@ import platform
 
 HOST_CONFIG = Path('/etc/codex-dev/paths.json')
 
+# What counts as part of a skill's content when trees are hashed. The publisher and the
+# reconciliation tool both import these, so the two cannot drift apart.
+HASH_EXCLUDED_DIRS = frozenset({'__pycache__', '.pytest_cache', '.git'})
+HASH_EXCLUDED_SUFFIXES = frozenset({'.pyc', '.pyo'})
+
 
 def detect_platform(system: str | None = None, release: str | None = None) -> str:
     system = platform.system() if system is None else system

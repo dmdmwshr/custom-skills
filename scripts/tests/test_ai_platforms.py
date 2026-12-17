@@ -191,6 +191,15 @@ class ListingCli(unittest.TestCase):
         data = json.loads(self.run_cli('--ai-platform', 'codex').stdout)
         self.assertIn('playwright-browser-control', data['explicit'])
 
+    def test_derived_and_explicit_lists_are_not_swapped(self):
+        codex = json.loads(self.run_cli('--ai-platform', 'codex').stdout)
+        self.assertEqual(codex['explicit'], ['playwright-browser-control'])
+        self.assertNotIn('playwright-browser-control', codex['derived_from_defaults'])
+        self.assertEqual(sorted(codex['explicit'] + codex['derived_from_defaults']), sorted(codex['skills']))
+        claude = json.loads(self.run_cli('--ai-platform', 'claude').stdout)
+        self.assertEqual(claude['explicit'], [])
+        self.assertEqual(claude['derived_from_defaults'], claude['skills'])
+
     def test_unknown_platform_and_mixed_modes_fail(self):
         self.assertNotEqual(self.run_cli('--ai-platform', 'cursor').returncode, 0)
         self.assertNotEqual(self.run_cli('--ai-platform', 'codex', '--skill', 'github-flow').returncode, 0)

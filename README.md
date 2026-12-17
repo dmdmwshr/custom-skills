@@ -48,7 +48,31 @@ platforms.json 是受管平台清单；scripts/skill_platforms.py 提供只读�
 
 - 缺省推导（顶层 `ai_platform_defaults` 用文字写明，读取方是 `scripts/host_platform.py` 的 `ai_platforms_for(entry)`）：`codex` = `execution_platforms` 含 windows（现存唯一在用的 Codex 在 Windows，WSL 不再装 Codex）；`claude` = `managed_wsl` 为真；`opencode` = 与 `codex` 缺省相同（它借用 Windows Codex 目录，由 opencode 配置的 `skills.paths` 保证，对账工具会核对）；`codebuddy` = 缺省假，暂不是分发目标。
 - 只在与推导不一致时写显式列表，且列表就是完整答案、不是追加；例如 `playwright-browser-control` 写 `["codex"]`，对应 `sync-claude-skills.sh` 不把它链接给 Claude（该脚本的 EXCLUDE 暂未改为读本清单）。显式值写错（非列表、未知平台、重复）会被拒绝。受管发布范围仍只由 `managed_wsl_order` 决定，不受 `ai_platforms` 影响。
-- `ai_platform_known_exceptions` 记录已知例外（目录键、技能名、`extra`/`missing`/`differs`、理由）；对账时照列但不算漂移。当前是 Windows Codex 里多装的 `linux-computer-control`、`research-data-ops`。
-- **延期发布**（`kind: "deferred"`）：主人已决定某本在某个目录里暂不更新时，在 `ai_platform_known_exceptions` 里写一条 `{"target": 目录键, "skill": 手册名, "kind": "deferred", "reason": 为什么延期、谁定的, "release_when": 解除条件}`。`release_when` 写成事件（例如“12 月通报做完后，经主人同意，随 xf- 开头的消防类手册一并发布到 Windows”），**不写到期日**。它只容许“内容与源仓不一致”；缺装、多装、没有 SKILL.md 照常算漂移，只对写明的那个目录生效。对账每次都在“延期发布”一节列出全部登记及其 reason、release_when（`--json` 的 `deferred` 数组带 `state`：`active` 仍落后、`expired` 已与源仓一致、`unchecked` 本次没能比对、`not_installed`、`broken_install`、`not_expected`）。看到 `expired`（“这条延期登记已过期，可以删除”）或发布完成后，人工删掉那条登记；工具不自动删。登记缺 `reason`/`release_when`、kind 写错、目标目录键不存在、手册未声明，都按声明损坏处理，退出码 2。当前登记：Windows Codex 的 `xfrhtx-cli`、`xf-report-filler`（12 月通报期间消防业务手册不动）。
+- **受管发布库的应装集合取 `managed_wsl_order`，不取 claude 标志**：发布库是发布器的产物，装的是全部受管手册；`~/.claude/skills` 才按 claude 标志决定哪些链接给 Claude Code。所以 `playwright-browser-control`（claude 标志为假）在发布库里是正常在场，不算多装。`managed_wsl_order` 里写了 `skills` 中没有的名字，按声明损坏处理（退出码 2）。
+- `ai_platform_known_exceptions` 记录已知例外（目录键、技能名、`extra`/`missing`/`differs`、理由）；对账时照列但不算漂移。当前是 Windows Codex 里多装的 `linux-computer-control`、`research-data-ops`。条目只允许 `target`、`skill`、`kind`、`reason`（延期另有 `release_when`、`installed_tree_sha256`）；出现 `expires`、`deadline`、`due`、`until` 一类到期日键或任何未知键，同一（目录, 手册, kind）重复登记，都按声明损坏处理（退出码 2）。
+
+#### 对账的比对口径
+
+- **应装版本 = 源仓 HEAD 已提交的、被 git 跟踪的文件**，不是工作树里的任何东西（通过 `git ls-tree` + `git cat-file --batch` 在内存读取，不落盘）。已装目录整树哈希等于 HEAD 版本 → 一致；不等于 → **真实漂移，不论源仓脏不脏**（源仓该手册同时有未提交改动时，详情里补一句提示，不改判定）。被 `.gitignore` 忽略的文件（如 `.venv`）、未跟踪文件不在 HEAD 里，不参与比对。
+- “待提交发布”是信息行（`--strict` 才算漂移）：①已装 == HEAD，但源仓工作树该手册有未提交改动（此时它仍计入“一致”）；②新手册：目录在源仓里存在，但 HEAD 里没有任何被跟踪的文件，不要求已装。
+- git 不可用（源仓不是 git 仓的顶层、没有提交或 `git` 起不来）时退回读工作树，报告写明“git 状态未知”，差异照真实漂移算。
+- 工具只读：每次 git 调用都带 `--no-optional-locks` 并设 `GIT_OPTIONAL_LOCKS=0`，不会创建、也不会碰 `.git/index.lock`；别的会话正持有锁时照常工作。
+- **整树哈希排除什么**：目录 `__pycache__`、`.pytest_cache`、`.git`，文件后缀 `.pyc`、`.pyo`——常量在 `scripts/host_platform.py`，发布器与对账工具共用，所以与发布器一致。`node_modules`、`.ruff_cache`、`.mypy_cache` 等**不排除**，已装目录里多出这些会报不一致。跟随符号链接；成环、超过文件数或深度上限（10 万文件、40 层）、读不到的文件、特殊文件（管道等）算“无法完整读取”，按漂移处理，且读不到的文件在两侧都读不到也不算相同。哈希公式：对排序后的 `相对路径<TAB>文件sha256` 各行用换行连接再取 sha256。
+- 已知局限（不处理，只记录）：①自建出处标记识别偏窄——已装的旧拷贝若 SKILL.md 没有 `metadata.x-custom-skill: true`，会被归入“非自建”，不触发多装；②哈希不看文件权限位，也不看空目录。
+
+#### 延期发布
+
+主人已决定某本在某个目录里暂不更新时，在 `ai_platform_known_exceptions` 里写一条 `{"target": 目录键, "skill": 手册名, "kind": "deferred", "reason": 为什么延期、谁定的, "release_when": 解除条件, "installed_tree_sha256": 登记时已装目录的完整树哈希}`。
+
+- `release_when` 写成事件（例如“12 月通报做完后，经主人同意，随 xf- 开头的消防类手册一并发布到 Windows”），**不设到期日**，不按日期追问；带到期日键的登记会被拒绝。
+- 哈希钉住：取当前已装哈希的办法是跑一次对账看“延期发布”一节（前 16 位）或 `--json` 里 `deferred[].current_tree_sha256`（完整值）。规则：已装哈希 == 登记的哈希 → 延期生效、不算漂移；已装哈希 == HEAD 版本 → “这条延期登记已过期，可以删除”（不算漂移）；**两者都不等 → 真实漂移**（“延期登记之后已装目录又变了”）。缺这个字段、格式不是 64 位小写十六进制，按声明损坏处理。
+- 只容许“内容与源仓不一致”这一种：缺装、多装、没有 SKILL.md 照常算漂移；只对写明的那个目录和手册生效。
+- 对账每次都在“延期发布”一节列出全部登记、原因、解除条件和三个哈希；`--ai-platform` 过滤时仍列出全部登记并注明“已按平台过滤显示”。`--json` 的 `deferred[].state`：`active` 仍是钉住的落后版本、`expired` 已与 HEAD 一致、`changed_since_pin`、`unchecked`、`not_installed`、`broken_install`、`not_expected`、`filtered_out`。
+- 发布完成或看到 `expired` 后，**人工删掉那条登记**；工具不自动删。当前登记：Windows Codex 的 `xfrhtx-cli`、`xf-report-filler`（12 月通报期间消防业务手册不动）。
+
+#### 命令与退出码
+
 - 只读列表：`python3 -B scripts/skill_platforms.py --ai-platform claude` 列出该平台应装的手册（并分出缺省推导与显式声明）。
-- 只读对账：`python3 -B scripts/reconcile_ai_platforms.py [--json] [--ai-platform 名] [--strict]`。对每个 AI 平台的每个安装目录报：声明应装没装、装了没声明（只算 frontmatter 带 `metadata.x-custom-skill` 的自建项，非自建单列）、内容不一致（整目录树 sha256，以源仓工作树为准）、悬空链接、已知例外。源仓对应技能有未提交改动时，差异记为“待提交发布”，不算漂移（`--strict` 才算）。退出码 0 无真实漂移，1 有漂移（含应有目录不存在），2 无法对账（声明文件损坏、读不到源仓）。WSL 经 `/mnt/c` 读 Windows 目录；Windows 本机运行时读不到 WSL 目录会跳过，源仓不可达时加 `--no-content` 只核对在场与悬空、不比对内容；`--windows-home`、`--wsl-home`、`--manifest`、`--source` 可显式指定位置。工具不写任何目录，也不发布、不安装。
+- 只读对账：`python3 -I -B scripts/reconcile_ai_platforms.py [--json] [--ai-platform 名] [--strict] [--no-content]`；`--windows-home`、`--wsl-home`、`--manifest`、`--source` 可显式指定位置。对每个 AI 平台的每个安装目录报：声明应装没装、装了没声明（只算 frontmatter 带 `metadata.x-custom-skill` 的自建项，非自建单列）、内容不一致、悬空链接、延期发布、已知例外。工具不写任何目录，也不发布、不安装。
+- **退出码**：`0` 没有真实漂移；`1` 有真实漂移（缺装、多装、内容不一致、声明项的悬空或无法读取、应有目录不存在或读不了、OpenCode 前提不成立、**声明自检不过**——例如 claude 写在没有 `managed_wsl` 的条目上）；`2` 无法给出可信结论（`platforms.json` 损坏或**登记格式写错**——含延期登记缺字段、kind 写错、到期日键、未知键；读不到源仓；OpenCode 的前提读不到配置而“未核实”且没有别的漂移；程序内部出错）。“声明自检不过”是声明内容和现实规则矛盾，算漂移 1；“登记格式写错”是文件本身不合格式，算无法对账 2。同时有漂移和未核实时报 1。
+- **部分核对**：`--no-content`、Windows 本机运行（WSL 目录被跳过）、`--ai-platform` 过滤三种情况下，文本第一屏和 JSON 都标出（`coverage` 为 `partial`，`partial_reasons` 列原因），退出码规则不变，所以只看退出码的每周任务不要带这三个选项；默认的 `complete` 才是全量。WSL 经 `/mnt/c` 读 Windows 目录；Windows 没有源仓副本时只能 `--no-content`。
