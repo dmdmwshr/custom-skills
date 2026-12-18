@@ -5,7 +5,7 @@ metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
   x-bot-skill: dispatch
-  x-version: 2026-12-18.1
+  x-version: 2026-12-18.2
 ---
 
 # 额度核对与接力
@@ -30,7 +30,7 @@ metadata:
 - **免费托管号**只用于**紧急接手的短暂调度**（只做紧急的模型切换和类似调度）和**临时测试**；不做常规业务和定时任务（原因是额度少、模型不全，不是资料敏感：资料读取不设限，主人 2026-12-18）。模型目录与 bot 配置的不同（12-16 实测只有 luna 系，没有 gpt-6.2-sol、gpt-6.3-astra），不是同能力备份，不并入主池额度。占用前在事项 70 记目的和预计时长，用完立即选回系统默认并回读，再记结束。
 - **选账号的命令要用 Windows 侧程序**：`powershell.exe -NoProfile -Command "& 'D:\Program_Files\Orca\resources\bin\orca.exe' account select --agent codex --account system --json"`。WSL 里的 `orca account select` 只改 WSL 运行时，不改 Windows 主机。回读用 `collab_gpt_accounts.py`（`active: system`、无 `GPT_ACTIVE_NOT_MAIN`）。`select` 的输出会列出邮箱，别贴进记录。
 - **主账号恢复后自动选回，不再问**：预检出 `GPT_MAIN_RECOVERED_NOT_SELECTED` 时直接选回并回读，在事项 70 记一条（时间、剩余、下次刷新）；同时问一次“主线换不换回 GPT”（事项 69），这不属于自动选回。
-- **花钱类**：积分和重置券紧急时可以用，**用之前先问主人**；不自动用。GPT 周额度满仍按“不可派”，不因“积分已开”判可用。预检盯主账号积分余额，减少 1 积分以上出 `GPT_CREDITS_DROPPED`：先查事项 70 有无主人当次授权，没有就设 Needs you，建议暂停落在主账号上的非紧急 Codex 定时（暂停须主人授权）。
+- **花钱类**：积分和重置券紧急时可以用，**用之前先问主人**；不自动用。**GPT 周额度用尽期间，独立验收机器人、环境运维收信这类 Codex 机器人会话每回合也花积分，不算“调度类”放行**：独验改派没参与实施的 Claude 工作代理（见 verify-and-rework 技能第 2 步），运维类事项先看能不能交 Claude 工作代理，非紧急的登记到恢复后再办（主人 2026-12-17 积分放行范围只含调度类与只读定时回合）。GPT 周额度满仍按“不可派”，不因“积分已开”判可用。预检盯主账号积分余额，减少 1 积分以上出 `GPT_CREDITS_DROPPED`：先查事项 70 有无主人当次授权，没有就设 Needs you，建议暂停落在主账号上的非紧急 Codex 定时（暂停须主人授权）。
 - **全断**（`GPT_ALL_EXHAUSTED`）：GPT 系 bot 停摆，业务走 Claude（读数有效时），Claude 也不可用才记断点交额度值守。读数缺项、过期、报错一律是未知，不当用尽也不当可用。两边都不可用且确需紧急接手调度时，可临时用免费托管号做短暂调度，规则同上。
 - **不做**：开或关自动切换、新增或删除账号、读凭据——都要主人明确授权（自动切换开关只能在界面里改）。
 
