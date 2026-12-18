@@ -25,6 +25,7 @@ metadata:
 | --- | --- |
 | Windows 文件 | 经 `/mnt/c`、`/mnt/d` 读写；先核对实体、链接、原编码和换行，再备份本次精确文件 |
 | 挂载盘 Git | 每次加 `git -c safe.directory='*' -C '/mnt/d/ws/目标项目' ...`；只对已核实的目标使用，不写全局通配信任 |
+| WSL 里看 Windows 仓库的状态 | WSL 的 git 没有 Windows 的 `core.autocrlf=true`，默认视图会多出大批假“已修改”（2026-12-18 实测 03-05：WSL 默认 67 项、Windows 视图 21 项，噪声是暂时的，谁最后刷新索引谁说了算）。读状态、diff、盘点、提交一律加 `-c core.autocrlf=true --no-optional-locks`，并与 `/mnt/c/Program Files/Git/cmd/git.exe -C D:/ws/目标项目` 对一次数；不凭 WSL 默认视图 `git add -A`、回滚或汇报“有多少改动” |
 | drvfs 写入 | 不依赖 `chmod`/`fchmod` 或写入器的权限复制；对本次目标原地写入并回读，不套用含 chmod 的原子替换助手 |
 | 换行 | 仓库常有 CRLF，按原文件和 `.gitattributes` 保持；避免整仓换行变化 |
 | 中文脚本 | 默认 UTF-8；优先 `pwsh`。Windows PowerShell 5.1 可能误读无 BOM 中文脚本；确需 5.1 时单独核对其编码兼容性，不整仓加 BOM |
