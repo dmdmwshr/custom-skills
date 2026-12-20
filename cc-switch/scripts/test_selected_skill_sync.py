@@ -98,8 +98,12 @@ def main():
         assert missing_root.returncode != 0  # -SourceRoot 必填，不会默认落到旧检出
         # content_hash：未核验结构（user_version=0）保持旧行为（上面已断言保留）；核验结构 21 与 22 都按上游算法写入
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from cc_switch_control import dir_hash
-        for schema in (21, 22):
+        from cc_switch_control import dir_hash, pe_version, DESKTOP_EXE
+        schemas = [21, 22]
+        if pe_version(DESKTOP_EXE) == "4.0.49":
+            schemas.append(31)
+        for schema in schemas:
+            print("isolated schema", schema, flush=True)
             with closing(sqlite3.connect(database)) as db, db:
                 db.execute(f"PRAGMA user_version={schema}")
                 db.execute("UPDATE skills SET content_hash='preserved-hash' WHERE name IN ('fixture-one','fixture-new')")

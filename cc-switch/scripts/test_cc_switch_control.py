@@ -38,7 +38,7 @@ class Fixture(unittest.TestCase):
         self.codex = self.dir / "client-codex" / "skills"; self.codex.mkdir(parents=True)
         self.gemini = self.dir / "client-gemini" / "skills"; self.gemini.mkdir(parents=True)
         self.db = sqlite3.connect(self.dir / "cc-switch.db")
-        self.db.execute(f"create table skills({COLUMNS})")
+        self.db.execute(f"create table skills({COLUMNS.replace('content_hash', 'content_hash TEXT')})")
         self.db.execute("create table skill_repos(owner,name,branch,enabled)")
         self.db.execute("PRAGMA user_version=22")
         # 第三方两个（含一个全关的“前门后端”）、自建一个、同名目录两条（歧义）
@@ -78,6 +78,182 @@ class Fixture(unittest.TestCase):
         db = sqlite3.connect(self.dir / "cc-switch.db"); db.row_factory = sqlite3.Row
         r = db.execute("select * from skills where directory=? and id like ?", (directory, sid or "%")).fetchone(); db.close()
         return dict(r)
+
+
+class Register31(Fixture):
+    def setUp(self):
+        super().setUp()
+        from unittest.mock import patch
+        self.ver = patch.object(ctl, "pe_version", return_value="4.0.49").start()
+        self.emit = patch.object(ctl, "emit").start()
+        self.addCleanup(patch.stopall)
+        self.db.executescript("""
+            pragma user_version=31;
+            alter table skills add column repo_host text;
+            alter table skill_repos add column host text;
+            insert into skill_repos values('dmdmwshr','custom-skills','main',1,'github.com');
+            update skills set content_hash='stale' where directory='mine';
+        """)
+        self.files = self.skills / "mine"
+        (self.files / "cache.pyc").write_bytes(b"ignore")
+        self.expected = ctl.dir_hash(self.files, skip_bytecode=True)
+        self.args = ctl.build_parser().parse_args([
+            "--config-dir", str(self.dir), "--client-dir", "codex=" + str(self.codex),
+            "register-custom-hash", "--skill", "mine", "--expected", self.expected])
+        self.env = ctl.Env(self.args)
+        self.assertTrue(self.env.isolated)
+        self.register()
+        self.args.apply_plan = self.emit.call_args.args[0]["plan"]
+
+    def register(self):
+        return ctl.cmd_register_custom_hash(self.env, self.args)
+
+    def test_one_row_verify_and_no_cli(self):
+        before = ctl.skill_rows(self.connection())
+        self.assertEqual(self.register(), 0)
+        after = ctl.skill_rows(self.connection())
+        self.assertEqual(after, [dict(r, content_hash=self.expected) if r["directory"] == "mine"
+                                 else r for r in before])
+        self.args.skills, self.args.all_details = "mine", True
+        self.assertEqual(ctl.cmd_verify(self.env, self.args), 0)
+        self.assertEqual(self.register(), 0)
+        self.assertFalse(self.emit.call_args.args[0]["changed"])
+        self.assertFalse(self.log())
+
+    def connection(self):
+        self.db.row_factory = sqlite3.Row
+        return self.db
+
+    def test_unknown_and_wrong_tree(self):
+        for v in [None, "4.0.48", "4.0.50"]:
+            self.ver.return_value = v
+            with self.assertRaises(ctl.Gate):
+                self.register()
+        self.ver.return_value = "4.0.49"
+        for version in [22, 30, 32]:
+            self.db.execute(f"pragma user_version={version}")
+            with self.assertRaises(ctl.Gate):
+                self.register()
+        self.db.execute("pragma user_version=31")
+        (self.files / "new.txt").write_bytes(b"changed")
+        with self.assertRaises(ctl.Gate):
+            self.register()
+        self.assertEqual(self.row("mine")["content_hash"], "stale")
+
+    def test_same_content_other_root_rejected(self):
+        import shutil
+        other = self.dir / "second"
+        other.mkdir()
+        for sub in ("skills", "client-codex"):
+            shutil.copytree(self.dir / sub, other / sub)
+        shutil.copyfile(self.env.db, other / "cc-switch.db")
+        args = ctl.build_parser().parse_args([
+            "--config-dir", str(other), "--client-dir", "codex=" + str(other / "client-codex/skills"),
+            "register-custom-hash", "--skill", "mine", "--expected", self.expected,
+            "--apply-plan", self.args.apply_plan])
+        env = ctl.Env(args)
+        before = env.db.read_bytes()
+        with self.assertRaisesRegex(ctl.Gate, "重新核对"):
+            ctl.cmd_register_custom_hash(env, args)
+        self.assertEqual(env.db.read_bytes(), before)
+        self.assertEqual(self.row("mine")["content_hash"], "stale")
+
+    def test_same_path_replacement_before_apply_and_after_precheck(self):
+        from unittest.mock import patch
+        import shutil
+        self.db.close()
+        path = self.env.db
+        old = self.dir / "original.db"
+        original = ctl.backup_db
+
+        def swap():
+            path.rename(old)
+            shutil.copyfile(old, path)
+
+        def during_backup(*args):
+            original(*args)
+            swap()
+
+        for early in (True, False):
+            with self.subTest(early=early):
+                before = path.read_bytes()
+                if early:
+                    swap()
+                with patch.object(ctl, "backup_db", during_backup), self.assertRaisesRegex(
+                        ctl.Gate, "重新核对" if early else "锁内"):
+                    self.register()
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(old.read_bytes(), before)
+                path.rename(self.dir / f"replacement-{early}.db")
+                old.rename(path)
+        self.assertEqual(self.register(), 0)
+        self.assertEqual(self.row("mine")["content_hash"], self.expected)
+
+    def test_unknown_file_identity_refuses(self):
+        from unittest.mock import patch
+        original = Path.stat
+        def missing_id(path, *args, **kwargs):
+            st = original(path, *args, **kwargs)
+            if path == self.env.db:
+                return os.stat_result((st.st_mode, 0, *st[2:]))
+            return st
+        with patch.object(Path, "stat", missing_id), self.assertRaises(ctl.Gate):
+            self.register()
+        self.assertEqual(self.row("mine")["content_hash"], "stale")
+
+    def test_context_drift_after_update_rolls_back(self):
+        from unittest.mock import patch
+        original = ctl.registration_state
+
+        def changed(*args):
+            result = original(*args)
+            if result[0]["content_hash"] == self.expected:
+                (self.dir / "settings.json").write_text("{}", encoding="utf8")
+            return result
+
+        with patch.object(ctl, "registration_state", changed), self.assertRaises(ctl.Gate):
+            self.register()
+        self.assertEqual(self.row("mine")["content_hash"], "stale")
+
+    def test_schema_drift_same_version_refuses(self):
+        self.db.execute("alter table skill_repos add column extra text")
+        self.db.commit()
+        with self.assertRaisesRegex(ctl.Gate, "重新核对"):
+            self.register()
+        self.assertEqual(self.row("mine")["content_hash"], "stale")
+
+    def test_change_after_precheck(self):
+        from unittest.mock import patch
+        original = ctl.backup_db
+        def concurrent(*args):
+            original(*args)
+            self.db.execute("update skills set enabled_codex=0 where directory='mine'")
+            self.db.commit()
+        with patch.object(ctl, "backup_db", concurrent), self.assertRaisesRegex(ctl.Gate, "锁内"):
+            self.register()
+        self.assertEqual(self.row("mine")["enabled_codex"], 0)
+        self.assertEqual(self.row("mine")["content_hash"], "stale")
+
+    def test_failure_after_update_rolls_back(self):
+        from unittest.mock import patch
+        original = ctl.registration_state
+        def fail(*args):
+            result = original(*args)
+            if result[0]["content_hash"] == self.expected:
+                raise OSError("failure after update")
+            return result
+        with patch.object(ctl, "registration_state", fail), self.assertRaises(OSError):
+            self.register()
+        self.assertEqual(self.row("mine")["content_hash"], "stale")
+
+    def test_busy_db(self):
+        self.db.execute("begin immediate")
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                self.register()
+        finally:
+            self.db.rollback()
+        self.assertEqual(self.row("mine")["content_hash"], "stale")
 
 
 class HashTests(unittest.TestCase):

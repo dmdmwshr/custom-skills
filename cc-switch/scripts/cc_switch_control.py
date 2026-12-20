@@ -125,7 +125,7 @@ def inside(child: Path, parent: Path) -> bool:
         return False
 
 
-def dir_hash(root: Path) -> str:
+def dir_hash(root: Path, *, skip_bytecode=False) -> str:
     """CC Switch 上游 compute_dir_hash：递归所有非点开头文件/目录，按路径组件字节序排序，
     逐文件 feed 相对路径(/)+NUL+原始字节+NUL。已与本机 50 个自建安装副本的库内摘要逐项核对。
     树里有重解析点时拒绝（ReparseError），不跟随链接。"""
@@ -139,8 +139,9 @@ def dir_hash(root: Path) -> str:
             if entry.name.startswith("."):
                 continue
             if entry.is_dir(follow_symlinks=False):
-                walk(Path(entry.path))
-            else:
+                if not skip_bytecode or entry.name != "__pycache__":
+                    walk(Path(entry.path))
+            elif not skip_bytecode or not entry.name.endswith(".pyc"):
                 files.append(Path(entry.path))
 
     walk(Path(root))
@@ -153,12 +154,12 @@ def dir_hash(root: Path) -> str:
     return digest.hexdigest()
 
 
-def safe_hash(folder: Path):
+def safe_hash(folder: Path, *, skip_bytecode=False):
     """(摘要或 None, 问题或 None)。问题：missing / reparse_point。"""
     if not os.path.lexists(folder):
         return None, "missing"
     try:
-        return (dir_hash(folder) if Path(folder).is_dir() else None), (None if Path(folder).is_dir() else "missing")
+        return (dir_hash(folder, skip_bytecode=skip_bytecode) if Path(folder).is_dir() else None), (None if Path(folder).is_dir() else "missing")
     except ReparseError as exc:
         return None, "reparse_point:" + ",".join(exc.paths[:3])
 
@@ -190,6 +191,8 @@ def enabled_map(row: dict) -> dict:
 
 # ---------------------------------------------------------------- 环境探测
 class Env:
+    skip_bytecode = False
+
     def __init__(self, args):
         live_home = default_home()
         self.config_dir = Path(args.config_dir) if args.config_dir else live_home / ".cc-switch"
@@ -382,6 +385,8 @@ def assess(env: Env) -> dict:
     elif cli_schema != db["user_version"]:
         verdict = "needs_coordinated_upgrade"
         reasons.append(f"CLI {cli_ver} 使用结构 {cli_schema}，当前库为 {db['user_version']}：CLI 会迁移或拒绝，不绕过；需先协调升级 Desktop 与 CLI")
+    elif desktop_ver == "4.0.49" and db["user_version"] != 31:
+        verdict = "needs_coordinated_upgrade"; reasons.append("Desktop 4.0.49 仅核准结构 31")
     elif desktop_ver and desktop_schema is None and not env.isolated:
         verdict = "desktop_version_unknown"; reasons.append(f"Desktop {desktop_ver} 不在已核验版本表")
     elif desktop_schema is not None and desktop_schema < db["user_version"]:
@@ -404,6 +409,7 @@ def require_ready(env: Env, write: bool) -> dict:
 # ---------------------------------------------------------------- 命令
 def cmd_doctor(env: Env, args) -> int:
     report = assess(env)
+    env.skip_bytecode = report["desktop"]["version"] == "4.0.49" and report["db"].get("user_version") == 31
     rows = []
     if env.db.is_file() and "skills" in report["db"].get("tables", []):
         conn = connect_ro(env.db)
@@ -413,7 +419,7 @@ def cmd_doctor(env: Env, args) -> int:
     status = {"match": 0, "mismatch": 0, "missing_dir": 0, "no_db_hash": 0}
     mismatched = []
     for row in custom:
-        digest, problem = safe_hash(env.ssot / row["directory"])
+        digest, problem = safe_hash(env.ssot / row["directory"], skip_bytecode=env.skip_bytecode)
         if problem == "missing":
             status["missing_dir"] += 1
         elif problem:
@@ -436,7 +442,7 @@ def cmd_doctor(env: Env, args) -> int:
 
 def cmd_hash(env: Env, args) -> int:
     try:
-        emit({"path": args.path, "sha256": dir_hash(Path(args.path))})
+        emit({"path": args.path, "sha256": dir_hash(Path(args.path), skip_bytecode=args.desktop_4049)})
     except ReparseError as exc:
         emit({"path": args.path, "error": "reparse_point", "paths": exc.paths[:20]})
         return EXIT_FAIL
@@ -500,7 +506,7 @@ def tree_problems(env: Env, row: dict) -> tuple[str | None, list[str]]:
     if is_reparse(env.ssot):
         return None, ["ssot_root_reparse_point"]
     folder = env.ssot / directory
-    digest, problem = safe_hash(folder)
+    digest, problem = safe_hash(folder, skip_bytecode=env.skip_bytecode)
     problems = []
     if problem == "missing":
         problems.append("installed_copy_missing")
@@ -644,7 +650,7 @@ def client_check(env: Env, row: dict, folder_hash: str | None) -> dict:
             out[client] = "missing"
         else:
             try:
-                out[client] = "ok" if folder_hash and dir_hash(target) == folder_hash else "hash_mismatch"
+                out[client] = "ok" if folder_hash and dir_hash(target, skip_bytecode=env.skip_bytecode) == folder_hash else "hash_mismatch"
             except ReparseError:
                 out[client] = "reparse_point"
     return out
@@ -654,8 +660,133 @@ def clients_ok(clients: dict) -> bool:
     return all(v == "ok" for v in clients.values())
 
 
+def desktop31(conn):
+    # 只信本机标准安装的文件版本，不用 CLI、测试参数或版本号范围推断。
+    return (conn.execute("pragma user_version").fetchone()[0] == 31
+            and pe_version(host_path(DESKTOP_EXE)) == "4.0.49"
+            and load_compat()["desktop"].get("4.0.49") == 31
+            and any(r[1] == "content_hash" and r[2].upper() == "TEXT"
+                    for r in conn.execute("pragma table_info(skills)")))
+
+
+def registration_context(env, conn):
+    """预演与事务用相同的规范路径和文件身份。行内容相同不能证明是同一个库。"""
+    import stat
+
+    def identity(path, directory=False):
+        if is_reparse(path):
+            raise Gate("unsafe_path", "登记路径不能是重解析点")
+        resolved = path.resolve(strict=True)
+        st = resolved.stat()
+        kind = stat.S_ISDIR if directory else stat.S_ISREG
+        if not kind(st.st_mode) or not st.st_dev or not st.st_ino:
+            raise Gate("unknown_identity", "无法确认文件类型或卷和文件标识")
+        return (os.path.normcase(str(resolved)), st.st_dev, st.st_ino,
+                getattr(st, "st_birthtime_ns", None))
+
+    try:
+        if not desktop31(conn):
+            raise Gate("unsupported_pair", "单项登记仅适用 Desktop 4.0.49 和结构 31")
+        root = identity(env.config_dir, True)
+        db = identity(env.db)
+        main = [r[2] for r in conn.execute("pragma database_list") if r[1] == "main"]
+        if (len(main) != 1 or not main[0] or identity(Path(main[0])) != db
+                or identity(env.config_dir / "cc-switch.db") != db):
+            raise Gate("database_mismatch", "当前连接与配置目录中的数据库不一致")
+        schema = list(map(tuple, conn.execute(
+            "select name,sql from sqlite_master where type='table' "
+            "and name in ('skills','skill_repos') order by name")))
+        settings = env.config_dir / "settings.json"
+        try:
+            data = settings.read_bytes()
+            if json.loads(data.decode("utf-8-sig")) != env.settings:
+                raise Gate("changed_settings", "配置在加载后发生变化")
+            settings_hash = hashlib.sha256(data).hexdigest()
+        except FileNotFoundError:
+            if os.path.lexists(settings) or env.settings:
+                raise
+            settings_hash = None
+        return {"context": "register-custom-hash/v2", "root": root, "main": db,
+                "ssot": identity(env.ssot, True), "isolated": env.isolated,
+                "desktop": "4.0.49", "schema": 31, "tables": schema,
+                "algorithm": "sha256/path-nul-content-nul/skip-bytecode",
+                "settings": settings_hash,
+                "clients": {k: os.path.normcase(str(v.resolve())) for k, v in env.client_dirs.items()}}
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        raise Gate("unknown_identity", "无法核实登记上下文") from exc
+
+
+def registration_plan(context, row, digest):
+    return hashlib.sha256(json.dumps([context, row, digest], sort_keys=True).encode()).hexdigest()
+
+
+def registration_state(env, conn, name, expected):
+    context = registration_context(env, conn)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
+        raise Gate("bad_name", "必须指定一个自建技能")
+    rows = [r for r in skill_rows(conn) if r["directory"].casefold() == name.casefold()]
+    repo = conn.execute("select branch,enabled,host from skill_repos where owner=? and name=?",
+                        (CUSTOM_OWNER, CUSTOM_REPO)).fetchone()
+    if (not repo or tuple(repo) != ("main", 1, "github.com") or len(rows) != 1
+            or tuple(rows[0][k] for k in ("id", "directory", "repo_owner", "repo_name", "repo_branch"))
+            != (f"{CUSTOM_OWNER}/{CUSTOM_REPO}:{name}", name, CUSTOM_OWNER, CUSTOM_REPO, "main")
+            or rows[0]["repo_host"] not in (None, "github.com")
+            or conn.execute("select 1 from sqlite_master where type='trigger' and tbl_name='skills'").fetchone()):
+        raise Gate("identity_mismatch", "自建登记不唯一、来源不符或存在额外触发器")
+    row = rows[0]
+    env.skip_bytecode = True
+    digest, problems = tree_problems(env, row)
+    if (not digest or problems or digest != expected or not (env.ssot / name / "SKILL.md").is_file()
+            or not clients_ok(client_check(env, row, digest))):
+        raise Gate("tree_mismatch", "发布树、安装副本或客户端未对齐")
+    if registration_context(env, conn) != context:
+        raise Gate("changed_context", "核对期间登记上下文发生变化")
+    plan = registration_plan(context, row, digest)
+    return row, digest, plan
+
+
+def cmd_register_custom_hash(env, args):
+    from contextlib import closing
+    if args.apply_plan is not None and os.name != "nt" and not env.isolated:
+        raise Gate("windows_required", "正式登记仅在 Windows 原生执行")
+    if is_reparse(env.config_dir) or is_reparse(env.db) or is_reparse(env.backup_root):
+        raise Gate("unsafe_path", "拒绝重解析点")
+    with closing(connect_ro(env.db)) as conn:
+        row, digest, plan = registration_state(env, conn, args.skill, args.expected)
+    if args.apply_plan is None or row["content_hash"] == digest:
+        emit({"skill": args.skill, "plan": plan, "current": row["content_hash"], "computed": digest,
+              "changed": False})
+        return 0
+    if plan != args.apply_plan:
+        raise Gate("stale_plan", "登记已变化，重新核对")
+    if not env.isolated and desktop_running() is not False and not env.allow_desktop_running:
+        raise Gate("desktop_running", "桌面在运行或状态不明，不写库")
+    if not same_path(env.backup_root, env.config_dir / "skill-backups"):
+        raise Gate("unsafe_backup", "仅使用受管恢复目录")
+    backup = env.backup_root / (now_stamp() + "-hash-" + args.skill)
+    backup.mkdir(parents=True, exist_ok=False)
+    backup_db(env.db, backup / "cc-switch.db")
+    with closing(sqlite3.connect(env.db.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)) as conn:
+        conn.row_factory = sqlite3.Row
+        with conn:
+            conn.execute("begin immediate")
+            if registration_state(env, conn, args.skill, args.expected)[2] != plan:
+                raise Gate("concurrent_change", "锁内回读与预演不一致")
+            n = conn.execute("update skills set content_hash=? where id=? and content_hash is ?",
+                             (digest, row["id"], row["content_hash"])).rowcount
+            after, _, after_plan = registration_state(env, conn, args.skill, args.expected)
+            context = registration_context(env, conn)
+            if (n != 1 or after != dict(row, content_hash=digest)
+                    or registration_plan(context, row, digest) != plan
+                    or registration_plan(context, after, digest) != after_plan):
+                raise Gate("write_mismatch", "登记回读不符，回滚本事务")
+    emit({"skill": args.skill, "changed": True, "computed": digest, "backup": str(backup)})
+    return 0
+
+
 def cmd_verify(env: Env, args) -> int:
     conn = connect_ro(env.db)
+    env.skip_bytecode = desktop31(conn)
     rows = skill_rows(conn)
     conn.close()
     results = []
@@ -802,11 +933,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="只读：版本、结构、开关、自建摘要状态与兼容结论")
     h = sub.add_parser("hash", help="按上游算法计算目录 content_hash"); h.add_argument("path")
+    h.add_argument("--desktop-4049", action="store_true", help="按 4.0.49 排除 Python 字节码")
     c = sub.add_parser("check-updates", help="调用 CLI 检查更新并生成可审阅清单（先备份；会回填缺失 hash）")
     c.add_argument("--plan-out")
     u = sub.add_parser("update", help="按清单或明确列表逐项更新；默认 dry-run，需 --confirm")
     u.add_argument("--plan"); u.add_argument("--skills", help="逗号分隔目录名"); u.add_argument("--confirm", action="store_true")
     u.add_argument("--timeout", type=int, default=360)
+    b = sub.add_parser("register-custom-hash", help="流程 B 单项摘要登记，默认预演，不复制安装文件")
+    b.add_argument("--skill", required=True)
+    b.add_argument("--expected", required=True, help="已核发布树的目录摘要，只作比对")
+    b.add_argument("--apply-plan", help="预演返回的状态指纹")
     v = sub.add_parser("verify", help="回读：安装副本摘要、库内摘要、各客户端目录")
     v.add_argument("--skills", help="逗号分隔；每一项都必须存在并通过校验"); v.add_argument("--all-details", action="store_true")
     return p
@@ -817,7 +953,7 @@ def main(argv=None) -> int:
     try:
         env = Env(args)
         return {"doctor": cmd_doctor, "hash": cmd_hash, "check-updates": cmd_check_updates, "update": cmd_update,
-                "verify": cmd_verify}[args.command](env, args)
+                "verify": cmd_verify, "register-custom-hash": cmd_register_custom_hash}[args.command](env, args)
     except Gate as gate:
         emit({"ok": False, "verdict": gate.verdict, "message": str(gate), **{k: v for k, v in gate.extra.items()}})
         return EXIT_GATE

@@ -26,7 +26,7 @@ CC Switch 管三类东西，更新路径不同，**不要混用**：
 2. 自建 Skill 内容只在 WSL 源仓 `/srv/workspaces/02-software/02-25-custom-skills` 修改。Windows 只用**干净的发布镜像**（该仓 main 的 Windows 检出，`core.autocrlf=false`）并显式给 `-SourceRoot`；旧的 `C:\Users\12070\.cc-switch\skills\自建skills` 是带大量未提交差异的遗留检出，Slack 机器人还读它的兼容路径，**不得在其中开发、`git pull` 或整体覆盖**。`sync-custom-skills.ps1` 的 `-SourceRoot` 已改为必填。
 3. 安装副本（`C:\Users\12070\.cc-switch\skills\<名>`）和客户端目录（如 `C:\Users\12070\.codex\skills`）只由同步脚本或 CLI 更新，不手改。
 4. 同步前源仓必须已审查、测试、提交并推送，发布镜像在 main、工作区干净、HEAD 与 origin/main 一致；脚本不满足即拒绝。
-5. `content_hash` 是 CC Switch 判断“可更新”的依据。同步脚本现在会按上游算法写入（见下），**仅当数据库结构版本在 `scripts/cc-switch-compat.json` 的 `content_hash_verified_schemas` 内**；其它版本保持“保留旧值、新记录留空”并输出 `content_hash_not_written`。不得用普通文件 SHA-256 冒充，也不得手工 SQL 改 hash。
+5. `content_hash` 是 CC Switch 判断“可更新”的依据。同步脚本现在会按上游算法写入（见下），旧算法仅限 `content_hash_verified_schemas` 中的 21、22，结构 31 须匹配 Desktop 4.0.49 且摘要列为 TEXT，否则拒绝；其它版本保持“保留旧值、新记录留空”并输出 `content_hash_not_written`。不得用普通文件 SHA-256 冒充，也不得手工 SQL 改 hash。
 6. 重解析点（符号链接/联接）在源目录、安装副本、备份目标中一律拒绝；Codex 受管入口只能精确指向对应安装副本。
 7. 不为零散功能新建 Skill、常驻服务或计划任务；管理功能集中在本 Skill 与其 scripts。
 8. 同步脚本只添加/更新源仓当前列出的 skill，不因源目录缺失删除安装副本或库记录；删除须按单个 skill 核对、备份、执行。
@@ -34,7 +34,7 @@ CC Switch 管三类东西，更新路径不同，**不要混用**：
 
 ## 版本与结构兼容（先读这里）
 
-Desktop（4.x）和社区 CLI（5.x）分别发版，数据库用 `PRAGMA user_version` 表示结构版本，**两者必须一致**，且每次升级都可能改表、改开关列、改 hash 规则。已核验对照写在 `scripts/cc-switch-compat.json`：Desktop 4.0.18→结构 21、4.0.19→22；CLI 5.11.3→22、5.11.0–5.11.2→20。表里没有的版本一律视为 unknown，不猜测、不拿“最大值”代替。
+Desktop（4.x）和社区 CLI（5.x）分别发版，数据库用 `PRAGMA user_version` 表示结构版本，**两者必须一致**，且每次升级都可能改表、改开关列、改 hash 规则。已核验对照写在 `scripts/cc-switch-compat.json`：Desktop 4.0.18→结构 21、4.0.19→22、4.0.49→31；CLI 5.11.3→22、5.11.0–5.11.2→20。表里没有的版本一律视为 unknown，不猜测、不拿“最大值”代替。
 
 `doctor` 的结论：
 
@@ -99,9 +99,17 @@ $ps = "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 4. 回读：`& $py -X utf8 $ctl verify --skills skill-a,skill-b`（库内 hash=安装副本 hash=客户端目录）；源/镜像/安装/Codex/Gemini 目录逐文件比较；独立 Codex 进程只读核对发现（不发起模型回合）。GUI 此后不应再把刚发布的自建项显示为“待更新”。
 5. 机器人旧路径等外部消费者是否需要同步，按各自项目规则另行处理，不在此脚本里覆盖。
 
-## content_hash 算法（已核验，Desktop 4.0.18 / 4.0.19）
+### 流程 B 单项登记修复（不重新安装）
 
-上游 `compute_dir_hash`：递归目录下所有**非点开头**的文件/目录；文件按相对路径**组件字节序**排序（`a/b` 排在 `a-b/c` 之前，不是整串字符串排序）；逐文件向同一个 SHA-256 喂入 `UTF8(相对路径，/ 分隔) + NUL + 原始字节 + NUL`。`cc_switch_control.py hash <目录>` 和同步脚本用同一实现；本机 50 个自建安装副本与库内 hash 逐项吻合。已比对 Desktop 4.0.18 / 4.0.19 的两段完整上游函数，逐字相同；本同步器已核验结构21和22。其他结构在重新核验前保留旧hash、新记录留空并明确提示。
+仅限 Windows Desktop 4.0.49 与结构 31。社区 CLI 与库结构不一致时仍禁止工作流 A，以下自建流程不调用社区 CLI。先只读 doctor，核对已交付版本、远端和干净发布镜像，对指定技能逐件核对安装根及启用端。用受管脚本 `cc_switch_control.py hash <镜像技能目录> --desktop-4049` 取得对照值。以 `register-custom-hash --skill <单个目录名> --expected <对照值>` 预演，工具自行从安装副本计算摘要。仅获登记写入授权时，用同一参数加 `--apply-plan <预演返回的plan>`。桌面运行时遵循原并写授权，不自行停程序。
+
+单项登记只改自建目标行的 content_hash，保留更新时间和全部开关。工具创建受管数据库恢复点，指纹绑定配置根、数据库规范路径及卷和文件标识、桌面版本、表结构、算法、配置和客户端目录。在写锁内及提交前重核连接、行、安装树及客户端。换库或更换配置后须重新预演，身份不明拒绝登记，异常回滚。忙锁、并写或中断先用 `verify --skills <目录名> --all-details` 核对，勿重复提交或整库覆盖。恢复时保留后续修改。
+
+## content_hash 算法（Desktop 4.0.18 / 4.0.19 / 4.0.49）
+
+[4.0.49 官方算法与更新判断](https://github.com/farion1231/cc-switch/blob/def5f2a05fc67410371060d0b4c61f3fa4894f72/src-tauri/src/services/skill/update.rs) 在下述旧算法上额外排除名为 `__pycache__` 的目录及以小写 `.pyc` 结尾的文件。更新检查在确认安装目录存在后优先读取缓存。缓存等于远端旧算法结果时可迁移，否则与远端新摘要不同会提示更新。
+
+旧版 `compute_dir_hash`：递归目录下所有**非点开头**的文件/目录；文件按相对路径**组件字节序**排序（`a/b` 排在 `a-b/c` 之前，不是整串字符串排序）；逐文件向同一个 SHA-256 喂入 `UTF8(相对路径，/ 分隔) + NUL + 原始字节 + NUL`。`cc_switch_control.py hash <目录>` 和同步脚本用同一实现；本机 50 个自建安装副本与库内 hash 逐项吻合。已比对 Desktop 4.0.18 / 4.0.19 的两段完整上游函数，逐字相同；本同步器已核验结构21和22。除上述 31 特例外，其他未核结构保留旧hash、新记录留空并明确提示。
 
 ## 备份与恢复
 

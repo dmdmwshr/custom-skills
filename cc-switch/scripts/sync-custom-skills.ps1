@@ -511,6 +511,14 @@ try:
             f"branch={repository_row[0]!r} enabled={repository_row[1]!r}"
         )
 
+    schema = connection.execute("PRAGMA user_version").fetchone()[0]
+    if schema == 31:
+        if compat_path is None:
+            raise SystemExit("missing managed version metadata")
+        sys.path.insert(0, str(compat_path.resolve().parent))
+        import cc_switch_control as control
+        if not control.desktop31(connection):
+            raise SystemExit("Desktop/schema mismatch: registration blocked")
     if mode == "validate":
         print(f"validated={len(skills)}")
     elif mode == "register":
@@ -521,11 +529,14 @@ try:
         verified_schemas = []
         if compat_path is not None and compat_path.is_file():
             verified_schemas = json.loads(compat_path.read_text(encoding="utf-8")).get("content_hash_verified_schemas", [])
-        write_hash = install_root is not None and has_hash_column and schema_version in verified_schemas
+        write_hash = install_root is not None and has_hash_column and (schema_version in verified_schemas or schema == 31)
         if not write_hash:
             print(f"content_hash_not_written schema={schema_version} verified={verified_schemas}")
         connection.execute("begin immediate")
         try:
+            if connection.execute("pragma user_version").fetchone()[0] != schema or (
+                    schema == 31 and not control.desktop31(connection)):
+                raise SystemExit("Desktop/schema changed")
             for name, description in skills:
                 skill_id = f"{owner}/{repository}:{name}"
                 readme_url = (
@@ -586,7 +597,8 @@ try:
                 if write_hash:
                     connection.execute(
                         "update skills set content_hash=? where id=?",
-                        (dir_hash(install_root / name), skill_id),
+                        (control.dir_hash(install_root / name, skip_bytecode=True) if schema == 31
+                         else dir_hash(install_root / name), skill_id),
                     )
 
             connection.commit()
@@ -603,7 +615,7 @@ finally:
 
 $codexSyncCode = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'sync_custom_clients.py'), [System.Text.Encoding]::UTF8)
 
-Invoke-PythonCode -Code $registrationCode -Arguments @('validate', $SourceRoot, $DatabasePath, $Owner, $Repository, $Branch, $selectedSkills) | Out-Null
+Invoke-PythonCode -Code $registrationCode -Arguments @('validate', $SourceRoot, $DatabasePath, $Owner, $Repository, $Branch, $selectedSkills, $InstallRoot, (Join-Path $PSScriptRoot 'cc-switch-compat.json')) | Out-Null
 if (-not $SkipCodexClientSync) {
     $codexValidation = Invoke-PythonCode -Code $codexSyncCode -Arguments @(
         'validate',
