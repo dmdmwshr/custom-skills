@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import stat
 import subprocess
 from contextlib import suppress
 from pathlib import Path
@@ -88,9 +90,36 @@ _CLEAR_SELECTION = r"""async page => {
   if(await clear.count()!==1)throw new Error('PACKAGE_CLEAR_CONTROL_NOT_UNIQUE');
   await clear.press('Enter');return {panelReady:true};}"""
 _SELECT_ALL = r"""async page => {
-  const all=page.getByText('全选',{exact:true});
-  if(await all.count()!==1)throw new Error('SELECT_ALL_CONTROL_NOT_UNIQUE');
-  await all.evaluate(e=>e.click());return {selectAllSubmitted:true};}"""
+  return await page.evaluate(()=>{
+    // 单个页面脚本、同一份 DOM。控件归属不由“同一个非整页大容器”推断，而要同时满足三条独立证明：
+    // 1) 打包操作区 = 唯一可见“开始打包”与“取消所选数据”两个按钮的最低公共容器，且它不能同时包含文书目录表（操作区必须比表所在区域更紧）；
+    // 2) 打包面板 = 该操作区与唯一带“审批日期”表头的文书目录表的最低公共容器，不得是整个页面；
+    // 3) 面板内可见的“全选”按钮恰好 1 个，并且它位于上述打包操作区内。
+    // 面板外同名控件不参与也不点击；面板内工具栏等操作区之外的“全选”不会被采信；任何一条不成立、被禁用或点击抛错都直接抛出，调用方不得回退逐叶。
+    const vis=e=>e.offsetWidth>0&&e.offsetHeight>0&&getComputedStyle(e).visibility!=='hidden';
+    const t=s=>String(s??'').replace(/\s+/g,'');
+    const one=(list,code)=>{if(list.length!==1)throw new Error(code);return list[0];};
+    const outer=e=>e===document.body||e===document.documentElement;
+    const buttons=text=>[...document.querySelectorAll('button')].filter(b=>vis(b)&&t(b.innerText)===text);
+    const start=one(buttons('开始打包'),'SELECT_ALL_PANEL_NOT_MATCHED');
+    const clear=one(buttons('取消所选数据'),'SELECT_ALL_PANEL_NOT_MATCHED');
+    const table=one([...document.querySelectorAll('.el-table')].filter(x=>vis(x)
+      &&(x.querySelector('.el-table__header-wrapper')?.innerText||'').includes('审批日期')),'SELECT_ALL_PANEL_NOT_MATCHED');
+    let group=start;
+    while(group&&!group.contains(clear))group=group.parentElement;
+    if(!group||outer(group)||group.contains(table))throw new Error('SELECT_ALL_PANEL_NOT_MATCHED');
+    let panel=group;
+    while(panel&&!panel.contains(table))panel=panel.parentElement;
+    if(!panel||outer(panel))throw new Error('SELECT_ALL_PANEL_NOT_MATCHED');
+    const marks=[...panel.querySelectorAll('*')].filter(e=>vis(e)&&t(e.innerText)==='全选'
+      &&![...e.children].some(c=>vis(c)&&t(c.innerText)==='全选'));
+    const controls=[...new Set(marks.map(e=>e.closest('button')||e))];
+    const control=one(controls,'SELECT_ALL_CONTROL_NOT_UNIQUE');
+    if(control.tagName!=='BUTTON'||!panel.contains(control)||!vis(control))throw new Error('SELECT_ALL_CONTROL_NOT_UNIQUE');
+    if(!group.contains(control))throw new Error('SELECT_ALL_CONTROL_NOT_IN_PACKAGING_GROUP');
+    if(control.disabled)throw new Error('SELECT_ALL_CONTROL_DISABLED');
+    control.click();
+    return {selectAllSubmitted:true,panelAnchored:true};});}"""
 
 
 def _click_leaf_script(leaf_id: str) -> str:
@@ -105,7 +134,31 @@ def _click_leaf_script(leaf_id: str) -> str:
     )
 
 
-def _select_leaves(browser, context: dict, *, select_all: bool = True) -> list[dict]:
+def _selection_plan(before: dict, *, select_all: bool = True) -> str:
+    """纯决策。返回 ALL（先点一次面板“全选”）或 LEAVES（逐叶勾选已证明完整的本案叶集合）。
+
+    只有读取器已证明“面板内没有任何外案/未知叶且本案叶集合完整”(canSelectAll 为真) 才用全选。
+    面板带关联/外案叶时，没有可证明作用范围仅为本案的局部全选控件证据，就只逐叶选本案叶。
+    作用范围未知（canSelectAll 缺失或非布尔）、本案叶为空、取消后仍有选中：一律拒绝，不猜控件。"""
+    if not before.get("ready"):
+        raise source.SourceIntakeError("本案完整选择状态未核实，拒绝选择")
+    if not before.get("leaves"):
+        raise source.SourceIntakeError("本案叶集合为空，拒绝选择")
+    if before.get("selectedLeafIds"):
+        raise source.SourceIntakeError("取消所选数据后仍有文书被选中，停止打包")
+    scope = before.get("canSelectAll")
+    if not isinstance(scope, bool):
+        raise source.SourceIntakeError("全选作用范围未知，拒绝选择")
+    if scope:
+        return "ALL" if select_all else "LEAVES"
+    # 逐叶只用于“已证明面板含关联根、且本案完整叶集合独立成立”：关联叶数必须是正整数，否则作用域不清，拒绝。
+    foreign = before.get("foreignLeafCount")
+    if type(foreign) is not int or foreign <= 0:
+        raise source.SourceIntakeError("面板未证明含关联根，全选范围不清，拒绝选择")
+    return "LEAVES"
+
+
+def _select_leaves(browser, context: dict, *, select_all: bool = True, report: dict | None = None) -> list[dict]:
     rwid = context["rwid"]
     detail_args = [rwid, context["projectNo"], context["unitName"]]
     if context.get("org"):
@@ -138,19 +191,13 @@ def _select_leaves(browser, context: dict, *, select_all: bool = True) -> list[d
     browser.run(_OBSERVE_PANEL)        # 观察：面板已出现
     browser.run(_CLEAR_SELECTION)      # 动作2：取消所选数据
     before = observe()                 # 观察：身份/根归属/完整叶证明后的初始选择
-    if before["selectedLeafIds"]:
-        raise source.SourceIntakeError("取消所选数据后仍有文书被选中，停止打包")
+    mode = _selection_plan(before, select_all=select_all)
     ids = [leaf["id"] for leaf in before["leaves"]]
-    done = False
-    if select_all and before.get("canSelectAll") is True:
-        # 仅当面板内没有任何外案/未知叶且本案叶集合已证明完整时，才允许一次“全选”并回读精确集合。
-        try:
-            browser.run(_SELECT_ALL)   # 动作3：全选(控件不唯一则在点击前失败)
-            done = True
-        except source.SourceIntakeError as error:
-            if "SELECT_ALL_CONTROL_NOT_UNIQUE" not in str(error):
-                raise
+    done = mode == "ALL"
     if done:
+        # 仅当面板内没有任何外案/未知叶且本案叶集合已证明完整时，才允许一次“全选”并回读精确集合。
+        # 控件不唯一/面板未匹配/点击异常：一律向上抛出，不回退逐叶（异常后的选择状态未知，只会被拒绝，不会被补点）。
+        browser.run(_SELECT_ALL)       # 动作3：全选(控件不唯一则在点击前失败)
         after = observe(ids)
     else:
         for leaf_id in ids:            # 逐叶：一个脚本一次点击，之后新观察
@@ -159,8 +206,12 @@ def _select_leaves(browser, context: dict, *, select_all: bool = True) -> list[d
             if leaf_id not in current["selectedLeafIds"]:
                 raise source.SourceIntakeError("CURRENT_LEAF_NOT_SELECTED")
         after = observe(ids)
-    if not after["allCurrentSelected"] or set(after["selectedLeafIds"]) != set(ids):
+    if (not after["allCurrentSelected"] or set(after["selectedLeafIds"]) != set(ids)
+            or len(after["selectedLeafIds"]) != len(ids) or after.get("foreignSelectedCount")):
         raise source.SourceIntakeError("打包面板完整选中集合与本案 RWID 叶子不一致，停止打包")
+    if report is not None:
+        report.update({"mode": "ALL" if done else "LEAVES", "ownLeafCount": len(ids),
+                       "foreignLeafCount": before.get("foreignLeafCount")})
     return after["leaves"]
 
 
@@ -232,6 +283,56 @@ def _validated_refresh(layout, project: str, refresh_reason, today) -> dict:
     return {"ofSha": head["package"]["sha256"], "reason": refresh_reason}
 
 
+def _directory_present(path: Path) -> bool:
+    """区分确实缺失、断链、父级类型异常和权限错误。"""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        if path.parent == path:
+            raise
+        _directory_present(path.parent)
+        return False
+    if not stat.S_ISDIR(mode):
+        raise NotADirectoryError(str(path))
+    return True
+
+
+def _nightly_block(layout, rwid: str, project: str) -> str | None:
+    """在独立取包入口检查项目侧遗留证据，不消费或重建项目认领。"""
+    folder = layout.root / "运行记录" / "打包意图"
+    prefix = "rwid-" + re.sub(r"[^0-9A-Za-z_-]", "_", str(rwid))
+    try:
+        if _directory_present(folder):
+            names = os.listdir(folder)
+            events = {name for name in names if name.startswith(prefix + ".")
+                      and name.endswith(".events.jsonl")}
+            if events:
+                for name in names:
+                    if re.fullmatch(re.escape(prefix) + r"(?:\.a(?:[2-9]|[1-9]\d+))?\.json", name):
+                        claim = json.loads((folder / name).read_text(encoding="utf-8"))
+                        if not isinstance(claim, dict) or str(claim.get("rwid")) != str(rwid):
+                            return "CLAIM_UNREADABLE"
+                        events.discard(f"{prefix}.{claim['token']}.events.jsonl")
+                if events:
+                    return "ORPHAN_EVENT"
+    except (OSError, ValueError, KeyError):
+        return "INTENT_UNREADABLE"
+    night = os.environ.get("NIGHT_RUN")
+    if night is not None:
+        current = Path(night)
+        if not current.is_absolute():
+            return "NIGHT_DIRECTORY_UNREADABLE"
+        try:
+            nights = {current}
+            nights.update(p for p in current.parent.iterdir() if "_案卷汇总_夜间运行" in p.name)
+            for run in nights:
+                for key in (rwid, project):
+                    _directory_present(run / "source" / "cases" / str(key))
+        except OSError:
+            return "CHECKPOINT_UNREADABLE"
+    return None
+
+
 def package_known_case(
     layout, config, browser, batch_id: str, rwid: str, project: str, *,
     session: str, browser_name: str = "edge", attempt: int = 1, timeout: int = 60,
@@ -250,6 +351,9 @@ def package_known_case(
         existing = capture.verified_package(layout, project)
         if existing:
             return {**existing, "packageClickAttempts": 0}
+    reason = _nightly_block(layout, rwid, project)
+    if reason:
+        return {"status": "UNKNOWN", "reason": reason, "projectNo": project, "packageClickAttempts": 0}
     record, state = context["record"], context["state"]
     annual = state.get("filters", {}).get("selectionMode") == "ANNUAL_CASE_BASELINE"
     if annual:

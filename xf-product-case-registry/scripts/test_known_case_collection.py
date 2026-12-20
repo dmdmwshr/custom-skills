@@ -425,7 +425,8 @@ class FixtureBrowser:
             return {"ready": True, "leaves": [{"id": "100", "rwid": RWID,
                                                "title": "合成文书"}], "documentCount": 1,
                     "selectedLeafIds": ["100"] if self.selected else [],
-                    "allCurrentSelected": self.selected, "foreignSelectedCount": 0}
+                    "allCurrentSelected": self.selected, "foreignSelectedCount": 0,
+                    "canSelectAll": False, "foreignLeafCount": 2}   # 合成面板带关联根：只逐叶；缺 canSelectAll 或关联叶数即作用范围不清，会被拒绝
         self.selected = True
         return {"selected": True}
 
@@ -2443,3 +2444,47 @@ def test_a_legal_xlsx_workbook_is_retained_and_safely_extracted_as_an_original_a
         source.inspect_zip_package(macro)
     with pytest.raises(source.SourceIntakeError, match="嵌套 ZIP"):
         source.safe_extract_package(macro, tmp_path / "rejected-macro")
+
+
+@pytest.mark.parametrize("fault", ["parent", "orphan", "missing"])
+def test_nightly_evidence_before_selection_and_resume(case, monkeypatch, tmp_path, fault):
+    promote_and_capture(case)
+    monkeypatch.setenv("NIGHT_RUN", str(tmp_path / "20261220_案卷汇总_夜间运行"))
+    old = tmp_path / "20261219_案卷汇总_夜间运行" / "source"
+    old.mkdir(parents=True)
+    if fault == "parent":
+        (old / "cases").write_text("wrong type", encoding="utf-8")
+    if fault == "orphan":
+        folder = case.layout.root / "运行记录" / "打包意图"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"rwid-{RWID}.lost.events.jsonl").write_text(
+            '{"kind":"CLICK_ISSUING"}\n', encoding="utf-8")
+    calls, waits = [], []
+
+    def wait(*args, **kwargs):
+        waits.append(True)
+        return {"status": "WAITING", "zipCandidates": [], "partialCandidates": []}
+
+    monkeypatch.setattr(source, "await_download", wait)
+
+    class AllBrowser(FixtureBrowser):
+        selections = 0
+
+        def run(self, code):
+            if code == package._SELECT_ALL:
+                self.selections += 1
+            result = super().run(code)
+            if "leaves" in result:
+                result.update(canSelectAll=True, foreignLeafCount=0)
+            return result
+
+    browser = AllBrowser()
+    result = package.package_known_case(case.layout, case.config, browser, BATCH, RWID, PROJECT,
+                                        session="fixture-session", start_request=calls.append)
+    if fault == "missing":
+        assert browser.selected and browser.selections == len(calls) == 1
+    else:
+        assert browser.selections == 0
+        assert (len(calls), len(waits), browser.selected) == (0, 0, False)
+        assert result["status"] == "UNKNOWN" and result["packageClickAttempts"] == 0
+        assert result["reason"] == ("CHECKPOINT_UNREADABLE" if fault == "parent" else "ORPHAN_EVENT")
