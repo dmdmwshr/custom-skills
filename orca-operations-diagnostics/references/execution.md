@@ -5,3 +5,9 @@
 3. 看批次先查 run-show，不用 run-use 做查询。状态消息、已接受、已执行、工作代理退出、实际停写、成果通过和独立验收分别取证。查工作进度时对照[编排文档](https://github.com/stablyai/orca/blob/main/docs/site/content/docs/cli/orchestration.mdx)与本版指南。
 4. 用户暂停、撤回或交回原会话后，旧代理、提醒、迟到回执只留证。查子进程、原预约、未确认外发、文件效果和独验状态。恢复须有更新的用户指令及核清的停写和结果，历史提醒没有执行权。断连后未知写入不重放。
 5. 接手前核对本次实际提供方、账号、套餐窗口、费用保护、共同故障范围及资料授权。预检、入口可见或换模型均不能证明下一次调用。无证据时只报告相关步骤待核。
+
+## 派发尝试与额度续办
+
+`run-current/run-show` 核 runId、协调者与代次，`task-list/task-update` 对 taskId、依赖和进度，`worker-list/show/read` 对本次 dispatchId、工作代理、stage、liveness、配置和运行模型。一个任务可有多次尝试。核 failedStage 和原 request ID，用 `request-show` 查原请求，按随版恢复指引处理。stop_unknown 先查原进程。worker_done 只结算交办，资源释放、退出和实物另核。已完成代理再收 send 可能新开跟进，不能用于查询。明确要求等待时按任务书等待。
+
+315 重连可能沿用原运行，外接终端须另查。触限先看[账号与额度](accounts-and-quota.md)，查原派发、预约和同一根会话下的后继，停写和已发效果核清后才允许接力。

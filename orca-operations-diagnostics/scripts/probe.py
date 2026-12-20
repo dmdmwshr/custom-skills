@@ -71,7 +71,9 @@ def online(opener=urllib.request.urlopen, timeout=20):
         except OSError:
             return None
     index = get(DOCS_INDEX)
-    pages = sorted({u for u in re.findall(r"\]\((https://orca\.dev/docs[^)\s]*)\)", index) if "/docs/raw/" not in u}) if index else None
+    links = re.findall(r"\]\((https://orca\.dev/docs(?:/[^)\s]*)?)\)", index or "")
+    raw = "https://orca.dev/docs/raw"
+    pages = sorted({u for u in links if u != raw and not u.startswith(raw + "/")}) or None
     try:
         tag = json.loads(get(LATEST_RELEASE) or "null")
         latest = tag.get("tag_name") if isinstance(tag, dict) else None

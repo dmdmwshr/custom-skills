@@ -1,13 +1,13 @@
 # 设置控制矩阵（精简版）
 
-完整表（现值、出处、说明）在 03-05 项目 `docs/orca-capability-baseline.md`，随版本更新；这里只给路由。Orca 1.4.311 没有通用的 `settings` 命令（`orca agent-context --json` 的 440 条命令里没有），所以“命令行能不能改”要逐项查。
+完整表（现值、出处、说明）在 03-05 项目 `docs/orca-capability-baseline.md`，随版本更新；这里只给路由。Orca 1.4.315 未见通用的 `settings` 命令（`orca agent-context --json` 的 442 条命令里没有），所以“命令行能不能改”要逐项查。
 
 ## 一、命令行能控制
 
 | 对象 | 命令 |
 | --- | --- |
 | 活动账号 | `orca account list/select/rm`（`add` 要在浏览器里登录，必须主人本人）。**选账号要用 Windows 侧程序** `D:\Program_Files\Orca\resources\bin\orca.exe account select --agent codex --account system`；WSL 里的 `orca` 只改 WSL 运行时，不改 Windows 主机（12-16 实测）。`select` 的输出会列出邮箱，别贴进记录 |
-| bot 模型、强度 | `orca bot set --bot <名> --model <id> --effort <档>` |
+| bot 智能体、模型、强度 | `orca bot set --bot <名> --agent <代理> --model <id> --effort <档>` |
 | 巡视 | `orca bot look-around set …` |
 | bot 记忆、新聊天 | `orca bot memory forget --fact '<整行原文>'`、`orca bot new-chat`（界面按钮 1.4.310 起去掉，改主聊天里 `/clear`） |
 | bot 工具（MCP） | `orca bot tools add/rm/connect`（宿主 MCP 还要每个 bot 单独开） |
@@ -29,7 +29,7 @@
 
 ## 三、仅界面（没有命令行等价）
 
-自动切换账户（设置→AI 提供商账户，数据库键 `automaticAccountSwitching`，12-16 已按主人决定关）、用量上限后自动续跑、共享 Codex 历史、Claude 用量轮询、状态栏用量显示（设置→外观：“用量百分比”已用/剩余，“用量格式”文本框，数据库 `ui.usagePercentageDisplay`、`ui.statusBarUsageFormat`，12-16 已改为剩余加格式模板）、bot 的智能体（Claude/Codex）、bot 关联项目与项目指令文件、嵌套工作进程深度、协调者代批权限、worker 自动释放、公开链接发布、更新行为与延迟、代理 CLI 自动更新、智能体默认参数与权限、文件夹信任、保持电脑唤醒、重置积分（Use reset）。
+自动切换账户（设置→AI 提供商账户，数据库键 `automaticAccountSwitching`，12-16 已按主人决定关）、用量上限后自动续跑、共享 Codex 历史、Claude 用量轮询、状态栏用量显示（设置→外观：“用量百分比”已用/剩余，“用量格式”文本框，数据库 `ui.usagePercentageDisplay`、`ui.statusBarUsageFormat`，12-16 已改为剩余加格式模板）、bot 关联项目与项目指令文件、嵌套工作进程深度、协调者代批权限、worker 自动释放、公开链接发布、更新行为与延迟、代理 CLI 自动更新、智能体默认参数与权限、文件夹信任、保持电脑唤醒、重置积分（Use reset）。
 
 2026-12-16 补课新评估的仅界面设置（全量 303 键的分类在基线 `settings_review`，`settings status` 报新键）：智能体休眠（实验，关；会跳过未结算的编排派发，不开）、活动中心（开，只读）、WSL 主机与“在 WSL 里运行 Windows 盘项目的代理”（开，已登记 `wsl:ubuntu-24.04`）、工作区自动清理（设置→工作区清理，开，空转）、删工作区时连带删聊天（设置→智能体，数据库 `deleteOrcaChatsWithWorkspace`，12-16 已按主人决定关，原值开）、bot 追加消息方式 `botFollowUps=steer`、聊天空闲停止 30 分钟、重启后续做、技能共享（关）、手机配对（1 台）、搜索与 AI Vault（开）、记忆维护（总调度每天夜里重写 MEMORY.md，可撤销）。详见 03-05 `docs/orca-capability-baseline.md` 第七、十节。
 

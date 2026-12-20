@@ -10,12 +10,16 @@
 
 先读官方：`orca skills get orca-cli --reference references/automations.md` 与 `/cli/automations`；以下是本机架构的做法和已核事实。
 
-- **位置**：周期自动化一律 `--runs-in new`，不用 `chat`、`chat:<id>`——指定聊天停住或关了，这次运行就失败，Orca 不改道也不告警（官方议题 #57681 开着；本机 12-16 心跳固定在聊天里时有 3 次 “message removed from the Chat before it was sent”）。一次性提醒默认 `--runs-in new`，结果要回某个聊天用 `--results-to`。从非 Home 聊天里建的等待，不写 `--runs-in` 会在建它的那个聊天里跑；要新会话就显式写 `--runs-in new`。
-- **执行端**：bot 的自动化默认随 bot 的智能体变（12-22 主线换回 GPT 时，没写死的也会跟着换）。周期的写死：`orca automations edit <id> --agent claude --model claude-sonnet-5-5 --effort medium`（官方：`--agent/--model/--effort` 配 `--runs-in new`；`--agent bot` 回到随 bot）。**不要说“bot 自动化不能固定执行端”**，那是错的。
+- **位置** 按原登记区分新会话、固定聊天、默认主聊天、项目工作区和复用模式。指定聊天失效可能直接失败。一次性等待也核 `--runs-in` 和 `--results-to`，避免误投当前聊天。
+- **执行端** 先查 03-05 `docs/orca-automation-categories.md` 第 5 节与 `scripts/orca_automation_bindings.json`。自动化最高 Sol，按完整 ID 查 economy、report、standard、complex、critical 或 script。新会话可按登记指定代理、模型和强度，`--agent bot` 随 Bot。固定聊天沿实际会话，勿强套新会话参数。定时提示词限定当次授权，保持既有平台和周期。
 - **预检**：只对定时触发生效，退出 0 才起会话，其他退出码、出错、超时都跳过并记 `skipped_precheck`；手动 `automations run` 和“立即运行”故意绕过预检，所以手动试跑只能验证会话，不能验证预检逻辑。cron 写法见官方页（RRULE 不认 `INTERVAL`/`COUNT`，“每 20 分钟”写 `*/20 * * * *`）。
 - **补跑**：`--missed-run-grace-minutes N`，策略 `run_once_within_grace`——错过后在宽限内只补一次，不是每个错过的点都补；本机多数 720 分钟。周期预检类不用调；一次性提醒按“晚到可接受多久”设。
 - **一次性提醒的生命周期**：到点启动后，会话结束时 Orca 会自动把这条提醒连运行记录一起删掉（12-16 22:20 的 97730cf6 实测：22:20:06 起会话，22:22:49 前已从 `automations list` 消失，`runs --id` 返回 “Automation not found”）。所以回读它跑没跑、跑成没，不能靠运行记录，要靠它自己留下的东西（事项评论、业务产物、所属聊天）；**失败的一次性提醒会不会也被删，尚无现场证据**（第一个样本预计是 12-18 12:10 的 5d7e595a）。停用或启用用 `orca automations edit <编号> --disabled|--enabled`（保留运行记录）；`remove` 才会连记录一起删。
 - **事件触发**：要“某件事发生时”做事，先跑 `orca automations trigger-options --bot <名称>`，按官方列出的事件选（列表随连接器和 Orca 更新变化，每次建之前都重看），不自建轮询、不另起定时去查；列表里没有合适的事件，就说明并提议最接近的事件或定时。
 - **运行记录**：`orca automations runs --limit 100 [--cursor …] --json` 批量读；状态：终态 `completed`、`dispatch_failed`、`skipped_precheck`（预检没放行）、`skipped_missed`（错过且超出补跑宽限）、`skipped_unavailable`（没有可用执行端）、`skipped_needs_interactive_auth`（需要人工登录），进行中 `pending`、`dispatching`、`dispatched`（取自 1.4.311 安装包，官方文档没写，升级后要重核）；Orca 把连续同因的跳过合并成一条并更新 `lastOccurrenceAt`；每个自动化只留最近约 100 条。判断“有没有人没发现的失败”要按自动化分组看连续 `dispatch_failed`，别只看最近一次。截至 12-16 夜（12-12 起）读到的 370 条里 295 条被预检跳过、57 条完成、18 条失败，其中“额度值守”连续 10 次约 5 小时没有任何告警；数字会随新运行增加、旧记录被清理而变，要用时重算。
-- **告警**：官方没有（议题 #27148 开着）。现有专用看门：心跳 `collab_heartbeat_watch_precheck.py`、“迁移 T*”`orca_watchdog.py`；其余全部自动化由“全局定时看门”（每小时 7、37 分，预检 `orca_automation_health_precheck.py`）管：高频周期任务连续 3 次失败，低频任务（间隔 ≥ 12 小时，或每天只被放行一次的）、很少被放行的带预检任务（最近 12 条里除当前连败外至多 1 次尝试，如“每 3 分钟查一次、几乎不放行”的）和一次性提醒 1 次失败就记事项告警（低频和很少放行的失败窗口 48 小时与读到的记录范围取小，过期不重复报；最近 12 条里一次尝试都没有时脚本再读 100 条，Orca 每个自动化只留约 100 条，每 3 分钟一次的任务只有约 5 小时）；“起不来”（执行端不可用、需要人工登录）一条就报；脚本不认识的运行状态单独报一次；被预检跳过的和进行中的不计，旧失败过期不重复报。看门自己异常时看事项 77 的评论和它的运行记录；一次性提醒失败后若被 Orca 删掉，看门看不到（见上一条）。
+- **告警** 迁移 T 类另有专门检查。全局看门按启用对象读最近记录，低频一次、高频连续失败和未知状态按现有规则处理。旧架构心跳及其专用看门已停。一次性记录若已删除，查原事项、会话与实物。
 - **他人的自动化**：只出审计清单交主责，不改。
+
+## 08:52 版本监测
+
+[版本流程](version-change.md)列完整 ID 和原聊天。1.4.315 实机其他定时的正常跳过顶层也可有 error。全局看门只对这一个版本监测单独核原生 precheckResult。安静跳过须 exitCode=1、timedOut=false、无内层错误或截断、stdout 为本包装器一致的 skip。启动失败、外层超时、缺结果或异常输出报 `PRECHECK_656de45c`。未来或时间不明、手动绕过、锁忙和在途均不证明恢复。相同问题沿原 24 小时去重，恢复与复发分开。内层 unknown 可能只是在去重，外层恢复不证明页面齐全。completed 也可能共享回合无独立回复。取消、重连或重启后查原投递、执行和真实效果，不重放。

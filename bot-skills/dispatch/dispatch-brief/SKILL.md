@@ -5,7 +5,7 @@ metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
   x-bot-skill: dispatch
-  x-version: 2026-12-18.2
+  x-version: 2026-12-20.1
 ---
 
 # 交办任务书
@@ -25,7 +25,7 @@ metadata:
 - **事项概括**：一句话说清这件事是什么；要求对方回信也带一句话概括。
 - **主人原话**：原文照录；主人追加或纠正的要求发给原主责，不另起一单。
 - **目标与范围**：具体到目录、文件或对象；写明“只读”还是“可改”。
-- **授权边界**：能做什么、不能做什么。对第三方外发（邮件、消息、公开发布）、不可恢复删除、真实交易、写生产环境默认不授权，要用必须写明主人哪句话授权了什么、到何时。资料读取不设限（主人 2026-12-18）：案卷、微信记录、凭据、业务原件、个人信息可交给任何已授权入口的平台和模型（含免费模型、云 OCR、远端 AI）按任务读取处理，不因“敏感”回避或换入口；任务书和汇报里不抄身份证、银行卡、完整凭据等明细，那是整洁要求，不是读取限制。定时任务（Orca 自动化）的任务书就是当次授权，其定义内的读、写、修改、删除都要做，不写“只读”“等批准”。
+- **授权边界**：能做什么、不能做什么。对第三方外发（邮件、消息、公开发布）、不可恢复删除、真实交易、写生产环境默认不授权，要用必须写明主人哪句话授权了什么、到何时。资料读取不设限（主人 2026-12-18）：案卷、微信记录、凭据、业务原件、个人信息可交给任何已授权入口的平台和模型（含免费模型、云 OCR、远端 AI）按任务读取处理，不因“敏感”回避或换入口；任务书和汇报里不抄身份证、银行卡、完整凭据等明细，那是整洁要求，不是读取限制。定时任务（Orca 自动化）的任务书就是当次授权，其定义内的读、写、修改、删除都要做，只报告的按只报告执行，不擅自扩写或限缩任务书。
 - **验收标准**：对方怎样算做完；修复类还要写“复发场景逐项已覆盖/未覆盖”（见 verify-and-rework 技能）。
 - **提交与回报**：稳定阶段成果通过验收后当次提交到该项目 git，只提交本次文件，由主责实施方提交；项目不在 git 里的，在交接文档记明原因和摘要。改前把原值写进回报，源码走 git，不另留本地备份副本。
 - **回信**：用 `orca orchestration reply` 回；区分已发送、已执行、已返回、已核验，没做到的如实写。
@@ -33,18 +33,20 @@ metadata:
 ## 守卫标记（授权边界那一行）
 - 有明确授权时写 `[collab-auth ex=user kinds=push,slack exp=+2h]`：`ex` 只能是 `user`（主人明确要求）或 `skill`（Skill 已授权）；`kinds` 必须是明确类别（slack、mail、gh、push、delete、automation、account，不收 `*`）；`exp` 必填且不超过 7 天；不合格的标记一律当没有授权。授权内放行，授权外按守卫判。
 - 要让这个工作代理会话真拦（而不是只观察）加 `[collab-enforce]`，只收紧不放宽。
-- 任务书用 `--body-file`/`--spec-file` 传文件，不要把长文内联进命令行；正文写目标和验收，不必写命令样例。
+- 任务书用 `--body-file` 或 `--spec-file` 传文件，不要把长文内联进命令行；正文写目标和验收，不必写命令样例。
 
 ## 交办命令（说明较长先写成文件）
+
+按 03-05 `docs/orca-objects.md` 核 1.4.315 的环境、Bot ID、原聊天、事项 uid、版本与主责。直开项目不等于已经建项，不拿终端句柄或聊天号作 link。归并保留各原号、待答、实物、原派发及预约。reassign、link 不能代替归并。交办前按 quota-handoff 核模型与额度，自动化最高 Sol，不能套用普通工作代理的模型。
 - 交给 bot：`orca orchestration send --to bot:<名称> --type handoff --subject '<事项概括>' --body-file <文件>`；只提问用 `--type question`。
-- 起工作代理（本机）：`orca orchestration worker-start --environment local --worktree "path:<项目目录>" --agent <已核执行端> --model <该端可用模型> --effort medium --item <事项号> --spec-file <文件>`；不把 Claude 型号填给 Codex。
+- 起工作代理（本机）：`orca orchestration worker-start --environment local --worktree "<原 address.worktree>" --agent <已核执行端> --model <该端可用模型> --effort <该档已核强度> --item <事项号> --spec-file <文件>`；不把 Claude 型号填给 Codex。
 - 配对 WSL 项目：`worker-start --on "Ubuntu-24.04 (WSL)" --agent claude`，指定该环境现有工作区；此时不带 `--item`，派发一次后按派发标识 `orca bot item link <n> dispatch:<id>` 关联。
-- 派发失败按命令提示处理，不换新编号盲目重发；结果未知先回读。
+- 按 runId、taskId、dispatchId、worker 会话和实际回合核执行。失败先查 failedStage 和原请求号，未知先回读。向已完成代理发 send 可能另起任务，查询用 show/read。
 
 ## 交办后的跟进（同一回合做完）
-1. 事项设 Waiting，写明等什么、提醒时间：`orca bot item set <n> --status waiting --note '<等什么；提醒 HH:MM>'`（先 `orca bot item show <n>` 取 Version，更新时带 `--expected-version`）。
+1. 本方仍在执行用 In progress，确实只等外部条件才用 Waiting 并写明条件与提醒。先 show 取当前版本，修改带 `--expected-version`。
 2. 建一次性到期提醒：`orca automations create --bot 总调度 --name '<等什么>' --once --by <ISO 时间，带时区> --item <n> --runs-in new --prompt '<到期核对什么>'`。查询类约 15 分钟，实施类约 30 分钟。提醒用新会话，不钉在可能忙或被关的聊天上。
-3. 回信先到：删提醒 `orca automations remove <id>`，再处理。
+3. 回信先到先核结果，只有经核属于本次且不再需要的专属提醒才按授权撤销并回读。保留定时、历史与未清预约。
 4. 到期没回：先回读对方聊天和现场实际状态。仍在办就续一次提醒；停住、额度中断或报错就记断点并告诉主人；不重复派发。
 5. 要主人本人操作（扫码、验证码、点授权）时事项设 Needs you，写清在哪里做、做什么。
-6. 派出后结束本回合，等 Orca 唤醒，不轮询。
+6. 派出后按原交办等待方式跟进。任务书明确要求等待时遵守，避免重复查询。

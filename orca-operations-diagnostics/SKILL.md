@@ -4,7 +4,7 @@ description: Orca 官方优先的使用、设置与诊断：能力在哪、命�
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
-  x-version: 2026-12-17.1
+  x-version: 2026-12-20.1
 ---
 
 # Orca 官方优先：使用、设置与诊断
@@ -14,7 +14,7 @@ Orca 统一受理正式交付、协作与自动化。先查对应 Bot 原事项�
 ## 先过“官方优先三问”（任何关于 Orca 的判断或设计之前；答案写出处和版本）
 
 1. **官方有吗？** 读[官方来源](references/official-sources.md)：文档总索引 `https://orca.dev/docs/llms.txt`（每页另有 raw：`https://orca.dev/docs/raw/<路径>`）、设置参考、命令行参考、[发布说明](https://github.com/stablyai/orca/releases)。官方页没写不等于没有：再对照软件界面说明和档案数据库的只读回读（嵌套工作进程深度只在界面里，官方设置页没写）。
-2. **本机是什么版本？** `python3 -B /mnt/d/ws/03-env/03-05-codex-env-win/scripts/orca_version_watch.py status` 给出装机版本、复核基线和是否一致。不一致先走[版本变更流程](references/version-change.md)——Orca 几乎每天一个补丁版，发布说明里常直接写着我们要用的变化。说“已掌握”之前再跑 `docs status`（官方文档 75 页的阅读状态与页面变化；12-16 夜已全部整页读完，整页学习笔记在 03-05 `docs/orca-capability-baseline.md` 第十三节，设计新机制先读相关小节）和 `settings status`（设置键分类与新键），并写出覆盖数字，见[官方来源](references/official-sources.md)“覆盖度与变化检测”。
+2. **核版本和变化。** 对照 CLI、运行端、随版帮助和 [版本变更流程](references/version-change.md)。本机 1.4.315 对象证据和变化页清单见 03-05 `docs/orca-objects.md`。在该项目运行 `python -B -X utf8 scripts/orca_version_watch.py status`，另查 `docs status` 和 `settings status`。历史阅读程度、当前抓取覆盖和完成复核分列。同版本也查文档变化。
 3. **怎么控制？** 查[设置控制矩阵](references/settings-control.md)：命令行、环境变量、托管策略、文件、仅界面、未知。仅界面的由我们操作界面并回读（[做法](references/gui-and-readback.md)），扫码、验证码、授权点击才找主人。
 
 结论写成“官方有 / 无 / 未知”之后，才决定是否自建；设计文档加一行“原生能力核对”（官方页链接 + 版本 + 结论）。
@@ -28,7 +28,7 @@ Orca 统一受理正式交付、协作与自动化。先查对应 Bot 原事项�
 | 掌握得全不全：官方文档读了几页、设置键评估了几项、升级后有没有新页新键 | [官方来源](references/official-sources.md)“覆盖度与变化检测”、[版本变更](references/version-change.md) |
 | 等官方处理的事项（议题/PR）怎么盯、有动静怎么办 | [官方来源](references/official-sources.md)“官方修复观察” |
 | 多账号、自动切换、活动账号、额度读数、积分与重置券；额度怎么显示（剩余 + 下次刷新）、Claude 额度能否在 Orca 左下角显示 | [账号与额度](references/accounts-and-quota.md) |
-| 同名对象、跨端接续、路由不清 | [对象与身份](references/objects.md) |
+| 项目直开、工作树地址、Bot、事项归并、会话身份与跨端接续 | [对象与身份](references/objects.md) |
 | 换主、旧网关流量、遗留待办 | [主聊天](references/home-chat.md) |
 | 未收到结果、额度不足、暂停或回报迟到 | [执行](references/execution.md) |
 | 到点未跑、重复认领、收件异常；定时放在哪、执行端怎么写死、预检与补跑、连续失败谁来发现 | [定时](references/automations.md) |
@@ -38,10 +38,10 @@ Orca 统一受理正式交付、协作与自动化。先查对应 Bot 原事项�
 ## 在本机 WSL 里用命令行和探针
 
 本机 Orca 在 Windows 侧，WSL 里的 `orca` 是通向它的桥（`which orca` 指向 `/mnt/c/…/.local/bin/orca`），Linux 原生入口 `orca-ide` 不存在。
-- 探针要显式指定入口，否则在 Linux 上会去找 `orca-ide` 并报“找不到 Orca”：`ORCA_CLI_COMMAND=orca python3 -B scripts/probe.py --online`（2026-12-16 实测输出：命令行与运行端同为 1.4.311、440 条命令、文档 76 页、最新发布 v1.4.311）。
+- 探针要显式指定入口，否则在 Linux 上会去找 `orca-ide` 并报“找不到 Orca”：`ORCA_CLI_COMMAND=orca python3 -B scripts/probe.py --online`（2026-12-16 实测输出：命令行与运行端同为 1.4.311、440 条命令、旧探针误计 raw 根为一页，历史输出 76 页、最新发布 v1.4.311）。
 - `orca agent models` 在 WSL 里会报 `capability_unsupported`，改用 Windows 侧 `D:\Program_Files\Orca\resources\bin\orca.exe`（经 powershell 调用）。
 - **选账号等改动 Windows 主机的命令要用 Windows 侧程序**：`powershell.exe -NoProfile -Command "& 'D:\Program_Files\Orca\resources\bin\orca.exe' account select …"`；WSL 里的 `orca account select` 只改 WSL 运行时（12-16 实测），读（`account list`）两边都行。
-- 账号、版本观察、界面回读等 03-05 脚本在 WSL 和 Windows 都能直接跑，写法见各参考页。
+- Windows 03-05 根为 `D:/ws/03-env/03-05-codex-env-win`，已运行 WSL 从 `/mnt/d/ws/03-env/03-05-codex-env-win` 读。原生记录、回执和状态目录均以对应主机为准。
 
 ## 边界
 

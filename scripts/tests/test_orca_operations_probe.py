@@ -46,6 +46,11 @@ class Online(unittest.TestCase):
             self.assertNotIn('Authorization', headers)
             self.assertEqual(headers.get('User-agent'), 'orca-doc-check/1.0')
 
+    def test_excludes_raw_root_and_unknown_index(self):
+        links = "[root](https://orca.dev/docs) [raw](https://orca.dev/docs/raw) [other](https://orca.dev/docsx)"
+        self.assertEqual(probe.online(opener_for({probe.DOCS_INDEX: links}))["docs_pages"], 1)
+        self.assertIsNone(probe.online(opener_for({probe.DOCS_INDEX: "invalid"}))["docs_pages"])
+
     def test_failures_are_unknown_not_zero(self):
         out = probe.online(opener_for({}))
         self.assertEqual(out, {'docs_pages': None, 'docs_index_sha': None, 'latest_release': None})

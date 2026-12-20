@@ -26,13 +26,13 @@
 
 | 命令（`python3 -B /mnt/d/ws/03-env/03-05-codex-env-win/scripts/orca_version_watch.py …`） | 作用 |
 | --- | --- |
-| `docs status` | 抓 `llms.txt` 和各 raw 页，对照基线，报 `coverage`（full / part / skim / unread）、`changed`、`new`、`removed`、`unreviewed`、`unreachable`；联网只读，只带通用客户端名 |
-| `docs mark <页>[,<页>] <full\|part\|skim\|unread>`（或 `--map 文件`） | 读完后登记阅读状态并记当前指纹；抓不到的页拒绝登记 |
-| `docs accept-changed` | 读完变化页后重记指纹，并去掉已下线页 |
+| `docs status` | 抓 `llms.txt` 和各 raw 页，对照基线，报 `coverage`（full / part / skim / unread）、`changed`、`new`、`absent_from_index`、`unreviewed`、`unreachable`；联网只读，只带通用客户端名 |
+| `docs mark KEY full --reviewed SNAPSHOT --note 依据` | 仅审阅授权内按实际阅读程度登记，新增页先逐页标记 |
+| `docs accept-changed --reviewed SNAPSHOT --note 依据` | 全部审完才确认索引和已有页。缺页、抓取不全、快照变化均保留，不能据此删页 |
 | `settings status` | 从档案数据库复制副本只读，报设置键总数、分类（m 已在矩阵 / n 本轮评估 / i 无关）和 `new`、`removed`；值不落文件 |
 | `settings accept <m\|n\|i> <键>[,<键>]`（或 `--map 文件`） | 评估新键后登记分类 |
 
-读法：状态是会话自评，不是独立验收；指纹只证明“页面没变”，不证明“读懂了”。2026-12-16 夜现状：75 页**全部 full**（晚间第一版是 26 / 17 / 32 / 0，夜间把后 49 页整页读完，笔记在架构基线第十三节）；303 键 = m 38 / n 81 / i 184。以后只要 `docs status` 报 `changed` 或 `new`，读那几页再 `docs accept-changed` / `docs mark`；官方技能参考页（`orca skills get orca-cli --reference …`、`orchestration` 的参考页）随版本现取，不进指纹，升级后重读。已通读：`orca-cli` 主技能、`automations`、`bots`、`orchestration` 全部；只看过标题：browser / composio / google-setup / plugins / slack-cards / bot-import（任务触发时再读）。
+读法：状态是会话自评，不是独立验收；指纹只证明“页面没变”，不证明“读懂了”。2026-12-16 夜现状：75 页**全部 full**（晚间第一版是 26 / 17 / 32 / 0，夜间把后 49 页整页读完，笔记在架构基线第十三节）；303 键 = m 38 / n 81 / i 184。以后只要 `docs status` 报 `changed` 或 `new`，按[版本流程](version-change.md)核完整快照与授权再登记；官方技能参考页（`orca skills get orca-cli --reference …`、`orchestration` 的参考页）随版本现取，不进指纹，升级后重读。已通读：`orca-cli` 主技能、`automations`、`bots`、`orchestration` 全部；只看过标题：browser / composio / google-setup / plugins / slack-cards / bot-import（任务触发时再读）。
 
 ## 更新说明（发布说明）与议题
 
@@ -48,7 +48,7 @@
 | 证据 | 取法 | 注意 |
 | --- | --- | --- |
 | 版本 | `orca --version`；`orca status --json` 的 `result.runtime.appVersion` | 命令行版本与运行中的应用版本可不同，分列 |
-| 命令清单 | `orca agent-context --json`（1.4.311：440 条） | 没有 `settings` 命令；用 probe.py 保存前后快照比较 |
+| 命令清单 | `orca agent-context --json`（1.4.315 实读 442 条） | 没有 `settings` 命令；用 probe.py 保存前后快照比较 |
 | 设置现值与历史 | Orca 档案数据库只读回读，见[界面操作与回读](gui-and-readback.md) | 不直接写；每小时一份备份可看某项设置在哪个小时变的 |
 | 账号与额度 | `orca account list --json` | 见[账号与额度](accounts-and-quota.md) |
 | 模型目录 | Windows 侧 `orca agent models --agent codex`（WSL 里会报 capability_unsupported） | 随活动账号变化 |
