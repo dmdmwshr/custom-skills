@@ -3,7 +3,7 @@
 ## 2026-12-20 事项 83｜Orca 1.4.315 对象、监测与续办（受管源待验）
 
 - 原架构会话交办，Claude 周限，Windows Codex 经已运行的配对 WSL 在原目录接续。实际 gpt-6.3-astra high。原仓 main `2d0ef8d35a3e7ac709fc07b2ad1463d28bcd8561` 为本次全部源文件和测试的精确改前值，按该提交与原路径取回。本文件原索引 `6dd4e1d14581eb5f77e5445bc1c27fc01060fc12`，原工作区 `6fcb74c6b6b5b66561e05decce03246c28e3ac75`，只新增本节，保留其他在途差异。
-- orca-operations-diagnostics 原 2026-12-17.1，agent-collaboration 原无版本，dispatch-brief、quota-handoff 原 2026-12-18.2，verify-and-rework 原 2026-12-18.1。本次五项统一 2026-12-20.1。修正探针把 raw 根计为第 76 页，补对象关联、项目直开、归并、关闭归档、额度预约和自动化最高 Sol。监测 656de45c 每日 08:52 仍只报告，沿事项 83 原架构聊天主责，新回合待验。详见 Windows 03-05 `docs/orca-objects.md` 和提交 e8795fd、353cd02、fc4d35e。
+- orca-operations-diagnostics 原 2026-12-17.1，agent-collaboration 原无版本，dispatch-brief、quota-handoff 原 2026-12-18.2，verify-and-rework 原 2026-12-18.1。本次五项统一 2026-12-20.1。修正探针把 raw 根计为第 76 页，补对象关联、项目直开、归并、关闭归档、额度预约和自动化最高 Sol。监测 656de45c 每日 08:52 仍只报告，沿事项 83 原架构聊天主责，主责已切 Sol medium 新回合，已回读原定义，尚无自然运行。详见 Windows 03-05 `docs/orca-objects.md` 和提交 e8795fd、353cd02、fc4d35e。
 - 复验用 `python3 -B -m unittest scripts.tests.test_orca_operations_probe scripts.tests.test_ai_platforms`，39 项通过，另核五份元数据、相对引用、平台映射和总调度源文件。公开索引实取 75 页，latest 返回 v1.4.316，未评估该版。Windows CLI 与运行端 1.4.315，官方 orca-cli、orca-computer-use、orchestration 仅预演，均 keep。
 - 待验后另按受管流程发布。通用两项核 Windows Codex、借用其技能路径的 OpenCode 与 WSL Claude。总调度三项走 `scripts/publish_bot_skills.py` 独立发布，核 Bot 家目录和目标客户端链接。分开核源提交、发布副本、安装树哈希与新进程发现，不能推定旧会话更新。未推送、安装、改账号、调度或正式状态，未验证自然运行、实投、归档恢复和新进程加载。
 

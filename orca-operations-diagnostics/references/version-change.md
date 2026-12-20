@@ -4,7 +4,7 @@
 
 Windows 根 `D:/ws/03-env/03-05-codex-env-win`，已运行 WSL 用 `/mnt/d/ws/03-env/03-05-codex-env-win`。先读 `docs/orca-objects.md` 的对象表、19 页清单及取证方法。2026-12-20 只读核实 CLI 与运行端均 1.4.315，`agent-context --json` 442 项。索引实取 75 页，其中 56 相同、19 变化。历史 full 75 不代表新版整页已审。设置 303 → 308，新增 experimentalSlackQuestionCards、keepScreenOn、mobileEmulatorAndroidClipboardSync、nativeChatBackgroundCompaction、nativeChatProviders。数字随版本重查。
 
-- 只复用自动化 `656de45c-d275-42fb-8e45-be26a31ccf77`，每日北京时间 08:52，事项 83 由原架构聊天 `178a084a-c786-4b36-aee9-b9606a940cc2` 主责。12 月 20 日核到原配置为固定聊天，按自动化最高 Sol 的新令，拟沿原 ID 和 Bot 用 Codex Sol medium 新回合，结果回原事项评论，是否已切以原生 show 和 runs 为准。预检外层 180 秒、内部采集 120 秒。无变化跳过，有变化或采集失败只报告。旧心跳和它的看门已停，独立议题观察另查。不要恢复、另建、改绑或手动触发。
+- 只复用自动化 `656de45c-d275-42fb-8e45-be26a31ccf77`，每日北京时间 08:52，事项 83 由原架构聊天 `178a084a-c786-4b36-aee9-b9606a940cc2` 主责。12 月 20 日主责按自动化最高 Sol 的新令，沿原 ID 和总调度 Bot 从固定聊天改为 Codex Sol medium 新回合，结果回原事项评论。已读原生 show、活动链接和提示词，runs 当时为空，实跑和送达另核。预检外层 180 秒、内部采集 120 秒。无变化跳过，有变化或采集失败只报告。旧心跳和它的看门已停，独立议题观察另查。不要恢复、另建、改绑或手动触发。
 - 用 `automations show` 和 `runs --id` 对原记录 [分段核对](automations.md)。Windows 根下 `python -B -X utf8 scripts/orca_prechecks/orca_version_watch_precheck.py --pending` 查票，`--observe` 只读复核。版本与完整快照决定指纹，版本降级及同版再变也检查。相同变化待证 24 小时再查，缺证才换票补报。
 - 只在有确认授权且对应独立回复完成后用 `--notified <票号> --receipt <运行 UUID>`。脚本回读原生自动化、目标、运行、预检输出和完整回复，拒绝旧票、错配、在途、共享或截断回复。定时只报告，禁止自行签收，满 24 小时由预检另行回查。送达不证明人已读，也不清审阅标记。
 
