@@ -110,6 +110,14 @@ r8 只认两种凭据：网关/受信宿主证明的受管身份（`--run-key`�
 
 测试 `test_r9_host_credentials.py`（i1–i10）；变异对照见 r9 报告。
 
+### r10：停写判定认进程创建时间，进程号被复用不再误拒（消防业务请求）
+
+- **根因**：Windows 上守卫的 `_start_token` 读 `/proc`，恒为空，原写入进程退出后进程号被别的进程占用，`_stop_established`（结清、中断恢复）按“仍在”拒绝（`ORIGINAL_WRITER_NOT_PROVEN_STOPPED`）。
+- **记录**：Windows 上写入意图、持有标记、项目意图的 `start` 记 `win-ms:<进程创建时间，Unix 纪元毫秒>`（与 01-04 项目端 `t07_host` 早先写的格式相同，读 `GetProcessTimes`）；Linux 仍是 `/proc` 起始计数，格式不变。
+- **判定**（`_windows_process_state(..., token)`，`_process_alive`，`process_exists(pid, token)`）：仅当操作系统证明该进程号现在无进程、进程已退出，或**读得到**的创建时间与记录相差超过 2 毫秒（另一个进程），才算原进程已停。记录里没有创建时间（旧记录、别种标记、损坏标记）、进程在跑但创建时间读不到、查询被拒绝或失败，一律按原判定（在跑即在，拒绝方向）。POSIX 读取者遇到 `win-ms:` 标记同样当作“无标记”，不会误判已停。
+- **其他同类判定**：`nightly bind` 的派发进程号可附 `runnerStart`（`--runner-start`；绑定自己的进程号时自动读取），`execution_stopped` 与 `bind-end` 的 Windows 回退据此判进程号复用；没有则按原判定。`nightly._pid_alive`（Linux，核命令行含运行器名）、`clear_foreign_hold`（凭点名的停写证明，不查进程）、持有标记接管（内核锁已证同机无持有者）不依赖进程号，不改。
+- 项目端换版后可删掉对 `_start_token` / `_process_alive` 的包装（`_pin_writer_identity`）。测试 `test_r10_pid_start_time.py`。
+
 ### r7 独验退回三项的修复（并入 r8）
 
 - `guarded_call` 首次解析目标遇 I/O 错误：原先吞掉异常、不持锁就调用写函数；现在调用前以 `TARGET_DRIFT` 拒绝，函数自身的参数错误仍由函数报告。`source_intake` 的批次状态、载荷文件、预检同理（`_resolved_projects/_payload_of/_preflight_intake`）。测试 e1 e2 e7。

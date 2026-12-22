@@ -2729,6 +2729,7 @@ def build_parser() -> argparse.ArgumentParser:
     nightly.add_argument("--session-id", help="bind：执行本轮的模型会话标识")
     nightly.add_argument("--receipt", help="bind/bind-end：派发入口为这次执行写的回执路径")
     nightly.add_argument("--runner-pid", type=int, help="bind：派发入口进程号")
+    nightly.add_argument("--runner-start", default="", help="bind：该进程的创建时间标记（Windows 为 win-ms:<毫秒>，Linux 为 /proc 起始计数），供判断进程号被别的进程复用；取不到可省略，按原判定（拒绝方向）")
     nightly.add_argument("--runner", default="claude-exec")
     nightly.add_argument("--run-key", default="", help="写入类动作（checkpoint/finish/observe/coverage/delay-cause…）：本会话 bind 返回的执行运行键；运行通道有未结束的绑定执行时，匿名写入被拒绝。bind-end：被结束的那次执行自己的运行键（与 --authorization 二选一，匿名结束一律拒绝）；飞书云写入同样必须带")
     nightly.add_argument("--note", default="")
@@ -3276,7 +3277,7 @@ def nightly_command(args: argparse.Namespace) -> None:
             if not (args.session_id and args.receipt and args.runner_pid):
                 raise RegistryError("bind 需要 --session-id、--receipt、--runner-pid")
             result = module.bind(root, day or today, session_id=args.session_id, receipt=args.receipt,
-                                 runner_pid=args.runner_pid, runner=args.runner, note=args.note)
+                                 runner_pid=args.runner_pid, runner=args.runner, note=args.note, runner_start=args.runner_start)
         elif args.action == "bind-end":
             if not (args.receipt and args.state and args.date):
                 raise RegistryError("bind-end 需要 --date、--receipt、--state")

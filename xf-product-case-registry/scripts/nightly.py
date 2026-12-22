@@ -1003,7 +1003,7 @@ def coverage_state(root: Path, *, today: str) -> dict[str, Any]:
 @_lane_guarded("bind", claim=True, needs_host=True, who=lambda day, args, kwargs: write_guard.WriterIdentity(lane=day, actor=str(kwargs.get("session_id", ""))))
 @_under_begin_lock
 def bind(root: Path, day: str, *, session_id: str, receipt: str, runner_pid: int, runner: str = "claude-exec", note: str = "",
-         now: datetime | None = None) -> dict[str, Any]:
+         now: datetime | None = None, runner_start: str = "") -> dict[str, Any]:
     """Bind the executing model session to this run. Same session and receipt again is a no-op; a resumed
     session comes with a new receipt and is a new execution."""
     path = _run_dir(root, day) / "run.json"
@@ -1026,6 +1026,11 @@ def bind(root: Path, day: str, *, session_id: str, receipt: str, runner_pid: int
         raise NightlyError(f"手工运行 {day} 已有未记终态的绑定执行（会话 {live[0]['sessionId']}）：只有一个写入执行可绑定；先对账并 bind-end，再续办绑定")
     item = {"sessionId": session_id, "receipt": receipt, "runnerPid": runner_pid, "runner": runner,
             "boundAt": (now or now_shanghai()).astimezone(SHANGHAI).isoformat(timespec="seconds")}
+    # r10: the dispatcher's start time travels with its pid (``win-ms:<ms>`` on Windows, the /proc start tick on Linux), so a pid reused after the runner exited
+    # is not mistaken for it. Given by the caller that knows the process; read here only for this very process (never a guess across process namespaces).
+    start = (runner_start or "").strip() or (write_guard._start_token(runner_pid) if runner_pid == os.getpid() else "")
+    if start:
+        item["runnerStart"] = start
     if note:
         item["note"] = note
     executions.append(item)
@@ -1061,8 +1066,10 @@ def bind_end(root: Path, day: str, *, receipt: str, state: str, detail: str = ""
     if item.get("endedAt"):
         return {"status": "ALREADY_ENDED", "date": day, "execution": item, "wrote": False}
     stopped = write_guard.execution_stopped(item)
-    if stopped is None and item.get("runnerPid") and write_guard.on_windows() and write_guard.process_exists(int(item["runnerPid"])) is False:
-        stopped = True                                    # Windows python cannot read the command line, but the OS can say the process no longer exists (a live or reused pid stays unproven)
+    if stopped is None and item.get("runnerPid") and write_guard.on_windows():
+        pid_args = (int(item["runnerPid"]), str(item["runnerStart"])) if item.get("runnerStart") else (int(item["runnerPid"]),)    # a record without a creation time is asked exactly as before r10
+        if write_guard.process_exists(*pid_args) is False:
+            stopped = True                                    # Windows python cannot read the command line, but the OS can say the process no longer exists, or (r10, with the recorded creation time) that the pid is another process; a live runner, a record without a creation time and a denied query stay unproven
     if item.get("runnerPid") and stopped is False:
         raise write_guard.GuardRefused("ORIGINAL_WRITER_NOT_PROVEN_STOPPED", f"执行 {execution_key(item)} 的派发进程仍在运行：先核实际停止再记终态")
     if stopped is not True and not authorization:
@@ -1144,6 +1151,8 @@ def execution_problems(item: Any, *, strict_end: bool = True) -> list[str]:
     pid = item.get("runnerPid")
     if pid is not None and (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0):
         problems.append("执行条目的 runnerPid 不是正整数")
+    if item.get("runnerStart") is not None and (not isinstance(item["runnerStart"], str) or not item["runnerStart"].strip()):
+        problems.append("执行条目的 runnerStart 不是非空文本")
     ended = item.get("endedAt")
     if ended in (None, ""):
         if item.get("endState") not in (None, ""):

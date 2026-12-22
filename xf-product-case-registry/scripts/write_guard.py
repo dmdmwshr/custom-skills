@@ -261,10 +261,51 @@ def _now() -> str:
     return datetime.now(SHANGHAI).isoformat(timespec="seconds")
 
 
+WIN_MS = "win-ms:"            # r10: the Windows start-time token ``win-ms:<creation time, ms since the Unix epoch>`` (same text the 01-04 host adapter wrote)
+START_TOLERANCE_MS = 2        # a creation time read twice may differ by the rounding of the float seconds some readers (psutil) report
+_FILETIME_TO_UNIX_100NS = 116444736000000000
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def _windows_start_ms(kernel32: Any, ctypes_module: Any, handle: Any) -> int | None:
+    """The creation time of an opened process in ms since the Unix epoch, or ``None`` when the OS would not say (denied, any failure)."""
+    created, exited, kernel, user = (ctypes_module.c_ulonglong() for _ in range(4))
+    if not kernel32.GetProcessTimes(handle, ctypes_module.byref(created), ctypes_module.byref(exited), ctypes_module.byref(kernel), ctypes_module.byref(user)):
+        return None
+    return int(round((int(created.value) - _FILETIME_TO_UNIX_100NS) / 10000))
+
+
+def _windows_start_token(kernel32: Any, ctypes_module: Any, pid: int) -> str:
+    """``win-ms:<ms>`` for a running process of this host, ``""`` when it cannot be read (no process, denied, any failure): a record without a token is judged
+    as before - a running pid is alive."""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        started = _windows_start_ms(kernel32, ctypes_module, handle)
+        return f"{WIN_MS}{started}" if started is not None else ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _recorded_start_ms(token: str) -> int | None:
+    """The creation time a ``win-ms:`` token records; ``None`` for no token, another kind of token, or a damaged one (all judged as "no token")."""
+    if not isinstance(token, str) or not token.startswith(WIN_MS):
+        return None
+    try:
+        return int(token[len(WIN_MS):])
+    except ValueError:
+        return None
+
+
 def _start_token(pid: int) -> str:
     try:
+        if on_windows():
+            import ctypes
+
+            return _windows_start_token(ctypes.windll.kernel32, ctypes, int(pid))
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-    except (OSError, IndexError):
+    except (OSError, IndexError, ValueError, AttributeError):
         return ""
 
 
@@ -272,18 +313,28 @@ ERROR_INVALID_PARAMETER = 87            # what OpenProcess reports for a pid tha
 STILL_ACTIVE = 259
 
 
-def _windows_process_state(kernel32: Any, last_error: Any, ctypes_module: Any, pid: int) -> bool | None:
-    """``True`` (running), ``False`` (the OS says there is no such process or it has exited), ``None`` (the query itself failed - access
-    denied, any other error). Only "no such process" (``ERROR_INVALID_PARAMETER``) and a read exit code other than ``STILL_ACTIVE`` mean
-    stopped; a denied or failed query never does (r7). ``kernel32`` / ``last_error`` are injectable so the failures can be tested."""
-    handle = kernel32.OpenProcess(0x1000, False, int(pid))
+def _windows_process_state(kernel32: Any, last_error: Any, ctypes_module: Any, pid: int, token: str = "") -> bool | None:
+    """``True`` (running), ``False`` (the OS says there is no such process, it has exited, or - r10 - the pid now belongs to a process created at another
+    time than the recorded ``win-ms:`` token), ``None`` (the query itself failed - access denied, any other error). Only "no such process"
+    (``ERROR_INVALID_PARAMETER``), a read exit code other than ``STILL_ACTIVE`` and a *readable* creation time that differs from the recorded one mean
+    stopped; a denied or failed query never does (r7), and a record without a creation time (an older record, another kind of token) or a creation time
+    that cannot be read keeps the refusing answer: a running pid is alive. ``kernel32`` / ``last_error`` are injectable so the failures can be tested."""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
     if not handle:
         return False if last_error() == ERROR_INVALID_PARAMETER else None
     try:
         code = ctypes_module.c_ulong()
         if not kernel32.GetExitCodeProcess(handle, ctypes_module.byref(code)):
             return None
-        return code.value == STILL_ACTIVE
+        if code.value != STILL_ACTIVE:
+            return False
+        recorded = _recorded_start_ms(token)
+        if recorded is None:
+            return True
+        current = _windows_start_ms(kernel32, ctypes_module, handle)
+        if current is None:
+            return True                                      # running, but its creation time cannot be read: not proven to be another process
+        return abs(current - recorded) <= START_TOLERANCE_MS
     finally:
         kernel32.CloseHandle(handle)
 
@@ -302,7 +353,7 @@ def _process_alive(pid: int, token: str) -> bool | None:
     if on_windows():
         import ctypes
 
-        return _windows_process_state(ctypes.windll.kernel32, ctypes.GetLastError, ctypes, pid)      # GetLastError right after the failed call, same thread
+        return _windows_process_state(ctypes.windll.kernel32, ctypes.GetLastError, ctypes, pid, token)      # GetLastError right after the failed call, same thread
     if not Path("/proc").is_dir():
         return None
     try:
@@ -315,7 +366,9 @@ def _process_alive(pid: int, token: str) -> bool | None:
         current = stat.rsplit(")", 1)[1].split()[19]
     except IndexError:
         return None
-    return current == token if token else True
+    if not token or token.startswith(WIN_MS):                      # no token, or a Windows token that a POSIX reader cannot compare: judged as "no token"
+        return True
+    return current == token
 
 
 def _journal_path(root: Path, target: str) -> Path:
@@ -681,12 +734,16 @@ def execution_stopped(item: dict[str, Any]) -> bool | None:
         return True
     nightly = _nightly()
     alive = nightly._pid_alive(int(item.get("runnerPid") or 0), str(item.get("runner") or "claude-exec")) if item.get("runnerPid") else None
+    start = str(item.get("runnerStart") or "")
+    if start and item.get("runnerPid") and alive is not False and _process_alive(int(item["runnerPid"]), start) is False:
+        return True               # r10: the pid is recorded with its creation time and the OS shows no process, or another one, there now
     return None if alive is None else (not alive)
 
 
-def process_exists(pid: int) -> bool | None:
-    """Does this process still exist on this host? ``False`` is the only proof the OS gives where the command line cannot be read (Windows python)."""
-    return _process_alive(int(pid), "")
+def process_exists(pid: int, token: str = "") -> bool | None:
+    """Does this process still exist on this host? ``False`` is the only proof the OS gives where the command line cannot be read (Windows python).
+    r10: with the ``win-ms:`` creation time recorded for the pid, a pid now held by a process created at another time is gone too."""
+    return _process_alive(int(pid), token)
 
 
 def human_started(run: dict[str, Any] | None) -> bool:
