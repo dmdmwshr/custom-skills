@@ -43,11 +43,13 @@ if __package__:
     from . import feishu_source_sync as sync
     from . import feishu_stats
     from . import field_policy
+    from . import write_guard
 else:
     import feishu_plans as plans
     import feishu_source_sync as sync
     import feishu_stats
     import field_policy
+    import write_guard
 
 MIRROR_DIR = "飞书镜像"
 MIRROR_SCHEMA = "FeishuMirrorReportV1"
@@ -61,8 +63,9 @@ def _atomic(path: Path, value: Any) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + ".tmp")
     text = json.dumps(value, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
-    with temp.open("w", encoding="utf-8") as stream:
-        stream.write(text)
+    write_guard.note_replace(path, text.encode("utf-8"))      # expected digest journaled before the replacement (crash read-back)
+    with temp.open("wb") as stream:
+        stream.write(text.encode("utf-8"))
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temp, path)
@@ -87,9 +90,36 @@ def _run_snapshot(root: Path, day: str, name: str, tag: str, run_key: str) -> Pa
     return root / "每日快照" / day / f"{name}-{TAGS[tag]}-{run_key}.json"
 
 
-def mirror_table(*, base: str, table_name: str, table_id: str, fields: dict[str, dict[str, Any]], facts: dict[str, dict[str, Any]],
+def _mirror_targets(day: str, tag: str, run_key: str) -> list[str]:
+    """The shared baseline / change log and (pre / post) this execution's own snapshot files."""
+    wanted = [write_guard.target_key("mirror", "baseline")]
+    if tag != "day":
+        wanted.append(write_guard.target_key("mirror", "run", day, tag, run_key))
+    return wanted
+
+
+def _mirror_writer(runtime: Path, day: str, tag: str, run_key: str, lane: str = "") -> dict[str, Any]:
+    """Who writes the files of a mirror call. The legacy daily mirror (``day``) is manual maintenance. A pre/post snapshot belongs to one
+    execution: when ``run_key`` is an execution of lane ``day`` the writer is that execution (current generation, and on the regular lane the
+    trusted host - the same rules as ``nightly record-snapshot``); otherwise the lane's live execution (if any) refuses an anonymous writer."""
+    if tag == "day":
+        return {}
+    who = write_guard.identity_for_run_key(runtime, lane or day, run_key)
+    return {"identity": who} if who is not None else {"lanes": write_guard.lanes_of_day(runtime, lane or day)}
+
+
+def mirror_table(**kwargs: Any) -> dict[str, Any]:
+    """Guarded entry (CLI or direct call): the mirror files of this table change under the same-target guard (see ``_mirror_table``)."""
+    runtime = Path(kwargs["root"]).parent
+    tag, day, run_key = kwargs.get("tag", "day"), kwargs["day"], kwargs.get("run_key", "")
+    with write_guard.guarded(runtime, _mirror_targets(day, tag, run_key), action=f"mirror.{tag}:{day}:{run_key or '-'}:{os.urandom(4).hex()}",
+                             **_mirror_writer(runtime, day, tag, run_key, kwargs.get("lane", ""))):
+        return _mirror_table(**kwargs)
+
+
+def _mirror_table(*, base: str, table_name: str, table_id: str, fields: dict[str, dict[str, Any]], facts: dict[str, dict[str, Any]],
                  transport: Any, ledger: sync.Ledger | None, root: Path, label: str, day: str, observed_at: str,
-                 tag: str = "day", run_key: str = "", contract_sha: str = "") -> dict[str, Any]:
+                 tag: str = "day", run_key: str = "", contract_sha: str = "", lane: str = "") -> dict[str, Any]:
     """Mirror one table; returns its part of the report. Reads Feishu once; writes only under ``root``.
 
     ``tag`` ``pre`` / ``post`` write an independent snapshot for this execution (``run_key``) that is never overwritten: a
@@ -182,9 +212,10 @@ def mirror_table(*, base: str, table_name: str, table_id: str, fields: dict[str,
     if changes:
         log = root / "变更记录" / f"{day}.jsonl"
         log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("a", encoding="utf-8") as stream:
-            for change in changes:
-                stream.write(json.dumps({"at": observed_at, **change}, ensure_ascii=False, sort_keys=True) + "\n")
+        block = "".join(json.dumps({"at": observed_at, **change}, ensure_ascii=False, sort_keys=True) + "\n" for change in changes).encode("utf-8")
+        write_guard.note_append(log, block)
+        with log.open("ab") as stream:
+            stream.write(block)
             stream.flush()
             os.fsync(stream.fileno())
     return {"table": name, "rows": len(current), "fields": len(fields), "firstMirror": previous is None, "changes": len(changes),
@@ -258,7 +289,7 @@ def pre_gate(*, contract_path: Path, contract_sha: str, sections: list[str | Non
 
 def mirror(*, contract_path: Path, contract_sha: str, sections: list[str | None], targets: dict[str | None, dict[str, str]], transport: Any,
            business_root: Path, ledger_dir: Path | None, day: str, isolated_test_ledger: bool = False,
-           tag: str = "day", run_key: str = "") -> dict[str, Any]:
+           tag: str = "day", run_key: str = "", lane: str = "") -> dict[str, Any]:
     """Mirror every table that has a stable key and brigade-maintained fields, in each listed contract section.
 
     ``tag`` is ``day`` (the legacy daily snapshot), ``pre`` or ``post`` (one immutable snapshot per execution, ``run_key`` required).
@@ -273,10 +304,13 @@ def mirror(*, contract_path: Path, contract_sha: str, sections: list[str | None]
     root = Path(business_root) / "运行记录" / MIRROR_DIR
     observed_at = sync.now()
     tables: list[dict[str, Any]] = []
-    for section, table_name, table_id, fields, facts, base in _mirror_plan(contract_path, contract_sha, sections, targets):
-        tables.append(mirror_table(base=base, table_name=table_name, table_id=table_id, fields=fields, facts=facts,
-                                   transport=transport, ledger=ledger, root=root, label=SECTION_NAMES.get(section, section or MAIN),
-                                   day=day, observed_at=observed_at, tag=tag, run_key=run_key, contract_sha=contract_sha))
+    # the shared baseline / change log and (pre / post) this execution's own snapshot files: one holder at a time, until read back and committed
+    with write_guard.guarded(Path(business_root) / "运行记录", _mirror_targets(day, tag, run_key), action=f"mirror.{tag}:{day}:{run_key or '-'}:{os.urandom(4).hex()}",
+                             **_mirror_writer(Path(business_root) / "运行记录", day, tag, run_key, lane)):
+        for section, table_name, table_id, fields, facts, base in _mirror_plan(contract_path, contract_sha, sections, targets):
+            tables.append(mirror_table(base=base, table_name=table_name, table_id=table_id, fields=fields, facts=facts,
+                                       transport=transport, ledger=ledger, root=root, label=SECTION_NAMES.get(section, section or MAIN),
+                                       day=day, observed_at=observed_at, tag=tag, run_key=run_key, contract_sha=contract_sha, lane=lane))
     quiet = not any(t["changes"] or t["factDrift"] or t["problems"] for t in tables)
     return {"schema": MIRROR_SCHEMA, "day": day, "tag": tag, "runKey": run_key, "readAt": observed_at, "externalCalls": "read-only",
             "mirrorRoot": str(root), "reusedAll": bool(tables) and all(t.get("reused") for t in tables), "tables": tables, "quiet": quiet, "status": "OK" if not any(t["factDrift"] or t["problems"] for t in tables) else "ATTENTION"}

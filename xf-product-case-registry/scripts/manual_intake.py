@@ -14,11 +14,13 @@ from typing import Any
 from pypdf import PdfReader
 
 if __package__:
+    from . import write_guard
     from . import image_pdf
     from . import name_search as names
     from . import source_intake as source
     from . import workspace_state as ws
 else:
+    import write_guard
     import image_pdf
     import name_search as names
     import source_intake as source
@@ -72,6 +74,7 @@ def _png_dimensions(path: Path) -> list[int]:
     raise ws.WorkspaceStateError("PNG 截图不完整或校验失败")
 
 
+@write_guard.guarded_call("manual.accept", layout_of=lambda a: a["layout"], targets_of=lambda a: [write_guard.target_key("case", str(a["review"]["projectNo"]))])
 def accept(layout: Any, review: dict[str, Any]) -> dict[str, Any]:
     """Receive a reviewed pair, preserving user inputs and existing workflow state."""
     if review.get("schemaVersion") != "ManualCaseIntakeV1":
@@ -321,6 +324,7 @@ def _baseline_packages(layout: Any, record: dict[str, Any]) -> list[Path]:
     return list(found.values())
 
 
+@write_guard.guarded_call("manual.resolve-pending", layout_of=lambda a: a["layout"], targets_of=lambda a: [write_guard.target_key("case", str(a["project"]))])
 def resolve_pending(layout: Any, project: str, intake_id: str | None = None) -> dict[str, Any]:
     """Compare PENDING_COMPARISON manual material with earlier generations and continue.
 
@@ -475,6 +479,7 @@ def _resolve_one(
     }
 
 
+@write_guard.guarded_call("manual.acknowledge-gaps", layout_of=lambda a: a["layout"], targets_of=lambda a: [write_guard.target_key("case", str(a["project"]))])
 def acknowledge_gaps(layout: Any, project: str, reason: str) -> dict[str, Any]:
     """Record explicit user direction; retain gaps and bind the precise current list."""
     project = ws._project_no(project)
@@ -513,6 +518,7 @@ def _recorded(layout: Any, value: str) -> Path:
     return layout.root / str(value).replace("\\", "/")
 
 
+@write_guard.guarded_call("manual.rebind-evidence", layout_of=lambda a: a["layout"], targets_of=lambda a: [write_guard.target_key("case", str(a["project"]))])
 def rebind_classification_evidence(
     layout: Any, project: str, intake_id: str, reason: str
 ) -> dict[str, Any]:

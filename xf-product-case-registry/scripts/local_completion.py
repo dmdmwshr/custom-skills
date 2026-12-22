@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
+    from . import write_guard
     from . import (
         amendment,
         local_brigade,
@@ -25,6 +26,7 @@ if __package__:
     )
     from . import workspace_state as ws
 else:
+    import write_guard
     import amendment
     import local_brigade
     import local_validity
@@ -376,6 +378,7 @@ def write_verification(api: Any, layout: Any, project: str, proof: dict) -> tupl
     return path, status
 
 
+@write_guard.guarded_call("local.verify-and-archive", layout_of=lambda a: a["layout"], targets_of=lambda a: [write_guard.target_key("case", str(a["project"]))])
 def verify_and_archive(api: Any, layout: Any, project: str, *, archive: bool) -> dict[str, Any]:
     """Run the full local lifecycle tail: verify, record, then archive (unless disabled)."""
     record = (ws.load_waterline(layout).get("cases") or {}).get(project)

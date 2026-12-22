@@ -38,6 +38,7 @@ def snapshot(root: Path) -> dict[str, str]:
         if p.is_file()
         else "DIR"
         for p in sorted(root.rglob("*"))
+        if "写入保护" not in p.parts            # the write guard's journal is bookkeeping, not business content
     }
 
 

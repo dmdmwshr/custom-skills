@@ -262,6 +262,7 @@ from datetime import datetime, timedelta
 
 import scripts.nightly as nightly
 import scripts.registry_cli as registry_cli
+import scripts.write_guard as write_guard
 
 DAY = "2026-11-23"
 
@@ -274,8 +275,9 @@ def _gate_setup(tmp_path, contract):
 
 
 def _register(runtime, key, report, contract):
-    return nightly.record_snapshot(runtime, DAY, tag="pre", run_key=key, contract_sha=_sha(contract),
-                                   files={t["table"]: {"file": t["snapshotFile"], "sha256": t["snapshotSha256"]} for t in report["tables"]})
+    with write_guard.session(write_guard.WriterIdentity(lane=DAY, run_key=key)):          # the executing session presents its own generation
+        return nightly.record_snapshot(runtime, DAY, tag="pre", run_key=key, contract_sha=_sha(contract),
+                                       files={t["table"]: {"file": t["snapshotFile"], "sha256": t["snapshotSha256"]} for t in report["tables"]})
 
 
 def _gate(tmp_path, contract, runtime, key):
@@ -348,7 +350,7 @@ def test_a_cut_short_pre_is_finished_before_any_write_but_never_completed_after_
     for f in sorted(day_dir.glob("*-写前-*.json"))[1:]:
         f.unlink()                                                                                   # 再次被截断；这次账本已有绑定后的写入
     _write_ledger_event(runtime, (datetime(2026, 11, 23, 2, 30, tzinfo=nightly.SHANGHAI)).isoformat())
-    with pytest.raises(registry_cli.RegistryError, match="不能事后补取"):
+    with write_guard.session(write_guard.WriterIdentity(lane=DAY, run_key=key)), pytest.raises(registry_cli.RegistryError, match="不能事后补取"):
         registry_cli._refuse_pre_after_writes(_args(tmp_path, contract, key), mirror, nightly, targets)
     run = nightly._load(nightly._run_dir(runtime, DAY) / "run.json", None)
     record = run["mirrorSnapshots"]["preIncomplete"][key]

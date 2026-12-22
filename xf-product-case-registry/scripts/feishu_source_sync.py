@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
+import dataclasses
 import getpass
 import hashlib
 import json
@@ -50,6 +52,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 if __package__:
+    from . import write_guard
     from . import case_lifecycle
     from . import field_policy
     from . import field_validation as fv
@@ -59,6 +62,7 @@ if __package__:
     from . import record_dates
     from . import workspace_state as _ws
 else:
+    import write_guard
     import case_lifecycle
     import field_policy
     import field_validation as fv
@@ -605,6 +609,7 @@ class LarkCliTransport:
         return parse_get_response(self._run(args), record_ids)
 
     def upsert(self, base: str, table: str, record_id: str, fields: dict[str, Any]) -> dict[str, Any]:
+        _authorise_cloud_write(base, table, record_id=record_id, what="飞书更新记录")
         body = self._run(
             ["+record-upsert", "--base-token", base, "--table-id", table, "--record-id", record_id,
              "--json", json.dumps(fields, ensure_ascii=False)]
@@ -683,6 +688,8 @@ class LarkCliTransport:
         """``+record-delete`` for exactly these ids (high-risk write: only ``feishu_scope_retire`` calls it, after its checks)."""
         if not record_ids or len(set(record_ids)) != len(record_ids) or any(not str(r).startswith("rec") for r in record_ids):
             raise RuntimeSyncError("删除请求的 record_id 为空、重复或格式不对，拒绝")
+        for record_id in record_ids:
+            _authorise_cloud_write(base, table, record_id=record_id, what="飞书删除记录")
         args = ["+record-delete", "--base-token", base, "--table-id", table]
         for record_id in record_ids:
             args += ["--record-id", record_id]
@@ -690,6 +697,7 @@ class LarkCliTransport:
 
     def create_record(self, base: str, table: str, fields: dict[str, Any]) -> dict[str, Any]:
         """``+record-upsert`` without --record-id creates a record (official help); no business-key upsert."""
+        _authorise_cloud_write(base, table, create=True, what="飞书创建记录", payload=fields)      # a create has no record id yet: its stable-key target must be held by the caller
         body = self._run(["+record-upsert", "--base-token", base, "--table-id", table, "--json", json.dumps(fields, ensure_ascii=False)])
         rid = _receipt_record_id(body)
         if rid is None:
@@ -878,7 +886,17 @@ class Ledger:
 
     @contextlib.contextmanager
     def locks(self, keys: list[str], run_id: str):
-        """Exclusive per-target locks held for the whole run; a leftover lock is never auto-broken."""
+        """Exclusive per-target locks held for the whole run (intent, request, read-back, final); a leftover lock is never auto-broken.
+
+        The same targets are also held under the kernel-level same-target guard (``write_guard``): it releases with the process, checks the
+        writer's generation and is what the transport's write methods verify. The ledger stays the only journal of cloud effects."""
+        with write_guard.guarded(write_guard.runtime_of(self.root), [write_guard.target_key("feishu-ledger", k) for k in sorted(set(keys))],
+                                 action=f"feishu-run:{run_id}", journal=False):
+            with self._file_locks(keys, run_id):
+                yield
+
+    @contextlib.contextmanager
+    def _file_locks(self, keys: list[str], run_id: str):
         directory = self.root / "locks"
         directory.mkdir(parents=True, exist_ok=True)
         held: list[Path] = []
@@ -900,6 +918,80 @@ class Ledger:
             for path in held:
                 with contextlib.suppress(OSError):
                     path.unlink()
+
+
+def guard_targets(base: str, table: str, *, record_id: str | None = None, stable: str | None = None) -> list[str]:
+    """Same-target guard keys of one cloud row: its record id and its stable key (a create has only the stable key, so both meet there)."""
+    keys = []
+    if record_id:
+        keys.append(Ledger.target_key(base, table, record_id))
+    if stable:
+        keys.append(Ledger.target_key(base, table, "create:" + stable))
+    return [write_guard.target_key("feishu-ledger", key) for key in keys]
+
+
+def guarded_cloud_write(directory: Path, targets: list[str], *, action: str):
+    """Hold ``targets`` (see ``guard_targets``) until the writer's own read-back and ledger final are done; ``directory`` is the writer's ledger."""
+    return write_guard.guarded(write_guard.runtime_of(Path(directory)), sorted(set(targets)), action=action, journal=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class WriteScope:
+    """What a cloud write declares about itself: the data root it belongs to (the writer's ledger/journal directory) and, for a create, its
+    stable key **and where the payload carries it** (``key_field`` = the field id of the key column, or ``key_of`` = a function that derives
+    the key from the actual payload). The transport compares the declaration with the payload it is about to send."""
+
+    directory: Path
+    stable: str | None = None
+    key_field: str | None = None
+    key_of: Any = None
+
+
+_WRITE_SCOPE: contextvars.ContextVar[WriteScope | None] = contextvars.ContextVar("feishu_write_scope", default=None)
+
+
+@contextlib.contextmanager
+def write_scope(directory: Path, *, stable: str | None = None, key_field: str | None = None, key_of: Any = None):
+    """Wrap the one transport call of a cloud write: ``directory`` is the writer's own ledger/journal folder (it decides the data root);
+    ``stable`` the stable key of a create and ``key_field`` / ``key_of`` where the payload actually carries it. ``LarkCliTransport`` refuses any
+    write that is not inside such a block, whose data root, base, table and exact key it then checks against the lock the writer holds
+    (``write_guard.authorise_write``); a create whose payload does not carry the declared key is refused before anything is sent."""
+    token = _WRITE_SCOPE.set(WriteScope(Path(directory), stable, key_field, key_of))
+    try:
+        yield
+    finally:
+        _WRITE_SCOPE.reset(token)
+
+
+def _payload_key(scope: WriteScope, payload: Any) -> Any:
+    if not isinstance(payload, dict):
+        return None
+    if scope.key_of is not None:
+        return scope.key_of(payload)
+    if scope.key_field:
+        carried = payload.get(scope.key_field)
+        if isinstance(carried, list) and len(carried) == 1:
+            carried = carried[0]
+        return carried
+    return None
+
+
+def _authorise_cloud_write(base: str, table: str, *, record_id: str | None = None, create: bool = False, what: str, payload: Any = None) -> None:
+    scope = _WRITE_SCOPE.get()
+    root = write_guard.runtime_of(scope.directory) if scope is not None else None
+    if create:
+        if scope is not None and not scope.stable:
+            raise write_guard.GuardRefused("TRANSPORT_TARGET_UNKNOWN", f"{what}没有声明创建的稳定键：拒绝（创建只授权给持有该稳定键同目标锁的写入方）")
+        if scope is not None:
+            if scope.key_field is None and scope.key_of is None:
+                raise write_guard.GuardRefused("TRANSPORT_PAYLOAD_KEY_UNBOUND", f"{what}没有声明稳定键在载荷里的位置：无法核对载荷与所持目标锁是同一个键，拒绝")
+            carried = _payload_key(scope, payload)
+            if not isinstance(carried, (str, int)) or str(carried) != scope.stable:
+                raise write_guard.GuardRefused("TRANSPORT_PAYLOAD_KEY_MISMATCH", f"{what}的实际载荷携带的键与所持稳定键 {scope.stable} 不是同一个：拒绝，不发出")
+        key = Ledger.target_key(base, table, "create:" + (scope.stable if scope is not None else ""))
+    else:
+        key = Ledger.target_key(base, table, record_id or "")
+    write_guard.authorise_write(write_guard.target_key("feishu-ledger", key), root=root, what=what)
 
 
 def operator() -> dict[str, Any]:
@@ -1089,7 +1181,8 @@ def execute(spec: dict[str, Any], checked: dict[str, Any], transport: Transport,
         raise SyncError("目标存在未对账的早先写入或同案稳定键的未决创建，已拒绝(未发起任何外部调用)；先 reconcile 或经用户接受后人工放行：" + json.dumps(blocks, ensure_ascii=False))
     log_dir = _fresh_log_dir(spec)
     run_id = uuid.uuid4().hex
-    with ledger.locks(list(keys.values()), run_id):
+    # the stable-key (create) targets too: a create of the same case in another process meets this update at the same target
+    with ledger.locks([*keys.values(), *(_create_key(spec, item) for item in checked["plan"])], run_id):
         blocks = _all_blocks(ledger, spec, checked, accepted)  # re-check inside the lock: a concurrent run may have just finished
         if blocks:
             raise SyncError("目标在加锁后出现未对账记录，已拒绝：" + json.dumps(blocks, ensure_ascii=False))
@@ -1187,7 +1280,8 @@ def _execute_locked(spec, checked, transport, ledger, keys, log_dir, run_id, ind
             continue
         _append(log_dir, "requests.jsonl", {"at": now(), "op": "upsert", "tableId": item["tableId"], "recordId": item["recordId"], "fields": item["changes"]})
         try:
-            response = transport.upsert(base, item["tableId"], item["recordId"], item["changes"])
+            with write_scope(ledger.root):
+                response = transport.upsert(base, item["tableId"], item["recordId"], item["changes"])
             data = response.get("data")
             _append(log_dir, "responses.jsonl", {"at": now(), "recordId": item["recordId"], "ok": bool(response.get("ok", True)), "ignored_fields": data.get("ignored_fields") if isinstance(data, dict) else None})
             entry["status"] = "WRITTEN"
@@ -1719,7 +1813,14 @@ def execute_creates(spec: dict[str, Any], checked: dict[str, Any], transport: Tr
                 continue
             _append(log_dir, "requests.jsonl", {"at": now(), "op": "create", "tableId": item["tableId"], "stableKey": item["stableKey"], "fields": wire})
             try:
-                response = transport.create_record(base, item["tableId"], wire)
+                with write_scope(ledger.root, stable=item["stableKey"]["value"], key_field=item["stableKey"]["fieldId"]):
+                    response = transport.create_record(base, item["tableId"], wire)
+            except write_guard.GuardRefused as error:      # refused before anything was sent (the transport checks lock, scope and payload first): no request, no pending intent
+                entry.update(status="GUARD_REFUSED_NOT_SENT", error=str(error))
+                _append(log_dir, "responses.jsonl", {"at": now(), "stableKey": key_value, "error": str(error), "sent": False})
+                ledger.append_durable(ledger_key, {"event": "final", "intentId": intent_id, "runId": run_id, "status": "NOT_ATTEMPTED", "detail": f"写入保护在发出前拒绝，零外写：{error}"})
+                stop = True
+                continue
             except RuntimeSyncError as error:
                 status = "UNKNOWN" if str(error).startswith("UNKNOWN") else "FAILED"
                 entry.update(status=status, error=str(error))
@@ -1749,7 +1850,7 @@ def execute_creates(spec: dict[str, Any], checked: dict[str, Any], transport: Tr
                 report.setdefault("ledgerSpooled", []).append(key_value)
             entry["status"] = "CREATED_VERIFIED"
     report["finishedAt"] = now()
-    bad = [e for e in report["records"] if e["status"] in {"UNKNOWN", "FAILED", "VIOLATION", "UNKNOWN_SCAN", "DUPLICATE_KEYS_BLOCK", "LEDGER_UNAVAILABLE_NOT_SENT"}]
+    bad = [e for e in report["records"] if e["status"] in {"UNKNOWN", "FAILED", "VIOLATION", "UNKNOWN_SCAN", "DUPLICATE_KEYS_BLOCK", "LEDGER_UNAVAILABLE_NOT_SENT", "GUARD_REFUSED_NOT_SENT"}]
     held = [e for e in report["records"] if e["status"] in {"EXISTING_DIVERGED", "BLOCKED_ENTITY"}]  # 精确目标及其依赖被挡；独立对象照常继续，不是失败、不写账本封锁
     report["blockedEntities"] = [{k: e.get(k) for k in ("tableId", "stableKey", "status", "violations", "reasons")} for e in held]
     report["status"] = "FAILED" if bad else ("PARTIAL" if held else "OK")

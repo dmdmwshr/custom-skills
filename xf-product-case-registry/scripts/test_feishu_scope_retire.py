@@ -184,7 +184,7 @@ def test_execute_without_the_formal_ledger_identity_is_refused(tmp_path):
         retire.retire(_plan(tmp_path, _snapshot(tmp_path)), execute_flag=True, transport=FakeCloud())
 
 
-def test_the_cli_transport_builds_one_exact_high_risk_request_and_refuses_bad_ids():
+def test_the_cli_transport_builds_one_exact_high_risk_request_and_refuses_bad_ids(tmp_path):
     calls = []
 
     class Runner:
@@ -197,7 +197,11 @@ def test_the_cli_transport_builds_one_exact_high_risk_request_and_refuses_bad_id
             return R()
 
     transport = sync.LarkCliTransport("lark-cli", "wx-product", "user", runner=Runner())
-    transport.delete_records(BASE, MAIN, ["recA", "recB"])
+    with pytest.raises(sync.write_guard.GuardRefused, match="TRANSPORT_ROOT_UNBOUND"):        # a direct call without a declared data root never reaches the CLI
+        transport.delete_records(BASE, MAIN, ["recA", "recB"])
+    assert calls == []
+    with sync.guarded_cloud_write(tmp_path, [t for r in ("recA", "recB") for t in sync.guard_targets(BASE, MAIN, record_id=r)], action="test"), sync.write_scope(tmp_path):
+        transport.delete_records(BASE, MAIN, ["recA", "recB"])
     assert calls[0][:4] == ["lark-cli", "base", "+record-delete", "--base-token"] and calls[0].count("--record-id") == 2 and "--yes" in calls[0]
     for bad in ([], ["recA", "recA"], ["notarecord"]):
         with pytest.raises(sync.RuntimeSyncError):

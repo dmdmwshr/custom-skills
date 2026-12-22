@@ -40,6 +40,11 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+try:
+    from . import write_guard
+except ImportError:  # flat script layout
+    import write_guard
+
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 RUNTIME_DIR = "运行记录"
 RUNS_DIR = "夜间运行"
@@ -79,12 +84,49 @@ def runtime_root(business_root: Path) -> Path:
 
 def _atomic(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(value, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+    write_guard.note_replace(path, data)          # the expected digest is journaled before the replacement, so a crash can be read back
     temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        stream.write(json.dumps(value, ensure_ascii=False, indent=1) + "\n")
+    with temporary.open("wb") as stream:
+        stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, path)
+
+
+def _append_line(path: Path, line: str) -> None:
+    """Append one JSON line durably (fsync); the expected bytes are journaled first when a write guard is active."""
+    data = line.encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_guard.note_append(path, data)
+    with path.open("ab") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+LANE_WAIT_SECONDS = 20.0
+
+
+def _lane_guard(root: Path, name: str, targets: list[str], *, identity: Any = None, claim: bool = False, needs_host: bool | str = False,
+                lanes: tuple[str, ...] = (), manual_grant: str | None = None):
+    """The same-target guard of a nightly write: lock + durable intent + current generation, until the read-back and commit."""
+    return write_guard.guarded(root, targets, action=f"nightly.{name}:{os.urandom(6).hex()}", identity=identity,
+                               wait=LANE_WAIT_SECONDS, claim=claim, needs_host=needs_host, lanes=lanes, manual_grant=manual_grant)
+
+
+def _lane_guarded(name: str, *, claim: bool = False, needs_host: bool = False, who: Any = None):
+    """Decorator for ``function(root, day, ...)`` that changes ``day``'s run record. A missing record is left to the function's own error."""
+    def decorate(function):
+        @functools.wraps(function)
+        def wrapper(root: Path, day: str, *args: Any, **kwargs: Any):
+            if not (_run_dir(root, day) / "run.json").is_file():
+                return function(root, day, *args, **kwargs)
+            identity = who(day, args, kwargs) if who else None
+            with _lane_guard(root, name, [write_guard.lane_target(day)], identity=identity, claim=claim, needs_host=needs_host):
+                return function(root, day, *args, **kwargs)
+        return wrapper
+    return decorate
 
 
 def _load(path: Path, default: Any) -> Any:
@@ -262,14 +304,19 @@ def _under_begin_lock(function):
 
 
 def begin(root: Path, *, now: datetime | None = None, trigger: str = "scheduled", actor: str = "",
-          evidence_dir: str = "", manual: str = "", day: str | None = None) -> dict[str, Any]:
+          evidence_dir: str = "", manual: str = "", day: str | None = None, authorization: str = "") -> dict[str, Any]:
     """Locked entry (see ``_begin``). A run that is already FINISHED only reads, so it needs no lock and leaves no lock file behind."""
     now_day = (now or now_shanghai()).astimezone(SHANGHAI).date().isoformat()
     key = lane_key(split_run_key(day or now_day)[0], manual) if manual and MANUAL_ID.match(manual) else now_day
     if (_load(_run_dir(root, key) / "run.json", {}) or {}).get("status") == "FINISHED":
         return _begin(root, now=now, trigger=trigger, actor=actor, evidence_dir=evidence_dir, manual=manual, day=day)
-    with _begin_lock(root):
-        return _begin(root, now=now, trigger=trigger, actor=actor, evidence_dir=evidence_dir, manual=manual, day=day)
+    scheduled = trigger == "scheduled" and not manual and write_guard.is_regular_lane(key)
+    who = write_guard.WriterIdentity(lane=key, actor=actor or trigger) if scheduled else None
+    # a person's start (trigger "manual", or any numbered manual run) opens only with an independent manual authorisation for exactly this lane
+    grant = None if scheduled else (authorization or "")
+    with _lane_guard(root, "begin", [write_guard.lane_target(key)], identity=who, claim=True, needs_host="always" if scheduled else False, manual_grant=grant):
+        with _begin_lock(root):
+            return _begin(root, now=now, trigger=trigger, actor=actor, evidence_dir=evidence_dir, manual=manual, day=day, authorization=grant or "")
 
 
 def _earlier_unfinished(root: Path, before: str, *, skip: str = "") -> list[dict[str, Any]]:
@@ -284,8 +331,15 @@ def _earlier_unfinished(root: Path, before: str, *, skip: str = "") -> list[dict
     return earlier
 
 
+def _attach_authorization(root: Path, run: dict[str, Any], authorization: str) -> None:
+    """Record which independent authorisation this person-started run runs under (the verifier re-reads the record on every write)."""
+    if authorization:
+        grant = write_guard.load_manual_grant(root, authorization)
+        run["manualAuthorization"] = {"id": grant["id"], "digest": grant["digest"], "operator": grant["operator"], "issuedAt": grant["issuedAt"]}
+
+
 def _begin(root: Path, *, now: datetime | None = None, trigger: str = "scheduled", actor: str = "",
-           evidence_dir: str = "", manual: str = "", day: str | None = None) -> dict[str, Any]:
+           evidence_dir: str = "", manual: str = "", day: str | None = None, authorization: str = "") -> dict[str, Any]:
     """Open today's run, resume it, or report that it is already finished (no write in that case).
 
     ``manual`` opens (or resumes) an extra same-day run next to the regular one: only when the regular run of that business day is already
@@ -293,7 +347,8 @@ def _begin(root: Path, *, now: datetime | None = None, trigger: str = "scheduled
     bindings and snapshots. The regular run's files are never touched; both share the ledger, coverage log, observation queue and source files."""
     now = (now or now_shanghai()).astimezone(SHANGHAI)
     if manual:
-        return _begin_manual(root, now=now, trigger=trigger, actor=actor, evidence_dir=evidence_dir, manual=manual, day=day or now.date().isoformat())
+        return _begin_manual(root, now=now, trigger=trigger, actor=actor, evidence_dir=evidence_dir, manual=manual, day=day or now.date().isoformat(),
+                             authorization=authorization)
     day = now.date().isoformat()
     path = _run_dir(root, day) / "run.json"
     earlier = _earlier_unfinished(root, day)
@@ -309,6 +364,7 @@ def _begin(root: Path, *, now: datetime | None = None, trigger: str = "scheduled
         stats = with_stats(root, day, {}, evidence_dir=evidence_dir)         # 读取同一证据口径，不回显可能是旧口径的已存值，也不写盘
         return {"status": "ALREADY_FINISHED", "date": day, "finishedAt": run.get("finishedAt"), "wrote": False, **stats,
                 "manualRunHint": "同日要另跑一轮：--manual-run <编号>（独立记录与证据目录，不改本日运行）"}
+    person_run = run is None or write_guard.human_started(run)      # only a run a person opened can carry a manual authorisation: a scheduled run stays a host-domain run
     if run is None:
         run = {"schemaVersion": "NightlyRunV1", "date": day, "status": "RUNNING", "startedAt": now.isoformat(timespec="seconds"),
                "triggers": [], "missedDates": missed, "entryKeyed": True, "schedule": _schedule(day, now, trigger)}
@@ -319,6 +375,8 @@ def _begin(root: Path, *, now: datetime | None = None, trigger: str = "scheduled
     if evidence_dir:
         run["evidenceDir"] = evidence_dir
     run["triggers"].append({"at": now.isoformat(timespec="seconds"), "kind": trigger, "actor": actor})
+    if trigger != "scheduled" and person_run:
+        _attach_authorization(root, run, authorization)
     _atomic(path, run)
     carried = carry_issues(root, finished[-1]) if finished else []
     return {"status": outcome, "date": day, "missedDates": missed, "earlierUnfinished": earlier, **with_stats(root, day, progress(root, day), evidence_dir=evidence_dir),
@@ -327,7 +385,7 @@ def _begin(root: Path, *, now: datetime | None = None, trigger: str = "scheduled
             "rule": "先对账 unknown（回读，不重放）；到期事项按绝对到期日处理，错过的夜晚不单独补跑"}
 
 
-def _begin_manual(root: Path, *, now: datetime, trigger: str, actor: str, evidence_dir: str, manual: str, day: str) -> dict[str, Any]:
+def _begin_manual(root: Path, *, now: datetime, trigger: str, actor: str, evidence_dir: str, manual: str, day: str, authorization: str = "") -> dict[str, Any]:
     if not MANUAL_ID.match(manual):
         raise NightlyError("手工运行编号只能是 1–12 位字母或数字")
     base, existing = split_run_key(day)
@@ -371,6 +429,7 @@ def _begin_manual(root: Path, *, now: datetime, trigger: str, actor: str, eviden
     if evidence_dir:
         run["evidenceDir"] = evidence_dir
     run["triggers"].append({"at": now.isoformat(timespec="seconds"), "kind": trigger if trigger != "scheduled" else "manual", "actor": actor})
+    _attach_authorization(root, run, authorization)
     _atomic(path, run)
     finished = [d for d in _run_days(root, lanes=True) if d < key and _load(_run_dir(root, d) / "run.json", {}).get("status") == "FINISHED"]
     return {"status": outcome, "date": key, "lane": run["lane"], "earlierUnfinished": _earlier_unfinished(root, key), **with_stats(root, key, progress(root, key), evidence_dir=evidence_dir),
@@ -393,6 +452,7 @@ def _schedule(day: str, started: datetime, kind: str = "scheduled") -> dict[str,
     return schedule
 
 
+@_lane_guarded("delay-cause")
 def delay_cause(root: Path, day: str, *, cause: str, evidence: str, now: datetime | None = None) -> dict[str, Any]:
     """Record the proven cause of a late start with the evidence that proves it. Needs both; an earlier cause stays in ``history``."""
     path = _run_dir(root, day) / "run.json"
@@ -454,6 +514,7 @@ def timeline(root: Path, *, since: str | None = None) -> list[dict[str, Any]]:
     return [run_view(root, day) for day in _run_days(root, lanes=True) if not since or day >= since]
 
 
+@_lane_guarded("checkpoint")
 def checkpoint(root: Path, day: str, *, stage: str, status: str, case: str | None = None, detail: str = "",
                ref: str = "", changed: int = 0, entry: str = "", issue: bool = False, now: datetime | None = None,
                window: tuple[str, str] | None = None) -> dict[str, Any]:
@@ -513,10 +574,7 @@ def checkpoint(root: Path, day: str, *, stage: str, status: str, case: str | Non
         item["issue"] = True
     if window is not None:
         item["window"] = list(window)      # 发现入口本次实际读取的日期窗口：入口水位只按完整成功的窗口推进
-    with (_run_dir(root, day) / "checkpoints.jsonl").open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+    _append_line(_run_dir(root, day) / "checkpoints.jsonl", json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
     dirty = False
     if entry and not run.get("entryKeyed"):
         run["entryKeyed"] = dirty = True
@@ -676,12 +734,15 @@ def discover_starts(root: Path, day: str) -> dict[str, Any]:
     return {"date": day, "entries": starts}
 
 
+@_lane_guarded("finish")
 def finish(root: Path, day: str, *, summary: str = "", evidence_dir: str = "", refresh_stats: bool = False,
            now: datetime | None = None) -> dict[str, Any]:
     path = _run_dir(root, day) / "run.json"
     run = _load(path, None)
     if run is None:
         raise NightlyError("该日期没有运行记录")
+    if refresh_stats and run.get("status") != "FINISHED":      # judged under the lane lock: a statistics refresh is a history edit of the original FINISHED row, never a way into the normal finish
+        raise write_guard.GuardRefused("REFRESH_REQUIRES_FINISHED", f"{day} 的运行还不是 FINISHED（{run.get('status')}）：--refresh-stats 只修订已收尾运行的统计，不能代替正常收尾")
     if run.get("status") == "FINISHED":
         if not refresh_stats:
             return {"status": "ALREADY_FINISHED", "date": day, "wrote": False}
@@ -899,12 +960,8 @@ def coverage(root: Path, report: dict[str, Any], *, day: str, now: datetime | No
             "sha256": report.get("sha256") or ""}
     if manual:
         item["lane"] = f"{day}@{manual}"      # 手工运行做的覆盖核对照常计入同一份每周覆盖记录（一次一行，只追加），标明来自哪次手工运行
-    path = root / RUNS_DIR / COVERAGE_LOG
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+    with _lane_guard(root, "coverage", [write_guard.target_key("nightly-coverage", "log")], lanes=(lane_key(day, manual),)):
+        _append_line(root / RUNS_DIR / COVERAGE_LOG, json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
     return {**item, "weeklyCoverage": coverage_state(root, today=day)}
 
 
@@ -925,6 +982,7 @@ def coverage_state(root: Path, *, today: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------------------------
 
 
+@_lane_guarded("bind", claim=True, needs_host=True, who=lambda day, args, kwargs: write_guard.WriterIdentity(lane=day, actor=str(kwargs.get("session_id", ""))))
 @_under_begin_lock
 def bind(root: Path, day: str, *, session_id: str, receipt: str, runner_pid: int, runner: str = "claude-exec", note: str = "",
          now: datetime | None = None) -> dict[str, Any]:
@@ -941,6 +999,11 @@ def bind(root: Path, day: str, *, session_id: str, receipt: str, runner_pid: int
         if item["sessionId"] == session_id and item["receipt"] == receipt:
             return {"status": "ALREADY_BOUND", "date": day, "execution": item, "wrote": False}
     live = [item for item in executions if not item.get("endedAt")]
+    unproven = [item for item in live if write_guard.execution_stopped(item) is not True]
+    if unproven:                    # 新执行接管通道前，旧执行必须已记终态或其派发进程已不在：不能证明停写就拒绝（旧进程可能还在写）
+        if "@" not in day:
+            raise write_guard.GuardRefused("ORIGINAL_WRITER_NOT_PROVEN_STOPPED",
+                                           f"通道 {day} 的执行 {execution_key(unproven[-1])} 未记终态且无法证明已停写：先对账并 bind-end，或确认其进程已退出")
     if live and "@" in day:        # 同一手工运行只允许一个业务写入执行；常规夜的续办绑定保持原行为
         raise NightlyError(f"手工运行 {day} 已有未记终态的绑定执行（会话 {live[0]['sessionId']}）：只有一个写入执行可绑定；先对账并 bind-end，再续办绑定")
     item = {"sessionId": session_id, "receipt": receipt, "runnerPid": runner_pid, "runner": runner,
@@ -952,6 +1015,7 @@ def bind(root: Path, day: str, *, session_id: str, receipt: str, runner_pid: int
     return {"status": "BOUND", "date": day, "execution": item}
 
 
+@_lane_guarded("bind-end", claim=True)
 @_under_begin_lock
 def bind_end(root: Path, day: str, *, receipt: str, state: str, detail: str = "", now: datetime | None = None) -> dict[str, Any]:
     """Record the observed end of one bound execution: ``ENDED`` (receipt is a complete result), ``ENDED_ERROR``
@@ -966,13 +1030,23 @@ def bind_end(root: Path, day: str, *, receipt: str, state: str, detail: str = ""
     item = match[-1]
     if item.get("endedAt"):
         return {"status": "ALREADY_ENDED", "date": day, "execution": item, "wrote": False}
+    stopped = write_guard.execution_stopped(item)
+    if stopped is None and state == "LOST" and item.get("runnerPid") and os.name == "nt" and write_guard.process_exists(int(item["runnerPid"])) is False:
+        stopped = True                                    # Windows python cannot read the command line, but the OS can say the process no longer exists (a live or reused pid stays unproven)
+    if item.get("runnerPid") and stopped is False:
+        raise write_guard.GuardRefused("ORIGINAL_WRITER_NOT_PROVEN_STOPPED", f"执行 {execution_key(item)} 的派发进程仍在运行：先核实际停止再记终态")
+    if state == "LOST" and stopped is not True:
+        raise write_guard.GuardRefused("ORIGINAL_WRITER_NOT_PROVEN_STOPPED", f"执行 {execution_key(item)} 记 LOST 须先证明其派发进程已不存在（本机进程核对）；无法核对时保持原状，不记 LOST")
     item.update(endedAt=(now or now_shanghai()).astimezone(SHANGHAI).isoformat(timespec="seconds"), endState=state)
+    if state == "LOST":      # 记录只说派发进程已不在：不证明其子进程已停写，也不证明原效果；这两项另由项目未决动作的认证停写证据与只读回读承担
+        item["endProof"] = {"runnerStopped": True, "childrenProven": False, "effectsProven": False}
     if detail:
         item["endDetail"] = detail
     _atomic(path, run)
     return {"status": "RECORDED", "date": day, "execution": item}
 
 
+@_lane_guarded("record-snapshot")
 @_under_begin_lock
 def record_snapshot(root: Path, day: str, *, tag: str, run_key: str, files: dict[str, dict[str, str]],
                     now: datetime | None = None, contract_sha: str = "") -> dict[str, Any]:
@@ -1012,6 +1086,7 @@ def write_evidence(root: Path, day: str, run_key: str) -> dict[str, Any]:
             "intents": sorted({str(e.get("intentId")) for e in events})[:10]}
 
 
+@_lane_guarded("record-pre-incomplete")
 def record_pre_incomplete(root: Path, day: str, *, run_key: str, files: dict[str, str], reason: str, evidence: dict[str, Any],
                           now: datetime | None = None) -> dict[str, Any]:
     """Keep the evidence that this execution has an incomplete write-before snapshot it can no longer complete safely (writes already
@@ -1845,6 +1920,11 @@ def observe(root: Path, items: list[dict[str, Any]], *, observed_on: str, entry:
         seen = date.fromisoformat(observed_on)
     except ValueError as error:
         raise NightlyError("observed_on 必须是 YYYY-MM-DD") from error
+    with _lane_guard(root, "observe", [write_guard.target_key("nightly-queue", "observation")], lanes=(lane_key(observed_on, lane),)):
+        return _observe_locked(root, items, observed_on=observed_on, entry=entry, days=days, lane=lane, seen=seen)
+
+
+def _observe_locked(root: Path, items: list[dict[str, Any]], *, observed_on: str, entry: str, days: int, lane: str, seen: date) -> dict[str, Any]:
     queue = _queue(root)
     result: dict[str, Any] = {"added": 0, "kept": 0, "enterScope": [], "outOfScope": [], "blocked": [], "identityConflicts": [], "alreadyClosed": []}
     for item in items:

@@ -126,3 +126,8 @@
 - `run.json` 的 `schedule` 记应触发时刻（每晚 02:00）、实际开始和迟起分钟数；定时触发迟起超过 30 分钟时 `delayCause` 初始为 `UNPROVEN`，只有 `nightly delay-cause --date <日期> --detail <原因> --ref <证据位置>` 带证据才记为 `PROVEN`（旧原因留在 `history`）；人工发起的运行没有预期时刻（`manualStart`）。旧记录没有该字段时视图按日期和首次开始推导并标 `derived`。
 - `nightly timeline [--date <起始日期>]` 和 `status` 的 `view` 给出每次运行的触发、执行、接管和终态：第二次及以后的执行是接管，写明前一次的终态与说明；存储状态仍是 `RUNNING` 但所有绑定执行都已结束的运行显示为 `INTERRUPTED_UNFINISHED`（已结束的中断，不是仍在运行），有未结束执行的显示 `ACTIVE`，没有绑定执行的显示 `RUNNING_UNBOUND`。视图只读，不改写历史记录。
 
+## 同目标写入保护
+
+夜间通道的 `bind`、`bind-end`、`begin`、`checkpoint`、`finish`、`coverage`、`observe`、快照与迟起原因写入都经同目标写入保护（目标 `nightly-lane:<通道>`、`nightly-coverage:log`、`nightly-queue:observation`）：有存活绑定执行的通道，写入方必须带 `--run-key <执行键>`，否则 `WRITER_IDENTITY_UNKNOWN`；被接管后的旧执行 `STALE_GENERATION`；常规日 `bind` 遇到未证明已停的旧执行 `ORIGINAL_WRITER_NOT_PROVEN_STOPPED`，先 `bind-end`（确认停写）再绑。契约、退出码 5 和未完成项见 [同目标写入保护](write-guard.md)。
+
+人工发起的常规日运行（`nightly begin --trigger manual`）与编号手工运行（`--manual-run`）都要独立人工授权：先在交互终端 `write-guard authorize-manual --business-root … --lane <通道> --operator … --reason …` 签发，再 `nightly begin … --authorization <id>`（触发标签 manual、默认触发和自报姓名不授予写权限）；开轮、绑定、每次写入都在锁内重读授权（过期/撤销/范围外即拒绝），写入同样要带 `--run-key`。计划任务触发（`--trigger scheduled`）开轮、续开或绑定在没有宿主证明时一律拒绝，人工授权也不能把计划轮变成人工轮。`bind-end --state LOST` 须证明派发进程已不在，且只记“派发进程已停”，不证明子进程与原效果；`finish --refresh-stats` 只修订已 FINISHED 的原行。

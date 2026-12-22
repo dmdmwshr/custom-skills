@@ -19,7 +19,8 @@ def save(path: Path, value: dict) -> None:
 
 
 def tree(root: Path) -> dict[str, bytes]:
-    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    # the same-target guard's own journal (运行记录/写入保护) is bookkeeping of the write, not business content
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file() and "写入保护" not in p.parts}
 
 
 @pytest.fixture

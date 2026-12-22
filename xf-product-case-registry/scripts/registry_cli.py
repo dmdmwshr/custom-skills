@@ -1868,6 +1868,7 @@ def source_add_detail_command(args: argparse.Namespace) -> None:
         source_url=getattr(args, "source_url", None),
         screenshot=Path(args.screenshot) if getattr(args, "screenshot", None) else None,
         supersede_carried=bool(getattr(args, "supersede_carried", False)),
+        supersede_expected_fingerprint=getattr(args, "supersede_expected_fingerprint", None),
     )
 
 
@@ -2323,8 +2324,9 @@ def build_parser() -> argparse.ArgumentParser:
     source_detail.add_argument(
         "--supersede-carried",
         action="store_true",
-        help="仅在旧详情经来源批次证明为继承且现场新观察通过全部校验时，移为前代并解除对应冲突",
+        help="仅在旧详情经来源批次证明为继承且现场新观察通过全部校验时，移为前代并解除对应冲突；须同时给 --supersede-expected-fingerprint",
     )
+    source_detail.add_argument("--supersede-expected-fingerprint", help="被移走的旧详情指纹（须与记录里的旧指纹一致）；--supersede-carried 必须带它")
     source_detail.set_defaults(func=source_add_detail_command)
 
     source_observation = source_sub.add_parser(
@@ -2690,6 +2692,7 @@ def build_parser() -> argparse.ArgumentParser:
     nightly.add_argument("--date", help="运行日期 YYYY-MM-DD；begin 取当前上海日期")
     nightly.add_argument("--trigger", default="manual", choices=["scheduled", "manual"])
     nightly.add_argument("--actor", default="")
+    nightly.add_argument("--authorization", default="", help="begin（人工触发或手工运行）：独立人工授权标识，由 write-guard authorize-manual 在交互终端签发；触发标签 manual 本身不授予任何写权限")
     nightly.add_argument("--stage")
     nightly.add_argument("--status")
     nightly.add_argument("--case")
@@ -2710,6 +2713,7 @@ def build_parser() -> argparse.ArgumentParser:
     nightly.add_argument("--receipt", help="bind/bind-end：派发入口为这次执行写的回执路径")
     nightly.add_argument("--runner-pid", type=int, help="bind：派发入口进程号")
     nightly.add_argument("--runner", default="claude-exec")
+    nightly.add_argument("--run-key", default="", help="写入类动作（checkpoint/finish/observe/coverage/delay-cause…）：本会话 bind 返回的执行运行键；运行通道有未结束的绑定执行时，匿名写入被拒绝")
     nightly.add_argument("--note", default="")
     nightly.add_argument("--state", help="bind-end：ENDED/ENDED_ERROR/LOST")
     add_workspace_resolution_options(nightly)
@@ -2956,6 +2960,31 @@ def build_parser() -> argparse.ArgumentParser:
     ledger_retired = ledger_sub.add_parser("reconcile", help="已退役：旧服务器对账")
     ledger_retired.add_argument("legacy_args", nargs=argparse.REMAINDER)
     ledger_retired.set_defaults(func=retired_command, retired=True, retired_name="ledger reconcile")
+    # cloud-writing commands: the writing execution presents its generation (the key ``nightly bind`` returned) to the same-target guard
+    for name in CLOUD_WRITE_COMMANDS:
+        command = sub.choices[name]
+        if not any("--run-key" in action.option_strings for action in command._actions):
+            command.add_argument("--run-key", default="", help="写入类调用：本会话 bind 返回的执行运行键；带上则在真实写点核当前代次，旧执行/他人接管后被拒绝")
+        if not any("--manual-run" in action.option_strings for action in command._actions):
+            command.add_argument("--manual-run", help="同日手工运行编号（与 --run-key、--date 一起确定运行通道）")
+        if not any("--date" in action.option_strings for action in command._actions):
+            command.add_argument("--date", help="运行日期 YYYY-MM-DD（与 --run-key 一起确定运行通道）；省略取当前上海日期")
+    guard = sub.add_parser("write-guard", help="同目标写保护：只读查看目标的待核原动作，或在证明原写入方停写后只读回读对账（不发业务写入）")
+    guard.add_argument("action", choices=["status", "reconcile", "release-hold", "authorize-manual", "revoke-manual", "show-manual", "project-status"])
+    guard.add_argument("--lane", help="authorize-manual：被授权的运行通道（YYYY-MM-DD 或 YYYY-MM-DD@编号）")
+    guard.add_argument("--operator", help="authorize-manual：实际操作者姓名")
+    guard.add_argument("--reason", help="authorize-manual：原因")
+    guard.add_argument("--ttl-minutes", type=int, default=480, help="authorize-manual：有效分钟数（1–1440）")
+    guard.add_argument("--allow-action", action="append", default=None, help="authorize-manual：允许的动作（可重复；默认全部）")
+    guard.add_argument("--allow-target", action="append", default=None, help="authorize-manual：允许的目标键模式（可重复；默认全部）")
+    guard.add_argument("--authorization", help="revoke-manual / show-manual：授权标识")
+    guard.add_argument("--business-root", required=True, help="业务根（其下 运行记录/写入保护 存放锁与意图日志）")
+    guard.add_argument("--target", action="append", default=[], help="目标键，如 waterline:case-waterline；status 可重复，reconcile 需要恰好一个")
+    guard.add_argument("--intent", help="reconcile：待核原动作的意图标识（status 输出中的 action）")
+    guard.add_argument("--original-writer", help="reconcile：被证明已停写的原写入方（status 输出中的 writer）；须同时 --parent-stopped 与 --children-stopped")
+    guard.add_argument("--parent-stopped", action="store_true", help="已核实原写入进程已停止")
+    guard.add_argument("--children-stopped", action="store_true", help="已核实原写入进程的子进程也已停止")
+    guard.set_defaults(func=write_guard_command)
     return parser
 
 
@@ -3198,9 +3227,9 @@ def nightly_command(args: argparse.Namespace) -> None:
         if args.action == "begin":
             if manual:      # 同日额外一轮：业务日取 --date（缺省今天），记录与证据目录与当天常规运行分开
                 result = module.begin(root, trigger=args.trigger, actor=args.actor, evidence_dir=_evidence_dir(args, module.split_run_key(day)[0]),
-                                      manual=manual, day=module.split_run_key(day)[0])
+                                      manual=manual, day=module.split_run_key(day)[0], authorization=args.authorization)
             else:
-                result = module.begin(root, trigger=args.trigger, actor=args.actor, evidence_dir=_evidence_dir(args, today))
+                result = module.begin(root, trigger=args.trigger, actor=args.actor, evidence_dir=_evidence_dir(args, today), authorization=args.authorization)
             result["observationQueue"] = module.queue_summary(root, today=today)
         elif args.action == "checkpoint":
             result = module.checkpoint(root, day or today, stage=args.stage, status=args.status, case=args.case,
@@ -3275,7 +3304,69 @@ def _feishu_read(args: argparse.Namespace, label: str, work) -> dict[str, Any]:
 
 def _run_day(args: argparse.Namespace) -> str:
     nightly = importlib.import_module(f"{__package__}.nightly" if __package__ else "nightly")
-    return args.date or nightly.now_shanghai().date().isoformat()
+    return getattr(args, "date", None) or nightly.now_shanghai().date().isoformat()
+
+
+CLOUD_WRITE_COMMANDS = ("feishu-source-sync", "feishu-scope-retire", "feishu-period", "feishu-exception-register", "feishu-register")
+
+
+def write_guard_command(args: argparse.Namespace) -> None:
+    """``write-guard status`` lists unresolved original actions (read-only); ``reconcile`` closes exactly one after the original writer is
+    proven stopped and its recorded effect was read back (never a business write, never a replay)."""
+    guard = importlib.import_module(f"{__package__}.write_guard" if __package__ else "write_guard")
+    nightly = importlib.import_module(f"{__package__}.nightly" if __package__ else "nightly")
+    runtime = Path(args.business_root) / nightly.RUNTIME_DIR
+    if args.action == "status":
+        print(json.dumps(guard.status(runtime, args.target), ensure_ascii=False, indent=2))
+        return
+    if args.action == "project-status":
+        pending = guard.pending_project_actions(runtime, args.target) if args.target else []
+        print(json.dumps({"targets": args.target, "pendingProjectActions": [p.as_dict() for p in pending], "externalCalls": "none"}, ensure_ascii=False, indent=2))
+        return
+    if args.action == "authorize-manual":
+        if not (args.lane and args.operator and args.reason):
+            raise RegistryError("authorize-manual 需要 --lane、--operator、--reason")
+        confirmation = guard.confirm_on_terminal(args.lane)             # refuses a pipe, a scheduler or an agent subprocess: only a person at a terminal
+        record = guard.issue_manual_authorization(runtime, lane=args.lane, operator=args.operator, reason=args.reason, confirmation=confirmation,
+                                                  ttl_seconds=int(args.ttl_minutes) * 60, actions=args.allow_action or ("*",), targets=args.allow_target or ("*",))
+        print(json.dumps({k: record[k] for k in ("id", "lane", "operator", "issuedAt", "expiresAt", "actions", "targets")}, ensure_ascii=False, indent=2))
+        return
+    if args.action in ("revoke-manual", "show-manual"):
+        if not args.authorization:
+            raise RegistryError(f"{args.action} 需要 --authorization")
+        record = guard.revoke_manual_authorization(runtime, args.authorization, by=getattr(args, "operator", None) or "cli") if args.action == "revoke-manual" \
+            else guard.load_manual_grant(runtime, args.authorization)
+        print(json.dumps({k: record.get(k) for k in ("id", "lane", "operator", "issuedAt", "expiresAt", "revokedAt", "actions", "targets")}, ensure_ascii=False, indent=2))
+        return
+    if args.action == "release-hold":
+        if len(args.target) != 1 or not args.original_writer:
+            raise RegistryError("release-hold 需要恰好一个 --target 和 --original-writer（形如 nt/主机名#pid，见拒绝信息）")
+        proof = guard.StopProof(args.original_writer, bool(args.parent_stopped), bool(args.children_stopped))
+        owner = guard.clear_foreign_hold(runtime, args.target[0], proof)
+        print(json.dumps({"target": args.target[0], "released": owner, "externalCalls": "none"}, ensure_ascii=False, indent=2))
+        return
+    if len(args.target) != 1 or not args.intent:
+        raise RegistryError("reconcile 需要恰好一个 --target 和 --intent")
+    proof = None
+    if args.original_writer:
+        proof = guard.StopProof(args.original_writer, bool(args.parent_stopped), bool(args.children_stopped))
+    outcome = guard.reconcile(runtime, args.target[0], args.intent, stop=proof)
+    print(json.dumps({"target": args.target[0], "intent": args.intent, "outcome": outcome, "externalCalls": "none"}, ensure_ascii=False, indent=2))
+
+
+def _write_identity(args: argparse.Namespace) -> Any:
+    """The execution this command writes as: lane (``--date`` / ``--manual-run``) + ``--run-key``. Commands that name no execution write as
+    manual maintenance (no identity); the write guard then refuses them on a lane that has a live bound execution."""
+    write_guard = importlib.import_module(f"{__package__}.write_guard" if __package__ else "write_guard")
+    nightly = importlib.import_module(f"{__package__}.nightly" if __package__ else "nightly")
+    run_key = getattr(args, "run_key", "") or ""
+    if not run_key:
+        return write_guard.WriterIdentity(actor=getattr(args, "actor", "") or "cli") if getattr(args, "actor", "") else None
+    try:
+        lane = nightly.lane_key(_run_day(args), getattr(args, "manual_run", None) or "")
+    except (nightly.NightlyError, ValueError) as error:
+        raise RegistryError(f"运行通道无效，无法确定写入身份：{error}") from error
+    return write_guard.WriterIdentity(lane=lane, run_key=run_key, actor=getattr(args, "actor", "") or "")
 
 
 def feishu_mirror_command(args: argparse.Namespace) -> None:
@@ -3288,7 +3379,8 @@ def feishu_mirror_command(args: argparse.Namespace) -> None:
         _refuse_pre_after_writes(args, module, nightly, targets)
     report = _feishu_read(args, "飞书镜像", lambda sync, transport: module.mirror(
         contract_path=Path(args.contract), contract_sha=args.contract_sha, sections=list(targets), targets=targets, transport=transport,
-        business_root=Path(args.business_root), ledger_dir=Path(args.ledger_dir), day=_run_day(args), tag=args.tag, run_key=args.run_key))
+        business_root=Path(args.business_root), ledger_dir=Path(args.ledger_dir), day=_run_day(args), tag=args.tag, run_key=args.run_key,
+        lane=nightly.lane_key(_run_day(args), args.manual_run or "")))
     if args.tag != "day":
         nightly = importlib.import_module(f"{__package__}.nightly" if __package__ else "nightly")
         report["runRecord"] = nightly.record_snapshot(Path(args.business_root) / nightly.RUNTIME_DIR, nightly.lane_key(_run_day(args), args.manual_run or ""), tag=args.tag,
@@ -3800,9 +3892,14 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     started_at, started = utc_now(), time.monotonic()
     outcome = "FAILED"
+    write_guard = importlib.import_module(f"{__package__}.write_guard" if __package__ else "write_guard")
     try:
-        args.func(args)
+        with write_guard.session(_write_identity(args)):
+            args.func(args)
         outcome = "COMPLETED"
+    except write_guard.GuardRefused as error:
+        print(f"ERROR: 写入保护拒绝（{error.code}）：{error.message or error}；未发生写入或原动作效果待核，先只读回读再处理，不重放", file=sys.stderr)
+        return 5
     except RegistryError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2

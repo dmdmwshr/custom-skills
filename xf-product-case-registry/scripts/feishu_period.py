@@ -30,6 +30,11 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+try:   # package import (tests) or script directory (installed copy)
+    from . import feishu_source_sync as sync
+except ImportError:  # pragma: no cover - script layout
+    import feishu_source_sync as sync
+
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 BRIGADES = ("梁溪大队", "经开大队", "滨湖大队", "新吴大队", "锡山大队", "惠山大队", "江阴大队", "宜兴大队", "水上大队")
 CITY = "全市"
@@ -409,6 +414,17 @@ def _key_of(row: dict[str, Any]) -> str | None:
     return parsed if kind == "history" and isinstance(parsed, str) else None
 
 
+def _payload_key_of(field_ids: dict[str, str]):
+    """The period key a create payload really carries: the key column, and only when month and brigade columns say the same thing."""
+    def key_of(payload: dict[str, Any]) -> str | None:
+        key, month, brigade = (payload.get(field_ids[n]) for n in ("月份大队", "月份", "大队"))
+        brigade = brigade[0] if isinstance(brigade, list) and len(brigade) == 1 else brigade
+        if not isinstance(key, str) or not isinstance(month, str) or not isinstance(brigade, str) or key != f"{month}|{brigade}":
+            return None
+        return key
+    return key_of
+
+
 def _receipt_record_id(body: Any) -> str | None:
     record = (((body or {}).get("data") or {}).get("record") or {}) if isinstance(body, dict) else {}
     rid = record.get("record_id") if isinstance(record, dict) else None
@@ -428,6 +444,20 @@ def _cell_value(name: str, cell: Any) -> Any:
 
 def apply(planned: dict[str, Any], *, transport: Any, base: str, table_id: str, field_ids: dict[str, str], ledger: Ledger, now: datetime, today: date,
           run_id: str | None = None) -> dict[str, Any]:
+    """Same-target guard around ``_apply``: every row it may create or update is held from the fresh read to the ledger result."""
+    targets: list[str] = []
+    for create in planned["creates"]:
+        targets += sync.guard_targets(base, table_id, stable=create["key"])
+    for update in planned["updates"]:
+        targets += sync.guard_targets(base, table_id, record_id=update["recordId"], stable=update["key"])
+    if not targets:
+        return _apply(planned, transport=transport, base=base, table_id=table_id, field_ids=field_ids, ledger=ledger, now=now, today=today, run_id=run_id)
+    with sync.guarded_cloud_write(ledger.directory, targets, action=f"feishu-period:{run_id or uuid.uuid4().hex}"):
+        return _apply(planned, transport=transport, base=base, table_id=table_id, field_ids=field_ids, ledger=ledger, now=now, today=today, run_id=run_id)
+
+
+def _apply(planned: dict[str, Any], *, transport: Any, base: str, table_id: str, field_ids: dict[str, str], ledger: Ledger, now: datetime, today: date,
+           run_id: str | None = None) -> dict[str, Any]:
     """Write the creates and updates of ``planned`` (blocked, duplicate and conflicting keys were already left out by ``plan``).
 
     Before every write the live state is read again: a create happens only while the key still has no row and no open ledger
@@ -466,7 +496,8 @@ def apply(planned: dict[str, Any], *, transport: Any, base: str, table_id: str, 
         intent_id = uuid.uuid4().hex
         ledger.add({"event": "intent", "intentId": intent_id, "runId": run_id, "operator": operator, "op": "create", "key": key, "fields": fields})
         try:
-            body = transport.create_record(base, table_id, wire(fields))
+            with sync.write_scope(ledger.directory, stable=key, key_of=_payload_key_of(field_ids)):
+                body = transport.create_record(base, table_id, wire(fields))
         except Exception as error:   # any failure leaves the outcome open
             ledger.add({"event": "unknown", "intentId": intent_id, "op": "create", "key": key, "error": str(error)[:300]})
             unknown.append({"key": key, "intentId": intent_id, "op": "create"})
@@ -494,7 +525,8 @@ def apply(planned: dict[str, Any], *, transport: Any, base: str, table_id: str, 
         ledger.add({"event": "intent", "intentId": intent_id, "runId": run_id, "operator": operator, "op": "update", "key": key, "recordId": record_id,
                     "fields": update["fields"], "old": update["old"]})
         try:
-            transport.upsert(base, table_id, record_id, wire(update["fields"]))
+            with sync.write_scope(ledger.directory):
+                transport.upsert(base, table_id, record_id, wire(update["fields"]))
         except Exception as error:
             ledger.add({"event": "unknown", "intentId": intent_id, "op": "update", "key": key, "recordId": record_id, "error": str(error)[:300]})
             unknown.append({"key": key, "intentId": intent_id, "op": "update"})

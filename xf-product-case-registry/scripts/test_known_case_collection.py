@@ -285,7 +285,7 @@ def test_verified_new_observation_supersedes_only_its_inherited_conflict(case):
     observation_b = {**full_fields(), "备注": "第二次有效观察"}      # 不同于 A 的另一次有效观察
     shot = new_screenshot(case, "second")
     result = source.add_detail(case.layout, derived, RWID, observation_b, source_url=DETAIL_URL,
-                               screenshot=shot, captured_at=NOW, supersede_carried=True)
+                               screenshot=shot, captured_at=NOW, supersede_carried=True, supersede_expected_fingerprint="sha256:old-detail")
     record = result["records"][RWID]
     carried = record["carriedFromSourceBatch"][0]
     new_fp = record["collectionDetail"]["fingerprint"]
@@ -310,7 +310,7 @@ def test_verified_new_observation_supersedes_only_its_inherited_conflict(case):
     assert resolved[0]["resolvedByScreenshotSha256"] == carried["supersededByScreenshotSha256"]
     # 相同新观察重放：不再追加前代，也不重复解除
     again = source.add_detail(case.layout, derived, RWID, observation_b, source_url=DETAIL_URL,
-                              screenshot=shot, captured_at=NOW, supersede_carried=True)
+                              screenshot=shot, captured_at=NOW, supersede_carried=True, supersede_expected_fingerprint="sha256:old-detail")
     assert len(again["records"][RWID]["carriedFromSourceBatch"]) == 1 and len(again["resolvedConflicts"]) == 1
 
 
@@ -322,7 +322,7 @@ def test_conflict_without_bound_old_fingerprint_is_never_cleared_by_a_valid_obse
     source._write_json(path, state)
     result = source.add_detail(case.layout, derived, RWID, full_fields(), source_url=DETAIL_URL,
                                screenshot=new_screenshot(case, "unbound"), captured_at=NOW,
-                               supersede_carried=True)
+                               supersede_carried=True, supersede_expected_fingerprint="sha256:old-detail")
     assert result["conflicts"] == [{"type": "DETAIL_CONFLICT", "rwid": RWID, "projectNo": PROJECT}]
     assert not result.get("resolvedConflicts") and result["status"] == "NEEDS_MANUAL_REVIEW"
     assert result["records"][RWID]["carriedFromSourceBatch"][0]["collectionDetail"] == CARRIED_DETAIL
@@ -336,7 +336,7 @@ def test_supersede_request_without_verifiable_evidence_is_refused_and_writes_not
         before = capture_bytes(case, derived)
         with pytest.raises(source.SourceIntakeError):
             source.add_detail(case.layout, derived, rwid, full_fields(), source_url=DETAIL_URL,
-                              screenshot=screenshot, captured_at=NOW, supersede_carried=True)
+                              screenshot=screenshot, captured_at=NOW, supersede_carried=True, supersede_expected_fingerprint="sha256:old-detail")
         assert capture_bytes(case, derived) == before
 
     refuse(screenshot=None)                                            # 无截图
@@ -362,11 +362,11 @@ def test_supersede_request_with_wrong_case_identity_never_moves_carried_detail(c
     wrong = {**wrong, "项目编号": "32002205C202699999"}
     with pytest.raises(source.SourceIntakeError):
         source.add_detail(case.layout, derived, RWID, wrong, source_url=DETAIL_URL,
-                          screenshot=new_screenshot(case, "wrong"), captured_at=NOW, supersede_carried=True)
+                          screenshot=new_screenshot(case, "wrong"), captured_at=NOW, supersede_carried=True, supersede_expected_fingerprint="sha256:old-detail")
     with pytest.raises(source.SourceIntakeError):
         source.add_detail(case.layout, derived, RWID, full_fields(),
                           source_url="https://source.example/#/xfjd/projectDetail?RWID=90000000999",
-                          screenshot=new_screenshot(case, "wrongurl"), captured_at=NOW, supersede_carried=True)
+                          screenshot=new_screenshot(case, "wrongurl"), captured_at=NOW, supersede_carried=True, supersede_expected_fingerprint="sha256:old-detail")
     _, state = source._load_capture(case.layout, derived)
     record = state["records"][RWID]
     assert record["collectionDetail"] == CARRIED_DETAIL and "carriedFromSourceBatch" not in record

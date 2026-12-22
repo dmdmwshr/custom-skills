@@ -19,10 +19,12 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
+    from . import write_guard
     from . import local_validity, recheck_rounds
     from . import source_intake as source
     from . import workspace_state as ws
 else:
+    import write_guard
     import local_validity
     import recheck_rounds
     import source_intake as source
@@ -117,6 +119,7 @@ def _repoint(
     return changes
 
 
+@write_guard.guarded_call("amendment.amend", layout_of=lambda a: a["layout"], targets_of=lambda a: [write_guard.target_key("case", str(a["project"]))])
 def amend(layout: Any, project: str, reason: str) -> dict[str, Any]:
     project = ws._project_no(project)
     if not isinstance(reason, str) or not reason.strip():
@@ -343,6 +346,7 @@ def summarize_changes(parent_manifest: dict[str, Any], manifest: dict[str, Any])
     }
 
 
+@write_guard.guarded_call("amendment.abandon", layout_of=lambda a: a["layout"], targets_of=lambda a: [write_guard.target_key("case", str(a["project"]))])
 def abandon(layout: Any, project: str, reason: str) -> dict[str, Any]:
     project = ws._project_no(project)
     if not isinstance(reason, str) or not reason.strip():

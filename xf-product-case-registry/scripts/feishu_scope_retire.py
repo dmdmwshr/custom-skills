@@ -194,7 +194,8 @@ def retire(
                 ledger.append(keys[(table, rid)], {"event": "intent", "intentId": intent_id, "runId": run_id, "op": "delete-record", "table": plan["tables"][table]["tableId"],
                                                    "recordId": rid, "planId": plan["planId"], "snapshotSha256": plan["snapshot"]["sha256"], "operator": sync.operator()})
             try:
-                receipt = transport.delete_records(base, plan["tables"][table]["tableId"], ids)
+                with sync.write_scope(ledger.root):
+                    receipt = transport.delete_records(base, plan["tables"][table]["tableId"], ids)
                 outcome_error = None
             except sync.RuntimeSyncError as error:
                 receipt, outcome_error = None, str(error)

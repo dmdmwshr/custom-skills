@@ -18,10 +18,12 @@ from typing import Any
 from pypdf import PdfReader
 
 if __package__:
+    from . import write_guard
     from . import manual_intake
     from . import source_intake as source
     from . import workspace_state as ws
 else:
+    import write_guard
     import manual_intake
     import source_intake as source
     import workspace_state as ws
@@ -104,6 +106,7 @@ def _zip_member_digests(layout: Any, record: dict[str, Any]) -> set[str]:
     return set(manual_intake._member_digests(package).values())
 
 
+@write_guard.guarded_call("supplements.attach", layout_of=lambda a: a["layout"], targets_of=lambda a: [write_guard.target_key("case", str(a["project"]))])
 def attach(layout: Any, project: str, file_path: str, receipt_path: str) -> dict[str, Any]:
     """Bind one real supplement file and its real source receipt to the case's pending folder."""
     project = ws._project_no(project)

@@ -28,8 +28,10 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 try:   # package import (tests) or script directory (installed copy)
+    from . import feishu_source_sync as sync
     from .feishu_period import Ledger as Journal, _receipt_record_id
 except ImportError:  # pragma: no cover - script layout
+    import feishu_source_sync as sync
     from feishu_period import Ledger as Journal, _receipt_record_id
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -216,6 +218,20 @@ def plan(rows: dict[str, dict[str, Any]], entries: list[dict[str, Any]], registr
 
 
 def apply(planned: dict[str, Any], *, transport: Any, base: str, registry: dict[str, Any], journal: Journal, run_id: str | None = None) -> dict[str, Any]:
+    """Same-target guard around ``_apply``: every row it may create or update is held from the fresh read to the journal result."""
+    table = registry["tableId"]
+    targets: list[str] = []
+    for item in planned["creates"]:
+        targets += sync.guard_targets(base, table, stable=item["key"])
+    for item in planned["updates"]:
+        targets += sync.guard_targets(base, table, record_id=item["recordId"], stable=item["key"])
+    if not targets:
+        return _apply(planned, transport=transport, base=base, registry=registry, journal=journal, run_id=run_id)
+    with sync.guarded_cloud_write(journal.directory, targets, action=f"feishu-exceptions:{run_id or uuid.uuid4().hex}"):
+        return _apply(planned, transport=transport, base=base, registry=registry, journal=journal, run_id=run_id)
+
+
+def _apply(planned: dict[str, Any], *, transport: Any, base: str, registry: dict[str, Any], journal: Journal, run_id: str | None = None) -> dict[str, Any]:
     """Write the plan. Before each write the live row is read again (a create only while the key has no row; an update only while the row still
     holds exactly the planned old values); an intent line goes first; an unknown outcome blocks that key and never replays."""
     ids, table = registry["ids"], registry["tableId"]
@@ -242,7 +258,8 @@ def apply(planned: dict[str, Any], *, transport: Any, base: str, registry: dict[
         intent_id = uuid.uuid4().hex
         journal.add({"event": "intent", "intentId": intent_id, "runId": run_id, "operator": operator, "op": "create", "key": key, "fields": item["fields"]})
         try:
-            body = transport.create_record(base, table, wire(item["fields"]))
+            with sync.write_scope(journal.directory, stable=key, key_field=ids["核对编号"]):
+                body = transport.create_record(base, table, wire(item["fields"]))
         except Exception as error:   # any failure leaves the outcome open
             journal.add({"event": "unknown", "intentId": intent_id, "op": "create", "key": key, "error": str(error)[:300]})
             unknown.append({"key": key, "intentId": intent_id})
@@ -267,7 +284,8 @@ def apply(planned: dict[str, Any], *, transport: Any, base: str, registry: dict[
         journal.add({"event": "intent", "intentId": intent_id, "runId": run_id, "operator": operator, "op": "update", "key": key, "recordId": record_id,
                      "fields": item["fields"], "old": item["old"]})
         try:
-            transport.upsert(base, table, record_id, wire(item["fields"]))
+            with sync.write_scope(journal.directory):
+                transport.upsert(base, table, record_id, wire(item["fields"]))
         except Exception as error:
             journal.add({"event": "unknown", "intentId": intent_id, "op": "update", "key": key, "recordId": record_id, "error": str(error)[:300]})
             unknown.append({"key": key, "intentId": intent_id})

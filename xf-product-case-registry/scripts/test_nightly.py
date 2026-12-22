@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 import pytest
 
 import scripts.nightly as nightly
+import scripts.write_guard as write_guard
 
 T = lambda text: datetime.fromisoformat(text).replace(tzinfo=nightly.SHANGHAI)  # noqa: E731
 
@@ -432,6 +433,14 @@ def test_stats_without_a_receipt_folder_say_so_instead_of_counting_zero(tmp_path
     assert stats["cloud"]["source"] == "none" and stats["breakdown"]["cloudCreatedRows"] is None and stats["changed"] == 0
 
 
+def _me(root, key):
+    """The write identity of the lane's latest bound execution (what the executing session presents to every guarded write)."""
+    run = nightly._load(nightly._run_dir(root, key) / "run.json", {})
+    if not run.get("executions"):
+        return write_guard.session(None)
+    return write_guard.session(write_guard.WriterIdentity(lane=key, run_key=nightly.execution_key(run["executions"][-1])))
+
+
 def _bound_run(tmp_path, day, pid=11):
     nightly.begin(tmp_path, now=T(day + "T02:00:00"))
     nightly.bind(tmp_path, day, session_id="s-" + day, receipt=f"/runs/{day}.json", runner_pid=pid, now=T(day + "T02:01:00"))
@@ -444,7 +453,8 @@ def test_progress_view_counts_checkpoints_and_receipts_not_the_process_or_sessio
     sessions.mkdir(parents=True)
     log = sessions / ("s-" + day + ".jsonl")
     log.write_text("{}", encoding="utf-8")
-    nightly.checkpoint(tmp_path, day, stage="acquire", status="done", case="C-1", now=T(day + "T02:30:00"))
+    with _me(tmp_path, day):
+        nightly.checkpoint(tmp_path, day, stage="acquire", status="done", case="C-1", now=T(day + "T02:30:00"))
     now = T(day + "T03:20:00")
     info = nightly.progress_info(tmp_path, day, now, alive=lambda pid, runner: True, session_root=tmp_path / "sessions")
     assert info["runnerAlive"] is True and info["thresholdMinutes"] == 30 and info["elapsedMinutes"] == 79.0
@@ -471,7 +481,8 @@ def _ended(tmp_path, day, gap_minutes, count=3):
     nightly.begin(tmp_path, now=T(day + "T02:00:00"))
     nightly.bind(tmp_path, day, session_id="s-" + day, receipt=f"/runs/{day}.json", runner_pid=1, now=T(day + "T02:00:00"))
     for n in range(1, count + 1):
-        nightly.checkpoint(tmp_path, day, stage="organize", status="done", case=f"C-{n}", now=T(day + "T02:00:00") + timedelta(minutes=gap_minutes * n))
+        with _me(tmp_path, day):
+            nightly.checkpoint(tmp_path, day, stage="organize", status="done", case=f"C-{n}", now=T(day + "T02:00:00") + timedelta(minutes=gap_minutes * n))
     nightly.bind_end(tmp_path, day, receipt=f"/runs/{day}.json", state="ENDED", now=T(day + "T05:00:00"))
 
 
@@ -1058,10 +1069,11 @@ def test_late_proof_for_one_of_several_targets_of_the_same_receipt_removes_only_
 # ------------------------------------------------------------------ a39：同日手工运行（额外一轮，与当天常规运行分开）
 
 def _lane_done(root, key):
-    for stage in nightly.STAGES:
-        if stage == "discover":
-            _entries(root, key)
-        nightly.checkpoint(root, key, stage=stage, status="done")
+    with _me(root, key):
+        for stage in nightly.STAGES:
+            if stage == "discover":
+                _entries(root, key)
+            nightly.checkpoint(root, key, stage=stage, status="done")
 
 
 def _bytes(root, day):
@@ -1100,7 +1112,8 @@ def test_a_manual_run_is_serialized_against_unfinished_runs_open_executions_and_
         nightly.begin(root, now=T(day + "T03:00:00"), manual="m1")                               # 常规运行进行中：不叠加
     _all_done(root, day)
     nightly.bind(root, day, session_id="s", receipt="r.json", runner_pid=5)
-    nightly.finish(root, day)
+    with _me(root, day):
+        nightly.finish(root, day)
     with pytest.raises(nightly.NightlyError, match="未记终态的绑定执行"):
         nightly.begin(root, now=T(day + "T10:00:00"), manual="m1")                               # 常规执行没记终态：不交叉
     nightly.bind_end(root, day, receipt="r.json", state="ENDED")
@@ -1252,6 +1265,10 @@ def test_a_regular_night_keeps_binding_a_resumed_session_with_a_new_receipt(tmp_
     root, day = tmp_path / "运行记录", "2026-11-19"
     nightly.begin(root, now=T(day + "T02:00:00"), trigger="scheduled")
     nightly.bind(root, day, session_id="s", receipt="r1.json", runner_pid=5)
+    if nightly._pid_alive(5) is None:              # an interpreter that cannot look at processes (Windows Python) cannot prove the old runner gone
+        with pytest.raises(write_guard.GuardRefused, match="ORIGINAL_WRITER_NOT_PROVEN_STOPPED"):
+            nightly.bind(root, day, session_id="s", receipt="r2.json", runner_pid=6)
+        nightly.bind_end(root, day, receipt="r1.json", state="LOST", detail="supervisor saw the runner gone")      # what the supervisor passes
     assert nightly.bind(root, day, session_id="s", receipt="r2.json", runner_pid=6)["status"] == "BOUND"
 
 

@@ -20,8 +20,10 @@ from time import monotonic, sleep
 from typing import Any
 
 if __package__:
+    from . import write_guard
     from .workflow_reporting import describe_case, timing_projection
 else:
+    import write_guard
     from workflow_reporting import describe_case, timing_projection
 
 WORKSPACE_SCHEMA = "CaseWaterlineV1"
@@ -303,6 +305,10 @@ def _atomic_bytes(path: Path, content: bytes, *, overwrite: bool = True) -> None
     if not overwrite and path.exists():
         raise WorkspaceStateError(f"目标已存在，拒绝覆盖：{path}")
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    if overwrite:                       # the expected result is journaled (when a write guard is active) before the file changes
+        write_guard.note_replace(path, content)
+    else:
+        write_guard.note_file(path, hashlib.sha256(content).hexdigest())
     try:
         with temporary.open("xb") as stream:
             stream.write(content)
@@ -472,7 +478,7 @@ def switch_mirror_access(
             for name in names:
                 item = Path(directory) / name
                 relative = item.relative_to(root).as_posix()
-                if relative != ".case-waterline.lock":
+                if relative != ".case-waterline.lock" and not relative.startswith(f"{GUARD_RUNTIME_DIR}/{write_guard.GUARD_DIR}/"):
                     files[relative] = item
         return files
 
@@ -607,8 +613,40 @@ def _validate_waterline(layout: BusinessLayout, value: dict[str, Any]) -> dict[s
     return value
 
 
+GUARD_RUNTIME_DIR = "运行记录"
+
+
 @contextmanager
 def _waterline_lock(
+    layout: BusinessLayout,
+    timeout_seconds: float | None = None,
+    *,
+    project_no: str | None = None,
+):
+    """The waterline is one write target: the file lock below plus the same-target guard (durable intent, current generation, read-back
+    of every file this critical section replaces) held together until the section ends.
+
+    The file is shared by every case, so the physical lock alone cannot tell which case an unresolved project action concerns: a writer that
+    knows its case passes ``project_no`` (its ``case:<项目号>`` target is then locked and checked with it) or already holds a case target; a
+    whole-file writer that names no case stops while any project action of the data root is unresolved."""
+    wait = WATERLINE_LOCK_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    if not Path(layout.root).is_dir():                       # the plain lock below reports a missing root
+        with _waterline_file_lock(layout, timeout_seconds):
+            yield
+        return
+    runtime = Path(layout.root) / GUARD_RUNTIME_DIR
+    targets = [write_guard.target_key("waterline", "case-waterline")]
+    if project_no:
+        targets.append(write_guard.target_key("case", str(project_no).strip().upper()))
+    with write_guard.guarded(runtime, targets, action=f"waterline:{uuid.uuid4().hex[:12]}", wait=max(0.0, wait)):
+        if not project_no and not write_guard.holds_kind("case"):
+            write_guard.refuse_unmapped_write(runtime, what="整文件水位写入")
+        with _waterline_file_lock(layout, timeout_seconds):
+            yield
+
+
+@contextmanager
+def _waterline_file_lock(
     layout: BusinessLayout,
     timeout_seconds: float | None = None,
 ):
@@ -733,7 +771,7 @@ def upsert_case(
     merged.update(changes)
     if "projectNo" in merged and merged["projectNo"] != project:
         raise WorkspaceStateError("不允许修改案卷水位的项目编号")
-    with _waterline_lock(layout):
+    with _waterline_lock(layout, project_no=project):
         data = load_waterline(layout)
         now = _utc_now()
         record = data["cases"].get(project)
@@ -1608,7 +1646,7 @@ def archive_verified_case(
         evidence_written = False
         completed_parent_created = False
         data = load_waterline(layout)
-        previous_data = deepcopy(data)
+        previous_bytes = layout.waterline_json.read_bytes() if layout.waterline_json.is_file() else None
         try:
             if not completed_parent.exists():
                 _validated_workspace_path(
@@ -1629,6 +1667,7 @@ def archive_verified_case(
             _validated_workspace_path(
                 completed_target, layout.root, "已处理案卷代际目标", must_exist=False
             )
+            write_guard.note_file(completed_target, None)
             pending_source.replace(completed_target)
             moved.append((completed_target, pending_source, "已处理案卷"))
             _assert_safe_tree(completed_target, layout.root, "已处理案卷目标")
@@ -1637,6 +1676,7 @@ def archive_verified_case(
             _validated_workspace_path(
                 history_target, layout.root, "历史工作区目标", must_exist=False
             )
+            write_guard.note_file(history_target, None)
             work_source.replace(history_target)
             moved.append((history_target, work_source, "历史工作区"))
             _assert_safe_tree(history_target, layout.root, "历史工作区目标")
@@ -1773,9 +1813,11 @@ def archive_verified_case(
             if completed_parent_created and completed_parent.is_dir():
                 with suppress(OSError):
                     completed_parent.rmdir()
-            if layout.waterline_json.exists() and previous_data != data:
+            # Restore the exact bytes the file had (the forward save is the last step: unless it landed, nothing is written at all). Re-serialising the
+            # previous data would stamp a new ``updatedAt`` and leave a different digest than the one before the attempt.
+            if previous_bytes is not None and layout.waterline_json.is_file() and layout.waterline_json.read_bytes() != previous_bytes:
                 with suppress(WorkspaceStateError):
-                    _save_waterline_unlocked(layout, previous_data)
+                    _atomic_bytes(layout.waterline_json, previous_bytes)
             raise
 
         result = {

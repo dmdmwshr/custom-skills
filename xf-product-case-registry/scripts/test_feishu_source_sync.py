@@ -1385,7 +1385,7 @@ def test_v3_scan_failure_stops_before_create(tmp_path):
     assert not transport.creates
 
 
-def test_v3_lark_transport_scans_all_pages_and_creates_without_a_record_id():
+def test_v3_lark_transport_scans_all_pages_and_creates_without_a_record_id(tmp_path):
     pages = {0: ([f"rec{i:08d}" for i in range(200)], [["K%d" % i] for i in range(200)]), 200: (["recLAST00001"], [["WANTED"]])}
     calls = []
 
@@ -1402,7 +1402,9 @@ def test_v3_lark_transport_scans_all_pages_and_creates_without_a_record_id():
     transport = sync.LarkCliTransport("lark-cli", "p", "user", runner=runner)
     assert transport.find_records(BASE, CASE, KEY, "WANTED") == ["recLAST00001"]
     assert [c[c.index("--offset") + 1] for c in calls] == ["0", "200"]
-    transport.create_record(BASE, CASE, {KEY: "x"})
+    ledger = sync.Ledger(tmp_path / "运行记录" / "ledger")                                   # a create is only sent by a writer that holds its stable key and declares where its payload carries it
+    with ledger.locks([sync.Ledger.target_key(BASE, CASE, "create:x")], "create-test"), sync.write_scope(ledger.root, stable="x", key_field=KEY):
+        transport.create_record(BASE, CASE, {KEY: "x"})
     assert "--record-id" not in calls[-1] and calls[-1][2] == "+record-upsert"
 
 

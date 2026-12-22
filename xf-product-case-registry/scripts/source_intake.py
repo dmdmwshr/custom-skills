@@ -41,9 +41,10 @@ else:
     from office_package_guard import is_safe_office_package
 
 if __package__:
-    from . import local_validity
+    from . import local_validity, write_guard
 else:
     import local_validity
+    import write_guard
 
 try:  # 包导入与直接加载脚本两种方式都要可用。
     from .workspace_state import BusinessLayout, load_waterline, upsert_case
@@ -475,9 +476,85 @@ def _capture_path(layout: Any, batch_id: str) -> Path:
     return layout.batch_dir(_require_safe_component(batch_id, "批次编号")) / CAPTURE_FILE_NAME
 
 
+def _project_targets(*values: Any) -> list[str]:
+    """``case:<项目号>`` for every distinct, well-formed project number (one normalised spelling, so every entry meets on the same key)."""
+    found = {str(v).strip().upper() for v in values if v and PROJECT_NO.fullmatch(str(v).strip().upper())}
+    return [write_guard.target_key("case", number) for number in sorted(found)]
+
+
+def _payload_of(arguments: dict[str, Any]) -> list[dict[str, Any]]:
+    """The detail / observation payloads a call carries (inline dict, or a JSON file it will read)."""
+    found: list[dict[str, Any]] = []
+    for payload_key in ("detail", "observation"):
+        payload = arguments.get(payload_key)
+        if isinstance(payload, (str, Path)):
+            try:
+                payload = json.loads(Path(payload).read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001 - the function reports its own unreadable payload
+                payload = None
+        if isinstance(payload, dict):
+            found.append(payload)
+    return found
+
+
+def _payload_rwid(payload: dict[str, Any]) -> str | None:
+    try:
+        return _require_rwid(_source_url_rwid(sanitize_source_url(str(payload.get("url") or ""))))
+    except Exception:  # noqa: BLE001 - not a source URL: no case to name
+        return None
+
+
+def _resolved_projects(arguments: dict[str, Any]) -> list[str]:
+    """The verified formal case number(s) of the source record a call names (batch + RWID), read from the batch state; the explicit
+    ``project_no`` argument and a ``detail`` payload's number are added. A call that omits ``project_no`` therefore locks the very same
+    case as one that passes it, and so does a write that is not an attach at all (download baseline, detail, follow-up)."""
+    numbers: list[Any] = [arguments.get("project_no")]
+    numbers += [payload.get("projectNo") for payload in _payload_of(arguments)]      # an admission / detail payload names its own case
+    rwids = [str(r).strip() for r in [arguments.get("rwid"), *(arguments.get("rwids") or [])] if r]
+    for batch_key in ("batch_id", "source_batch_id"):                   # every batch the call reads or writes records of (an extension names two)
+        batch_id = arguments.get(batch_key)
+        if not (batch_id and rwids):
+            continue
+        try:
+            layout = _layout(arguments["workspace"])
+            _, state = _load_capture(layout, str(batch_id))
+            records = state.get("records") or {}
+            seen: set[str] = set()
+            todo = list(rwids)
+            while todo:
+                key = todo.pop()
+                if key in seen or key not in records:
+                    continue
+                seen.add(key)
+                record = records[key]
+                numbers += [record.get("projectNo"), (record.get("detail") or {}).get("projectNo"), (record.get("collectionDetail") or {}).get("projectNo")]
+                if record.get("aliasOf"):
+                    todo.append(str(record["aliasOf"]))
+        except Exception:  # noqa: BLE001 - no readable state: the function reports its own error; the explicit number still counts
+            pass
+    return _project_targets(*numbers)
+
+
+def _batch_targets(arguments: dict[str, Any]) -> list[str]:
+    """The stable targets of one intake call: its batch(es), the source case (RWID) and the formal case number(s) it resolves to."""
+    targets = [write_guard.target_key("source-batch", str(arguments[key])) for key in ("batch_id", "source_batch_id") if arguments.get(key)]
+    named = [arguments.get("rwid"), *(arguments.get("rwids") or []), *(_payload_rwid(p) for p in _payload_of(arguments))]
+    for rwid in dict.fromkeys(named):                                              # an extension names several source cases (an admission its own, from the URL): each one is its own target
+        if rwid:
+            targets.append(write_guard.target_key("source-case", str(rwid).strip()))
+    targets += _resolved_projects(arguments)
+    return targets or [write_guard.target_key("source-batch", "(new)")]
+
+
+def _guarded_intake(name: str):
+    """Same-target guard for a public intake writer (CLI or direct call): lock + durable intent + read-back of the batch state it replaces."""
+    return write_guard.guarded_call(f"source.{name}", layout_of=lambda a: _layout(a["workspace"]), targets_of=_batch_targets)
+
+
 def _write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    write_guard.note_replace(path, payload.encode("utf-8"))      # expected digest journaled before the replacement
     temporary = path.with_name(path.name + ".tmp")
     try:
         with temporary.open("x", encoding="utf-8", newline="\n") as stream:
@@ -491,6 +568,7 @@ def _write_json(path: Path, value: Any) -> None:
 
 def _write_json_exclusive(path: Path, value: Any) -> None:
     payload = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    write_guard.note_file(path, hashlib.sha256(payload.encode("utf-8")).hexdigest())      # a new file with exactly this content
     descriptor: int | None = None
     temporary: Path | None = None
     try:
@@ -645,6 +723,7 @@ def _download_baseline_dir(layout: Any, batch_id: str, record_key: str) -> Path:
     return layout.batch_dir(batch_id) / "下载基线" / f"rwid-{record_hash}"
 
 
+@_guarded_intake("record-download-baseline")
 def record_download_baseline(
     workspace: Any,
     batch_id: str,
@@ -1400,6 +1479,7 @@ def _material_collection_active(
     return True
 
 
+@_guarded_intake("request-case-material-collection")
 def request_case_material_collection(
     workspace: Any,
     batch_id: str,
@@ -1559,6 +1639,7 @@ def admission_evidence_problem(layout: Any, batch_id: str, project: str, rwid: s
     return None if _sha256(target) == evidence_sha else "ADMISSION_EVIDENCE_CHANGED"
 
 
+@_guarded_intake("admit-observed-material-case")
 def admit_observed_material_case(
     workspace: Any,
     batch_id: str,
@@ -1737,6 +1818,7 @@ def _checked_segment_set(index: dict[str, Any], rwid: str, project: str, index_d
     return out
 
 
+@_guarded_intake("attach-detail-segments")
 def attach_detail_segments(
     workspace: Any,
     batch_id: str,
@@ -1806,6 +1888,7 @@ def attach_detail_segments(
             "references": [r["relativePath"] for r in refs]}
 
 
+@_guarded_intake("derive-material-batch")
 def derive_material_batch(
     workspace: Any,
     source_batch_id: str,
@@ -1883,6 +1966,7 @@ def derive_material_batch(
     return state
 
 
+@_guarded_intake("extend-material-batch")
 def extend_material_batch(
     workspace: Any,
     batch_id: str,
@@ -1984,6 +2068,7 @@ def _maybe_waterline(layout: Any, project_no: str, **fields: Any) -> None:
         raise SourceIntakeError(f"案卷水位接口不兼容：{error}") from error
 
 
+@_guarded_intake("begin-capture")
 def begin_capture(
     workspace: Any,
     filters: dict[str, Any] | str | Path | None = None,
@@ -2103,6 +2188,7 @@ def _evidence_file(path: Path, root: Path) -> dict[str, Any]:
     }
 
 
+@_guarded_intake("add-page")
 def add_page(
     workspace: Any,
     batch_id: str,
@@ -2524,6 +2610,7 @@ def _add_annual_identity(
     return state
 
 
+@_guarded_intake("finalize-capture")
 def finalize_capture(
     workspace: Any,
     batch_id: str,
@@ -2885,6 +2972,7 @@ def _load_evidence(
     }
 
 
+@_guarded_intake("add-detail")
 def add_detail(
     workspace: Any,
     batch_id: str,
@@ -2896,10 +2984,12 @@ def add_detail(
     captured_at: datetime | str | None = None,
     screenshot: str | Path | None = None,
     supersede_carried: bool = False,
+    supersede_expected_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """接收详情结构和截图，生成/更新 SourceEvidenceV1。
 
-    supersede_carried 只是请求：仅当旧 collectionDetail 经来源批次磁盘记录证明确由派生时继承、
+    supersede_carried 只是请求，且必须同时给出 ``supersede_expected_fingerprint``（被移走的旧详情指纹，须与记录里的旧指纹逐字相同；
+    不接受裸的 supersede_carried，旧的独立 supersede 调用也不会被映射成它）：仅当旧 collectionDetail 经来源批次磁盘记录证明确由派生时继承、
     记录未绑包，且本次现场详情通过上方全部身份校验并带有效截图时，才把旧值移为前代引用并解除
     对应的那条 DETAIL_CONFLICT(冲突须明确记录与被移旧指纹相同的 existingFingerprint；缺失则冲突保留待核)；
     证明不了继承关系就拒绝且不写任何状态。
@@ -3157,6 +3247,8 @@ def add_detail(
     carried_supersede: dict[str, Any] | None = None
     if existing and existing.get("fingerprint") != fingerprint:
         if supersede_carried:
+            if not supersede_expected_fingerprint or supersede_expected_fingerprint != existing.get("fingerprint"):
+                raise SourceIntakeError("移出继承详情必须逐字给出被移旧详情的指纹，且与记录里的旧指纹一致；裸请求不办，冲突保持")
             carried_supersede = _inherited_material_state(
                 layout, state, record_key, record, detail_key, existing
             )
@@ -3803,6 +3895,7 @@ def _followup_coverage(index_path: Path, rwid: str, project: str, shot_shas: lis
     }
 
 
+@_guarded_intake("add-followup-observation")
 def add_followup_observation(
     workspace: Any,
     batch_id: str,
@@ -4447,6 +4540,7 @@ def _sync_and_cleanup_download_copy(
     )
 
 
+@_guarded_intake("attach-package")
 def attach_package(
     workspace: Any,
     batch_id: str,
@@ -4625,6 +4719,7 @@ def attach_package(
     )
 
 
+@_guarded_intake("resolve-refreshed-package-conflicts")
 def resolve_refreshed_package_conflicts(workspace: Any, batch_id: str, rwid: str) -> dict[str, Any]:
     """A PACKAGE_CONFLICT raised before an audited refresh is stale once the record holds the superseding generation."""
 

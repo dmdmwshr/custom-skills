@@ -130,6 +130,24 @@ def test_extended_evidence_with_retained_observation_rebinds_then_archives(
     )
 
 
+def test_a_refused_archive_restores_the_exact_waterline_bytes_and_leaves_no_pending_write_intent_even_when_the_clock_ticks(
+    case: Case, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The roll-back of a refused archive used to re-serialise the waterline with a new ``updatedAt``: a tick of the clock between the attempt and the
+    roll-back left a different digest and an unresolved write intent (seen as a flaky failure only under load)."""
+    extended_evidence(case)
+    case.organize()
+    capsys.readouterr()
+    ticks = iter(range(10**6))
+    monkeypatch.setattr(ws, "_utc_now", lambda: f"2030-01-01T00:{next(ticks) // 60 % 60:02d}:{next(ticks) % 60:02d}Z")   # every call another second
+    before = case.layout.waterline_json.read_bytes()
+    assert case.run("local-verify", "--project", PROJECT) == 2
+    assert case.layout.waterline_json.read_bytes() == before
+    capsys.readouterr()
+    assert case.run(*ARGS, "--reason", "后续采集追加，早期观察保留") == 0
+    assert out(capsys)["status"] == "REBOUND_RETAINED_OBSERVATION"
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [

@@ -209,6 +209,25 @@ def plan_enterprises(*, list_path: Path, list_sha: str, contract_path: Path, con
 
 def create_enterprises(*, batch_dir: Path, contract_path: Path, contract_sha: str, target: dict[str, str], transport: Any,
                        retry_not_found: bool = False) -> dict[str, Any]:
+    """Same-target guard around ``_create_enterprises``: every enterprise number it may create is held from the fresh read to the state commit."""
+    targets: list[str] = []
+    try:
+        match = _load(Path(batch_dir) / "匹配结果.json") or {}
+        table = sync.load_contract(contract_path, contract_sha, SECTION)["tables"][ENTERPRISE_TABLE]["tableId"]
+        for entry in match.get("new") or []:
+            targets += sync.guard_targets(target["baseToken"], table, stable=str(entry["企业编号"]))
+    except Exception:  # noqa: BLE001 - bad inputs are reported by the function itself, before any write
+        targets = []
+    if not targets:
+        return _create_enterprises(batch_dir=batch_dir, contract_path=contract_path, contract_sha=contract_sha, target=target, transport=transport,
+                                   retry_not_found=retry_not_found)
+    with sync.guarded_cloud_write(Path(batch_dir), targets, action=f"feishu-register:{Path(batch_dir).name}"):
+        return _create_enterprises(batch_dir=batch_dir, contract_path=contract_path, contract_sha=contract_sha, target=target, transport=transport,
+                                   retry_not_found=retry_not_found)
+
+
+def _create_enterprises(*, batch_dir: Path, contract_path: Path, contract_sha: str, target: dict[str, str], transport: Any,
+                        retry_not_found: bool = False) -> dict[str, Any]:
     """Create the batch's new enterprises one at a time; safe to run again after an interruption.
 
     Before each create the table is read again: a row that already carries the number with the same name
@@ -260,7 +279,8 @@ def create_enterprises(*, batch_dir: Path, contract_path: Path, contract_sha: st
             state["entries"][number] = {"status": "UNKNOWN", "intentAt": sync.now(), "fields": sorted(index[f]["name"] for f in payload)}
             _atomic(state_path, state)                      # intent on disk before the external write
             try:
-                receipt = transport.create_record(base, table_id, payload)
+                with sync.write_scope(Path(batch_dir), stable=str(number), key_field=key_field):
+                    receipt = transport.create_record(base, table_id, payload)
             except sync.RuntimeSyncError as error:
                 record = {**state["entries"][number], "error": str(error)[:200]}
                 stopped = f"{number} 新建结果未知，已停止；下次运行先回读"
