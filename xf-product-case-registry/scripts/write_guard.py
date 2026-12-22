@@ -35,6 +35,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -262,7 +263,9 @@ def _now() -> str:
 
 
 WIN_MS = "win-ms:"            # r10: the Windows start-time token ``win-ms:<creation time, ms since the Unix epoch>`` (same text the 01-04 host adapter wrote)
-START_TOLERANCE_MS = 2        # a creation time read twice may differ by the rounding of the float seconds some readers (psutil) report
+START_TOLERANCE_MS = 2                  # a creation time read twice may differ by the rounding of the float seconds some readers (psutil) report
+START_MS_MIN = 946_684_800_000          # 2000-01-01: no process of this host was created before; a recorded value outside the range is a damaged record
+START_MS_MAX = 253_402_300_799_999      # 9999-12-31
 _FILETIME_TO_UNIX_100NS = 116444736000000000
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
@@ -289,13 +292,16 @@ def _windows_start_token(kernel32: Any, ctypes_module: Any, pid: int) -> str:
 
 
 def _recorded_start_ms(token: str) -> int | None:
-    """The creation time a ``win-ms:`` token records; ``None`` for no token, another kind of token, or a damaged one (all judged as "no token")."""
+    """The creation time a ``win-ms:`` token records; ``None`` for no token, another kind of token, or a damaged one (all judged as "no token").
+    r10 fix: only plain ASCII digits within a plausible range (2000-01-01 .. 9999-12-31) are a creation time. ``int()`` alone also takes full-width
+    digits, signs, blanks, underscores and any length - a damaged record must never read as "another process" and so as a proven stop."""
     if not isinstance(token, str) or not token.startswith(WIN_MS):
         return None
-    try:
-        return int(token[len(WIN_MS):])
-    except ValueError:
+    digits = token[len(WIN_MS):]
+    if not re.fullmatch(r"[0-9]{12,15}", digits):
         return None
+    value = int(digits)
+    return value if START_MS_MIN <= value <= START_MS_MAX else None
 
 
 def _start_token(pid: int) -> str:

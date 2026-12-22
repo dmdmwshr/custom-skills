@@ -25,6 +25,7 @@ import scripts.write_guard as wg
 
 EPOCH_100NS = 116444736000000000
 CREATED_MS = 1_797_900_000_123                 # an arbitrary creation time (ms since the Unix epoch)
+MIN_MS, MAX_MS = 946_684_800_000, 253_402_300_799_999        # 2000-01-01 and 9999-12-31 (ms since the Unix epoch): the plausible range of a recorded creation time
 
 
 def _filetime(ms: int) -> int:
@@ -73,9 +74,29 @@ def test_q1_a_running_pid_is_the_original_only_when_the_creation_time_matches():
     assert _state(f"{wg.WIN_MS}{CREATED_MS + 3}") is False and _state(f"{wg.WIN_MS}{CREATED_MS - 1000}") is False  # the pid now belongs to another process
 
 
-@pytest.mark.parametrize("token", ["", "12345678", "win-ms:", "win-ms:abc", "win-ms:1.5", "posix:7", "WIN-MS:1"])
+DAMAGED = ["", "12345678", "win-ms:", "win-ms:abc", "win-ms:1.5", "posix:7", "WIN-MS:1", "win-ms:1",
+           "win-ms:１７９７９００００００１２３",                     # full-width digits: int() reads them, a creation time is not written like that
+           "win-ms:" + "9" * 40, "win-ms:" + "1" * 16,               # absurdly long integers
+           "win-ms:-1797900000123", "win-ms:+1797900000123", "win-ms: 1797900000123", "win-ms:1797900000123 ", "win-ms:1797900000123\n",
+           "win-ms:1_797_900_000_123", "win-ms:0x1a2b3c4d5e6f", "win-ms:٣٤٥٦٧٨٩٠١٢٣٤٥",         # sign, blanks, underscores, hex, Arabic-Indic digits
+           "win-ms:0", "win-ms:000000000000", "win-ms:" + str(MIN_MS - 1), "win-ms:" + str(MAX_MS + 1)]   # outside 2000-01-01 .. 9999-12-31
+
+
+@pytest.mark.parametrize("token", DAMAGED)
 def test_q2_a_record_without_a_usable_creation_time_is_judged_as_before(token):
     assert _state(token) is True                                                       # the old record of a running pid: alive, refusing
+
+
+@pytest.mark.parametrize("token", DAMAGED)
+def test_q2b_a_damaged_record_is_no_creation_time_at_all(token):
+    assert wg._recorded_start_ms(token) is None
+
+
+def test_q2c_only_plain_ascii_digits_in_the_plausible_range_are_a_creation_time():
+    assert wg._recorded_start_ms(f"{wg.WIN_MS}{CREATED_MS}") == CREATED_MS
+    assert wg._recorded_start_ms(f"{wg.WIN_MS}{MIN_MS}") == MIN_MS and wg._recorded_start_ms(f"{wg.WIN_MS}{MAX_MS}") == MAX_MS
+    for bad in (None, 5, b"win-ms:1797900000123", ["win-ms:1797900000123"]):
+        assert wg._recorded_start_ms(bad) is None
 
 
 def test_q3_a_creation_time_that_cannot_be_read_never_proves_another_process():
@@ -244,6 +265,24 @@ def test_x1_a_recorded_runner_start_makes_a_reused_runner_pid_a_stopped_executio
         child.wait()
     monkeypatch.undo()
     assert wg.execution_stopped(_item(child.pid, token)) is True                       # gone altogether
+
+
+def test_x1b_a_damaged_runner_start_never_proves_a_stop_and_a_given_one_is_as_trusted_as_the_runner_pid(monkeypatch):
+    child = _child()
+    try:
+        token = wg._start_token(child.pid)
+        monkeypatch.setattr(nightly, "_pid_alive", lambda pid, runner: None)
+        for damaged in DAMAGED:
+            if damaged.startswith(wg.WIN_MS):                                                  # (a Linux tick token that differs is, as in r9, another process)
+                assert wg.execution_stopped(_item(child.pid, damaged)) is None, damaged          # running runner, damaged record: unproven, never "stopped"
+        # the binder names the runner's pid and its creation time; the record is not checked against the process, so a creation time that is
+        # wrong for a running runner reads as "the pid was reused" - the same trust the runner pid itself has (a dead pid given at bind reads as stopped)
+        wrong = f"{wg.WIN_MS}{int(token[len(wg.WIN_MS):]) - 60_000}" if token.startswith(wg.WIN_MS) else str(int(token) + 1)
+        assert wg.execution_stopped(_item(child.pid, wrong)) is True                   # documented: not checked against the process at bind time
+        assert wg.execution_stopped(_item(child.pid, token)) is None                   # the right one never proves a stop of a running runner
+    finally:
+        child.kill()
+        child.wait()
 
 
 def test_x2_the_runner_start_is_kept_with_the_execution_and_is_well_formed():

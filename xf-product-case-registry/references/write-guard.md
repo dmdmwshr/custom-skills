@@ -114,8 +114,9 @@ r8 只认两种凭据：网关/受信宿主证明的受管身份（`--run-key`�
 
 - **根因**：Windows 上守卫的 `_start_token` 读 `/proc`，恒为空，原写入进程退出后进程号被别的进程占用，`_stop_established`（结清、中断恢复）按“仍在”拒绝（`ORIGINAL_WRITER_NOT_PROVEN_STOPPED`）。
 - **记录**：Windows 上写入意图、持有标记、项目意图的 `start` 记 `win-ms:<进程创建时间，Unix 纪元毫秒>`（与 01-04 项目端 `t07_host` 早先写的格式相同，读 `GetProcessTimes`）；Linux 仍是 `/proc` 起始计数，格式不变。
-- **判定**（`_windows_process_state(..., token)`，`_process_alive`，`process_exists(pid, token)`）：仅当操作系统证明该进程号现在无进程、进程已退出，或**读得到**的创建时间与记录相差超过 2 毫秒（另一个进程），才算原进程已停。记录里没有创建时间（旧记录、别种标记、损坏标记）、进程在跑但创建时间读不到、查询被拒绝或失败，一律按原判定（在跑即在，拒绝方向）。POSIX 读取者遇到 `win-ms:` 标记同样当作“无标记”，不会误判已停。
-- **其他同类判定**：`nightly bind` 的派发进程号可附 `runnerStart`（`--runner-start`；绑定自己的进程号时自动读取），`execution_stopped` 与 `bind-end` 的 Windows 回退据此判进程号复用；没有则按原判定。`nightly._pid_alive`（Linux，核命令行含运行器名）、`clear_foreign_hold`（凭点名的停写证明，不查进程）、持有标记接管（内核锁已证同机无持有者）不依赖进程号，不改。
+- **判定**（`_windows_process_state(..., token)`，`_process_alive`，`process_exists(pid, token)`）：仅当操作系统证明该进程号现在无进程、进程已退出，或**读得到**的创建时间与记录相差超过 2 毫秒（另一个进程），才算原进程已停。记录里没有可用的创建时间（旧记录、别种标记、损坏标记）、进程在跑但创建时间读不到、查询被拒绝或失败，一律按原判定（在跑即在，拒绝方向）。POSIX 读取者遇到 `win-ms:` 标记同样当作“无标记”，不会误判已停。
+- **损坏标记的严格解析**（r10 独验退回项2）：`win-ms:` 之后只认 12–15 位 ASCII 数字、且落在 2000-01-01 至 9999-12-31（毫秒 `946684800000`–`253402300799999`）之内才算创建时间；全角/阿拉伯等其他文字的数字、正负号、空白、下划线、十六进制、超长整数、范围外的值都按“无标记”处理（在跑即在，拒绝方向），不会再被 `int()` 读成合法值而判成已停。
+- **其他同类判定**：`nightly bind` 的派发进程号可附 `runnerStart`（`--runner-start`；绑定自己的进程号时自动读取），`execution_stopped` 与 `bind-end` 的 Windows 回退据此判进程号复用；没有则按原判定。**`runnerStart` 的可信度同 `runnerPid`（r10 独验退回项1）**：二者都由绑定者给出，不对照真实进程核验；给一个与在跑派发进程不符的 `runnerStart`（或给一个已死的 `runnerPid`），都会被读成“该号已被别的进程占用/已停”。它不是新的放宽来源，只是同强度的又一个登记项——登记权限（谁能执行 `nightly bind`）沿原有控制；格式损坏的 `runnerStart` 按上条处理，不会判已停。`nightly._pid_alive`（Linux，核命令行含运行器名）、`clear_foreign_hold`（凭点名的停写证明，不查进程）、持有标记接管（内核锁已证同机无持有者）不依赖进程号，不改。
 - 项目端换版后可删掉对 `_start_token` / `_process_alive` 的包装（`_pin_writer_identity`）。测试 `test_r10_pid_start_time.py`。
 
 ### r7 独验退回三项的修复（并入 r8）

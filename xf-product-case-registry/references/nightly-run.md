@@ -43,7 +43,7 @@
 
 ## 执行绑定
 
-- `nightly bind` 写入会话、回执路径、进程号和开始时间；r10 起可加 `--runner-start`（Windows 为 `win-ms:<创建时间毫秒>`，Linux 为 /proc 起始计数）登记派发进程的创建时间，进程号被别的进程复用时据此判原进程已停（不给则按原判定，拒绝方向；绑定自己的进程号时自动读取）；同一会话同一回执重复登记返回 `ALREADY_BOUND`。
+- `nightly bind` 写入会话、回执路径、进程号和开始时间；r10 起可加 `--runner-start`（Windows 为 `win-ms:<创建时间毫秒>`，Linux 为 /proc 起始计数）登记派发进程的创建时间，进程号被别的进程复用时据此判原进程已停（不给则按原判定，拒绝方向；绑定自己的进程号时自动读取；它与 `--runner-pid` 一样由绑定者给出、不对照真实进程核验，可信度相同；格式须为 `win-ms:` 加 12–15 位 ASCII 数字，损坏的值按“没有”处理）；同一会话同一回执重复登记返回 `ALREADY_BOUND`。
 - `nightly bind-end --date <日期> --receipt <回执路径> --state ENDED|ENDED_ERROR|LOST [--detail …]` 记终态。`LOST` 用于进程已不在而回执没有写完的情况，须先人工对账。
 - `nightly executions` 列出所有未记终态的执行。存在这样的执行且无法证明已结束时，不派发新回合。
 
