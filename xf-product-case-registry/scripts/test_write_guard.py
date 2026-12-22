@@ -22,10 +22,10 @@ import scripts.workspace_state as ws
 import scripts.write_guard as wg
 
 from scripts.test_nightly import T, _night
-from scripts.testlib_manual import Tty, grant
+from scripts.testlib_manual import Tty, grant, maintenance_grant
 
 SCRIPTS = Path(__file__).resolve().parent
-CLI = SCRIPTS / "registry_cli.py"
+CLI = SCRIPTS / "testlib_host_launcher.py"      # r9: the real entry run as a trusted host would (reference record verifier installed)
 A, B, C = (wg.target_key("synthetic", name) for name in ("target-A", "target-B", "target-C"))
 CTX = mp.get_context("spawn")
 
@@ -187,7 +187,7 @@ def test_crash_after_the_effect_blocks_next_day_until_a_read_only_reconcile_of_t
 
 def _hold_in_other_process(runtime: Path, *targets: str) -> subprocess.Popen:
     code = (
-        "import sys;from pathlib import Path;import scripts.write_guard as wg;"
+        "import sys;from pathlib import Path;import scripts.write_guard as wg;import scripts.testlib_manual as tm;tm.ambient_maintenance();"
         "r=Path(sys.argv[1]);t=sys.argv[2:];"
         "g=wg.guarded(r,t,action='x'+t[0]);g.__enter__();print('held');sys.stdout.flush();sys.stdin.readline();g.__exit__(None,None,None)")
     process = subprocess.Popen([sys.executable, "-B", "-c", code, str(runtime), *targets], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=SCRIPTS.parent)
@@ -252,6 +252,10 @@ def test_a_hold_of_the_other_side_blocks_until_it_is_released_or_proven_stopped(
         with pytest.raises(wg.GuardRefused, match="ORIGINAL_WRITER_NOT_PROVEN_STOPPED"):
             wg.clear_foreign_hold(runtime, A, bad)
     code, out, err = cli("write-guard", "release-hold", "--business-root", str(tmp_path), "--target", A, "--original-writer", label, "--parent-stopped", "--children-stopped")
+    assert code == 5 and "WRITER_IDENTITY_UNKNOWN" in err and hold.exists()      # r8: a self-reported stop proof is evidence, not a credential
+    permit = maintenance_grant(runtime, actions=("guard.release-hold",), targets=(A,))
+    code, out, err = cli("write-guard", "release-hold", "--business-root", str(tmp_path), "--target", A, "--original-writer", label, "--parent-stopped", "--children-stopped",
+                         "--maintenance-authorization", permit)
     assert code == 0, err
     with wg.guarded(runtime, [A], action="after-proven-stop") as guard:
         guard.began = True
@@ -297,7 +301,7 @@ def test_production_view_refuses_the_regular_lane_without_native_host_proof_but_
     (tmp_path / "second").mkdir()
     other_root, other_config = synthetic_workspace(tmp_path / "second")
     day = nightly.now_shanghai().date().isoformat()
-    wg.install_host_authority(type("Host", (), {"verify": lambda self, identity, targets: None})())
+    wg.install_host_authority(__import__("scripts.testlib_manual", fromlist=["x"]).inert_host())
     nightly.begin(other_root / "运行记录", trigger="scheduled")
     wg.install_host_authority(None)
     code, _, err = cli("nightly", "bind", "--session-id", "s", "--receipt", "r.json", "--runner-pid", "9", config=other_config)
@@ -331,9 +335,18 @@ def test_manual_lane_generations_old_and_anonymous_writers_through_the_real_cli(
     # a second binding while the first is still running (its runner pid is this live process) cannot take over
     code, _, err = cli("nightly", "bind", "--manual-run", "m1", "--date", day, "--session-id", "s-two", "--receipt", "r-two.json", "--runner-pid", "9", config=config)
     assert code != 0
-    assert cli("nightly", "bind-end", "--date", lane, "--receipt", "r-one.json", "--state", "ENDED", config=config)[0] in (0, 5)
-    code, _, err = cli("nightly", "bind-end", "--date", lane, "--receipt", "r-one.json", "--state", "LOST", config=config)
+    code, _, err = cli("nightly", "bind-end", "--date", lane, "--receipt", "r-one.json", "--state", "LOST", config=config)       # r5: ending an execution anonymously is refused
+    assert code == 5 and "WRITER_IDENTITY_UNKNOWN" in err
+    code, _, err = cli("nightly", "bind-end", "--date", lane, "--receipt", "r-one.json", "--state", "LOST", "--run-key", first + "x", config=config)   # another key is no identity
+    assert code == 5 and "WRITER_IDENTITY_UNKNOWN" in err
+    assert not nightly._load(nightly._run_dir(runtime, lane) / "run.json", {})["executions"][0].get("endedAt")
+    assert cli("nightly", "bind-end", "--date", lane, "--receipt", "r-one.json", "--state", "ENDED", "--run-key", first, config=config)[0] in (0, 5)
+    code, _, err = cli("nightly", "bind-end", "--date", lane, "--receipt", "r-one.json", "--state", "LOST", "--run-key", first, config=config)
     assert code == 0, err
+    code, _, err = cli("nightly", "bind", "--manual-run", "m1", "--date", day, "--session-id", "s-two", "--receipt", "r-two.json", "--runner-pid", "9", config=config)
+    assert code == 5 and "MANUAL_AUTHORIZATION_ENDED" in err                    # r8: the bind-end closed this round: its authorisation does not carry on
+    again = grant(runtime, lane)["id"]                                          # the next round is a new authorisation, signed after the end
+    assert cli("nightly", "begin", "--manual-run", "m1", "--date", day, "--authorization", again, config=config)[0] == 0
     code, out, err = cli("nightly", "bind", "--manual-run", "m1", "--date", day, "--session-id", "s-two", "--receipt", "r-two.json", "--runner-pid", "9", config=config)
     assert code == 0, err
     second = nightly.execution_key(json.loads(out)["execution"])
@@ -510,8 +523,11 @@ def _month_rows_run(tmp: str, cloud: SharedCloud, *, day: str = "2026-11-17", ex
     import scripts.feishu_period as period
 
     transport = sync.LarkCliTransport("/x/lark-cli", "p", "user", runner=cloud)
-    return period.run(contract=_contract(), base=PERIOD_BASE, transport=transport, business_root=Path(tmp), today=date.fromisoformat(day),
-                      now=PT(f"{day}T02:00:00"), clock=Clock(f"{day}T02:00:00"), execute=execute)
+    from scripts.testlib_manual import bound_manual_writer
+
+    with wg.session(wg.current_identity() or bound_manual_writer(Path(tmp) / "运行记录", day)):                          # r5: the cloud writer names its execution (idempotent bind: one generation for every process)
+        return period.run(contract=_contract(), base=PERIOD_BASE, transport=transport, business_root=Path(tmp), today=date.fromisoformat(day),
+                          now=PT(f"{day}T02:00:00"), clock=Clock(f"{day}T02:00:00"), execute=execute)
 
 
 def _period_holder(tmp: str, stages, advance) -> None:
@@ -553,6 +569,9 @@ def _period_contender(tmp: str, commands, answers) -> None:
 
 @pytest.mark.real_host_authority
 def test_cloud_writes_keep_their_rows_from_intent_to_ledger_result_in_every_process(tmp_path):
+    from scripts.testlib_manual import bound_manual_writer
+
+    bound_manual_writer(tmp_path / "运行记录", "2026-11-17")                          # the one execution every process below writes as (r5: no anonymous cloud write)
     stages, commands, answers, advance = CTX.Queue(), CTX.Queue(), CTX.Queue(), CTX.Event()
     holder = CTX.Process(target=_period_holder, args=(str(tmp_path), stages, advance))
     peer = CTX.Process(target=_period_contender, args=(str(tmp_path), commands, answers))
@@ -601,6 +620,9 @@ def _period_crasher(tmp: str) -> None:
 
 @pytest.mark.real_host_authority
 def test_a_cloud_writer_that_dies_after_the_effect_leaves_no_stale_lock_and_its_key_stays_blocked_by_the_ledger(tmp_path):
+    from scripts.testlib_manual import bound_manual_writer
+
+    bound_manual_writer(tmp_path / "运行记录", "2026-11-17")
     crasher = CTX.Process(target=_period_crasher, args=(str(tmp_path),))
     crasher.start()
     crasher.join(60)
@@ -641,7 +663,7 @@ def test_a_stale_writer_identity_is_refused_before_any_cloud_write(tmp_path):
 def test_a_regular_lane_execution_needs_the_host_even_when_its_generation_is_current(tmp_path):
     runtime = tmp_path / "运行记录"
     day = "2026-11-19"
-    wg.install_host_authority(type("Host", (), {"verify": lambda self, identity, targets: None})())
+    wg.install_host_authority(__import__("scripts.testlib_manual", fromlist=["x"]).inert_host())
     nightly.begin(runtime, trigger="scheduled", now=T(day + "T02:00:00"))
     bound = nightly.bind(runtime, day, session_id="s-one", receipt="r.json", runner_pid=4_000_000)
     key = nightly.execution_key(bound["execution"])
@@ -655,3 +677,31 @@ def test_a_regular_lane_execution_needs_the_host_even_when_its_generation_is_cur
         nightly.bind(runtime, day, session_id="s-two", receipt="r2.json", runner_pid=4_000_001)
     nightly.status(runtime, day)                                                     # read-only commands are never refused
     wg.install_host_authority(None)
+
+
+def test_history_statistics_refresh_through_the_real_cli_needs_the_independent_manual_authorisation(tmp_path):
+    root, config = synthetic_workspace(tmp_path)
+    runtime, day = root / "运行记录", "2026-11-19"
+    _finished_regular_night(runtime, day)
+    before = (nightly._run_dir(runtime, day) / "run.json").read_bytes()
+    code, _, err = cli("nightly", "finish", "--date", day, "--refresh-stats", config=config)                    # r5: the bare CLI of the joint test
+    assert code == 5 and "NO_MANUAL_AUTHORIZATION" in err
+    other_action = grant(runtime, day, actions=("nightly.bind-end",))["id"]
+    code, _, err = cli("nightly", "finish", "--date", day, "--refresh-stats", "--authorization", other_action, config=config)
+    assert code == 5 and "MANUAL_AUTHORIZATION_SCOPE" in err
+    assert (nightly._run_dir(runtime, day) / "run.json").read_bytes() == before                                    # zero effect
+    permit = grant(runtime, day, actions=("nightly.finish",))["id"]
+    code, out, err = cli("nightly", "finish", "--date", day, "--refresh-stats", "--authorization", permit, config=config)
+    assert code == 0, err
+    assert json.loads(out)["status"] == "STATS_REFRESHED"
+    code, out, err = cli("nightly", "finish", "--date", day, config=config)                                       # r8: even a finish that has nothing left to write is a write point
+    assert code == 5 and "WRITER_IDENTITY_UNKNOWN" in err                                                         # of the lane: no execution, no maintenance authorisation, no entry
+    maint = maintenance_grant(runtime, actions=("nightly.finish",), targets=("nightly-lane:*",))
+    code, out, err = cli("nightly", "finish", "--date", day, "--maintenance-authorization", maint, config=config)
+    assert code == 0, err
+
+
+# r8: a spawned child process has no conftest fixture: it runs the real manual verifier with the ambient maintenance lane, like its parent test
+from scripts.testlib_manual import ambient_maintenance  # noqa: E402
+
+ambient_maintenance()

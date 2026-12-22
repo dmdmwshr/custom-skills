@@ -31,7 +31,7 @@ TEXTS = {
 
 
 def _settle_child(runtime, db, day, key, effect, evidence, exit_code):
-    wg.install_host_authority(type("Host", (), {"verify": lambda self, identity, targets: None})())
+    wg.install_host_authority(__import__("scripts.testlib_manual", fromlist=["x"]).inert_host())
     project = FileProject(db)
     wg.install_project_ledger(project)
     runtime, effect, binding = Path(runtime), Path(effect), _binding(day, key, "P-A")
@@ -52,7 +52,7 @@ def _settle_child(runtime, db, day, key, effect, evidence, exit_code):
 
 
 def _locate_child(runtime, db, day, key, out):
-    wg.install_host_authority(type("Host", (), {"verify": lambda self, identity, targets: None})())
+    wg.install_host_authority(__import__("scripts.testlib_manual", fromlist=["x"]).inert_host())
     wg.install_project_ledger(FileProject(db))
     binding = _binding(day, key, "P-A")                                                  # the project's persisted seven-field binding (rebuilt, not cached)
     ident = wg.WriterIdentity(lane=out[2], run_key=out[1])
@@ -164,7 +164,7 @@ def test_a_reconcile_hands_the_project_the_whole_evidence_and_accepts_only_that_
 
 
 def _armed_child(runtime, db, day, key, effect):
-    wg.install_host_authority(type("Host", (), {"verify": lambda self, identity, targets: None})())
+    wg.install_host_authority(__import__("scripts.testlib_manual", fromlist=["x"]).inert_host())
     project = FileProject(db)
     wg.install_project_ledger(project)
     runtime, effect, binding = Path(runtime), Path(effect), _binding(day, key, "P-A")
@@ -246,7 +246,7 @@ def test_an_old_record_shorter_than_the_former_cut_is_trusted_as_before(tmp_path
 
 def _exit85_child(runtime, db, day, key, effect, evidence):
     """The project committed its row (whole evidence) and the process died before the shared side settled: ARMED + terminal project row."""
-    wg.install_host_authority(type("Host", (), {"verify": lambda self, identity, targets: None})())
+    wg.install_host_authority(__import__("scripts.testlib_manual", fromlist=["x"]).inert_host())
     project = FileProject(db)
     wg.install_project_ledger(project)
     runtime, effect, binding = Path(runtime), Path(effect), _binding(day, key, "P-A")
@@ -343,7 +343,7 @@ def _assert_still_pending(runtime, project, effect, binding):
 
 
 def _settle_padded_child(runtime, db, day, key, effect, stored):
-    wg.install_host_authority(type("Host", (), {"verify": lambda self, identity, targets: None})())
+    wg.install_host_authority(__import__("scripts.testlib_manual", fromlist=["x"]).inert_host())
     project = FileProject(db)
     wg.install_project_ledger(project)
     runtime, effect, binding = Path(runtime), Path(effect), _binding(day, key, "P-A")
@@ -464,7 +464,7 @@ CHILD = "case:child-A"
 
 def _nested_child(runtime, db, day, key, effect, evidence):
     """The project committed its row; the shared side did not settle (exit 85). The action had a nested child guard and wrote two files."""
-    wg.install_host_authority(type("Host", (), {"verify": lambda self, identity, targets: None})())
+    wg.install_host_authority(__import__("scripts.testlib_manual", fromlist=["x"]).inert_host())
     project = FileProject(db)
     wg.install_project_ledger(project)
     runtime, effect, binding = Path(runtime), Path(effect), _binding(day, key, "P-A")

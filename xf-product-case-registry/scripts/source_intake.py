@@ -490,7 +490,11 @@ def _payload_of(arguments: dict[str, Any]) -> list[dict[str, Any]]:
         if isinstance(payload, (str, Path)):
             try:
                 payload = json.loads(Path(payload).read_text(encoding="utf-8"))
-            except Exception:  # noqa: BLE001 - the function reports its own unreadable payload
+            except OSError as error:       # r8: a payload file that exists and cannot be *read* names a case we cannot tell: unknown scope, nothing starts
+                if Path(payload).exists():
+                    raise write_guard.GuardRefused("TARGET_DRIFT", f"读不出调用携带的 {payload_key} 载荷文件（{error.__class__.__name__}）：无法确认本次写入的案号，按未知拒绝，未写入") from error
+                payload = None
+            except Exception:  # noqa: BLE001 - a missing file or content that is not a valid payload: deterministic, the function reports its own error before any write
                 payload = None
         if isinstance(payload, dict):
             found.append(payload)
@@ -504,7 +508,7 @@ def _payload_rwid(payload: dict[str, Any]) -> str | None:
         return None
 
 
-def _resolved_projects(arguments: dict[str, Any]) -> list[str]:
+def _resolved_projects(arguments: dict[str, Any], locked: bool = False) -> list[str]:
     """The verified formal case number(s) of the source record a call names (batch + RWID), read from the batch state; the explicit
     ``project_no`` argument and a ``detail`` payload's number are added. A call that omits ``project_no`` therefore locks the very same
     case as one that passes it, and so does a write that is not an attach at all (download baseline, detail, follow-up)."""
@@ -530,19 +534,22 @@ def _resolved_projects(arguments: dict[str, Any]) -> list[str]:
                 numbers += [record.get("projectNo"), (record.get("detail") or {}).get("projectNo"), (record.get("collectionDetail") or {}).get("projectNo")]
                 if record.get("aliasOf"):
                     todo.append(str(record["aliasOf"]))
-        except Exception:  # noqa: BLE001 - no readable state: the function reports its own error; the explicit number still counts
-            pass
+        except Exception as error:  # noqa: BLE001 - a state that does not exist yet: the function reports its own error; the explicit number still counts
+            if _capture_path(_layout(arguments["workspace"]), str(batch_id)).exists():
+                # r7 (under the lock) and r8 (also at the first resolution): a batch state that exists but cannot be read is unknown - the write
+                # must neither start without locks nor go on with the case locks it held from before (it could write to a case it did not lock)
+                raise write_guard.GuardRefused("TARGET_DRIFT", f"读不出批次 {batch_id} 的采集状态（{error.__class__.__name__}）：无法确认本次写入的案号，按未知拒绝，未写入") from error
     return _project_targets(*numbers)
 
 
-def _batch_targets(arguments: dict[str, Any]) -> list[str]:
+def _batch_targets(arguments: dict[str, Any], locked: bool = False) -> list[str]:
     """The stable targets of one intake call: its batch(es), the source case (RWID) and the formal case number(s) it resolves to."""
     targets = [write_guard.target_key("source-batch", str(arguments[key])) for key in ("batch_id", "source_batch_id") if arguments.get(key)]
     named = [arguments.get("rwid"), *(arguments.get("rwids") or []), *(_payload_rwid(p) for p in _payload_of(arguments))]
     for rwid in dict.fromkeys(named):                                              # an extension names several source cases (an admission its own, from the URL): each one is its own target
         if rwid:
             targets.append(write_guard.target_key("source-case", str(rwid).strip()))
-    targets += _resolved_projects(arguments)
+    targets += _resolved_projects(arguments, locked)
     return targets or [write_guard.target_key("source-batch", "(new)")]
 
 
@@ -4750,6 +4757,53 @@ def resolve_refreshed_package_conflicts(workspace: Any, batch_id: str, rwid: str
     return {"status": "RESOLVED", "batchId": batch_id, "rwid": record_key, "resolved": len(pending)}
 
 
+def _preflight_intake(name: str, **arguments: Any) -> None:
+    """The writer check of a guarded intake call, made at the start of a long operation: no lock, no write."""
+    try:
+        runtime = Path(_layout(arguments["workspace"]).root) / "运行记录"
+        targets = _batch_targets(arguments)
+    except write_guard.GuardRefused:
+        raise
+    except OSError as error:       # r8: an I/O failure while naming the targets is an unknown scope, not "nothing to check"
+        raise write_guard.GuardRefused("TARGET_DRIFT", f"无法解析本次调用要写的目标（{error.__class__.__name__}）：范围未知，未写入") from error
+    except Exception:  # noqa: BLE001 - not guardable here: the function reports its own bad arguments
+        return
+    if runtime.parent.is_dir() and targets:
+        write_guard.preflight(runtime, targets, action=f"source.{name}:{os.urandom(6).hex()}")
+
+
+@_guarded_intake("await-download-record")
+def _persist_download_delivery(
+    workspace: Any,
+    batch_id: str,
+    rwid: str,
+    project_no: str,
+    result: dict[str, Any],
+    download_baseline: dict[str, Any] | list[dict[str, Any]] | str | Path | None = None,
+) -> None:
+    """The only write of ``await_download`` besides the guarded attach: the observed delivery in the batch state, under the same-batch, same-RWID
+    and same-case locks, on the batch state re-read under the lock (the wait may have been long).
+
+    r7: everything decided after the lock is decided on the **re-read** record, never on what the caller resolved before the wait. The wait
+    may have been long enough for the same batch/RWID to be rebound to another case number or merged into another record; the case
+    this write targets, the baseline it belongs to and the waterline it may move are those of the record as it is *now*. A record that is
+    no longer the one the caller waited for (case number changed, merged, baseline no longer bound to it) writes nothing and refuses with
+    ``TARGET_DRIFT``: the caller starts again from the pre-check with the new record."""
+    layout = _layout(workspace)
+    capture_path, state = _load_capture(layout, batch_id)
+    record = (state.get("records") or {}).get(rwid)
+    if record is None:
+        raise SourceIntakeError("等待下载的 RWID 已不在批次清单中")
+    if record.get("aliasOf"):
+        raise write_guard.GuardRefused("TARGET_DRIFT", f"等待期间 RWID {rwid} 已合并到 {record['aliasOf']}：本次观察不写入，重新预检后再办")
+    current = _require_project_no(str((record.get("projectNo") or (record.get("detail") or {}).get("projectNo")) or "").strip().upper())
+    if current != project_no:
+        raise write_guard.GuardRefused("TARGET_DRIFT", f"等待期间 RWID {rwid} 已改绑到案号 {current}（等待时是 {project_no}）：本次观察不写入，按新案号重新预检后再办")
+    if download_baseline is not None:
+        _validate_bound_download_baseline(layout, batch_id, rwid, current, download_baseline)
+    _record_download_delivery(layout, capture_path, state, rwid, current, result)
+
+
 def await_download(
     workspace: Any,
     batch_id: str,
@@ -4791,6 +4845,7 @@ def await_download(
     selected_download_dir = _validate_configured_download_path(download_dir, allowed_download_dir)
     if not selected_download_dir.is_dir():
         raise SourceIntakeError("等待下载必须传入已配置的浏览器下载目录")
+    _preflight_intake("await-download", workspace=workspace, batch_id=batch_id, rwid=record_key, project_no=project_no)      # refuse before waiting / writing anything
     result = wait_for_download_candidate(
         selected_download_dir,
         download_baseline=baseline,
@@ -4808,14 +4863,7 @@ def await_download(
         "projectNo": project_no,
         **result,
     }
-    _record_download_delivery(
-        layout,
-        capture_path,
-        state,
-        record_key,
-        project_no,
-        result,
-    )
+    _persist_download_delivery(workspace, batch_id, record_key, project_no, result, baseline)
     if result["status"] != "READY" or not attach:
         return envelope
     capture = attach_package(

@@ -28,7 +28,9 @@ Standard library only.
 from __future__ import annotations
 
 import difflib
+import functools
 import json
+import os
 import re
 import unicodedata
 from pathlib import Path
@@ -38,11 +40,13 @@ if __package__:
     from . import feishu_plans as plans
     from . import feishu_source_sync as sync
     from . import field_policy
+    from . import write_guard
     from .feishu_mirror import _atomic, _load
 else:
     import feishu_plans as plans
     import feishu_source_sync as sync
     import field_policy
+    import write_guard
     from feishu_mirror import _atomic, _load
 
 REGISTER_DIR = "主动登记"
@@ -95,6 +99,24 @@ def _read_list(path: Path, sha: str, schema: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------------------------
 
 
+def _guarded_plan(kind: str):
+    """r8: a plan writer changes the batch folder and the shared pending list under ``运行记录/主动登记``: held as one guarded write (a bound execution or a
+    maintenance authorisation); a ``business_root`` that is not a folder is left to the function's own error."""
+    def decorate(function):
+        @functools.wraps(function)
+        def wrapper(*args: Any, **kwargs: Any):
+            root = kwargs.get("business_root")
+            if not root or not Path(root).is_dir():
+                return function(*args, **kwargs)
+            batch = f"{kind}-{kwargs.get('day')}-{str(kwargs.get('list_sha'))[:12]}"
+            with write_guard.guarded(Path(root) / "运行记录", [write_guard.target_key("register-batch", batch), write_guard.target_key("register-pending", "all")],
+                                     action=f"feishu-register-plan.{kind}:{os.urandom(6).hex()}"):
+                return function(*args, **kwargs)
+        return wrapper
+    return decorate
+
+
+@_guarded_plan("enterprises")
 def plan_enterprises(*, list_path: Path, list_sha: str, contract_path: Path, contract_sha: str, target: dict[str, str], transport: Any,
                      business_root: Path, day: str) -> dict[str, Any]:
     """Match an enterprise list and write the batch (read-only towards Feishu).
@@ -209,19 +231,25 @@ def plan_enterprises(*, list_path: Path, list_sha: str, contract_path: Path, con
 
 def create_enterprises(*, batch_dir: Path, contract_path: Path, contract_sha: str, target: dict[str, str], transport: Any,
                        retry_not_found: bool = False) -> dict[str, Any]:
-    """Same-target guard around ``_create_enterprises``: every enterprise number it may create is held from the fresh read to the state commit."""
+    """Same-target guard around ``_create_enterprises``: every enterprise number it may create is held from the fresh read to the state commit, and
+    the batch's own state file (r8) under a batch-level target - so the state writes of an empty batch are guarded too.
+
+    r8: a resolution that fails on I/O is refused before any write (the scope is unknown); only inputs the function itself would reject (a missing
+    or malformed result file, an unknown contract) are passed on, and it reports them before any write."""
+    batch = Path(batch_dir)
     targets: list[str] = []
     try:
-        match = _load(Path(batch_dir) / "匹配结果.json") or {}
+        match = _load(batch / "匹配结果.json") or {}
         table = sync.load_contract(contract_path, contract_sha, SECTION)["tables"][ENTERPRISE_TABLE]["tableId"]
         for entry in match.get("new") or []:
             targets += sync.guard_targets(target["baseToken"], table, stable=str(entry["企业编号"]))
+    except OSError as error:
+        raise write_guard.GuardRefused("TARGET_DRIFT", f"无法解析企业登记批次要写的目标（{error.__class__.__name__}）：范围未知，未写入，重试即可") from error
     except Exception:  # noqa: BLE001 - bad inputs are reported by the function itself, before any write
-        targets = []
-    if not targets:
         return _create_enterprises(batch_dir=batch_dir, contract_path=contract_path, contract_sha=contract_sha, target=target, transport=transport,
                                    retry_not_found=retry_not_found)
-    with sync.guarded_cloud_write(Path(batch_dir), targets, action=f"feishu-register:{Path(batch_dir).name}"):
+    runtime = write_guard.runtime_of(batch)
+    with write_guard.guarded(runtime, [write_guard.target_key("register-batch", batch.name), *targets], action=f"feishu-register:{batch.name}", journal=False):
         return _create_enterprises(batch_dir=batch_dir, contract_path=contract_path, contract_sha=contract_sha, target=target, transport=transport,
                                    retry_not_found=retry_not_found)
 
@@ -307,6 +335,7 @@ def _create_enterprises(*, batch_dir: Path, contract_path: Path, contract_sha: s
 # ---------------------------------------------------------------------------------------------
 
 
+@_guarded_plan("online-sales")
 def plan_online_sales(*, list_path: Path, list_sha: str, contract_path: Path, contract_sha: str, target: dict[str, str], transport: Any,
                       business_root: Path, day: str) -> dict[str, Any]:
     """Match an online-sale list to existing cases; unmatched entries stay in the local pending file.
@@ -410,6 +439,7 @@ def _cell_text(cell: Any) -> str:
     return sync._text(cell[0]) if isinstance(cell, list) and cell else sync._text(cell)
 
 
+@_guarded_plan("label-list")
 def plan_label_list(*, list_path: Path, list_sha: str, contract_path: Path, contract_sha: str, target: dict[str, str], transport: Any,
                     business_root: Path, day: str) -> dict[str, Any]:
     """Match a label list to existing cases and build the label-evidence plan; nothing is written to Feishu here.

@@ -131,6 +131,7 @@ class LedgerAppendError(Exception):
     """The ledger file could not be written even after retries. Raised before a request is sent (intent) or after the answer was spooled."""
 
 
+LEDGER_EVENT_KINDS = frozenset({"intent", "bound", "final", "reconciled", "human_release"})      # r8: what ``Ledger.state`` understands
 CLEAR_FINALS = {"OK", "UNCHANGED", "NOT_ATTEMPTED"}
 # APPLIED: positive evidence that the request took effect. NOT_APPLIED_PROVEN: the strict technical recovery below (the run ended, the
 # service's own revision history shows no write after the intent, and a quiet window has passed). A bare old-value readback proves nothing.
@@ -689,7 +690,7 @@ class LarkCliTransport:
         if not record_ids or len(set(record_ids)) != len(record_ids) or any(not str(r).startswith("rec") for r in record_ids):
             raise RuntimeSyncError("删除请求的 record_id 为空、重复或格式不对，拒绝")
         for record_id in record_ids:
-            _authorise_cloud_write(base, table, record_id=record_id, what="飞书删除记录")
+            _authorise_cloud_write(base, table, record_id=record_id, delete=True, what="飞书删除记录")
         args = ["+record-delete", "--base-token", base, "--table-id", table]
         for record_id in record_ids:
             args += ["--record-id", record_id]
@@ -819,15 +820,28 @@ class Ledger:
         return moved
 
     def state(self, key: str) -> dict[str, Any]:
-        """CLEAR, or BLOCKED with the unresolved intent and why."""
+        """CLEAR, or BLOCKED with the unresolved intent and why.
+
+        r8: only evidence this reader **understands** can clear a target. An event that is not an object, has no or an unknown event kind, or names an
+        intent no intent event of this target opened (``UNKNOWN_EVENT`` / ``UNMATCHED_EVENT``) leaves the target BLOCKED for a human to read - it is never
+        skipped as if it were not there. ``bound`` is the one informational kind (it records the row id of a create) and never changes the state."""
         events = self.events(key)
         last_intent = None
+        opened: set[str] = set()
+        unknown: dict[str, Any] | None = None
         status: dict[str, Any] = {"state": "CLEAR"}
         for event in events:
-            kind = event["event"]
+            kind = event.get("event") if isinstance(event, dict) else None
+            if kind not in LEDGER_EVENT_KINDS:
+                unknown = {"state": "BLOCKED", "reason": "UNKNOWN_EVENT", "intentId": None, "detail": f"账本里有无法识别的事件（{str(kind)[:40]}）：保留待核，不当作已清空"}
+                continue
             if kind == "intent":
                 last_intent = event
+                opened.add(str(event.get("intentId")))
                 status = {"state": "BLOCKED", "reason": "PENDING", "intentId": event["intentId"], "detail": "意图已落账但无终态(进程中断或结果未记录)"}
+            elif kind in ("final", "reconciled", "human_release") and str(event.get("intentId")) not in opened:
+                unknown = {"state": "BLOCKED", "reason": "UNMATCHED_EVENT", "intentId": event.get("intentId"),
+                           "detail": f"账本里有 {kind} 事件，没有对应的意图事件：保留待核，不当作已清空"}
             elif last_intent is not None and event.get("intentId") == last_intent["intentId"]:
                 if kind == "final":
                     status = {"state": "CLEAR"} if event["status"] in CLEAR_FINALS else {
@@ -837,6 +851,9 @@ class Ledger:
                         "state": "BLOCKED", "reason": event["outcome"], "intentId": event["intentId"], "detail": event.get("detail", "")}
                 elif kind == "human_release":
                     status = {"state": "CLEAR", "releasedByHuman": True}
+        if unknown is not None:
+            status = {**unknown, "lastIntent": last_intent, "after": status}
+            return status
         status["lastIntent"] = last_intent
         return status
 
@@ -885,13 +902,16 @@ class Ledger:
         raise LedgerAppendError(f"账本追加失败(已重试 {len(LEDGER_APPEND_RETRY_DELAYS)} 次)：{last.__class__.__name__}：{last}")
 
     @contextlib.contextmanager
-    def locks(self, keys: list[str], run_id: str):
+    def locks(self, keys: list[str], run_id: str, *, kind: str):
         """Exclusive per-target locks held for the whole run (intent, request, read-back, final); a leftover lock is never auto-broken.
+
+        ``kind`` (r5, required) is the authorised action of the run: ``SYNC_ACTION`` (create / update) or ``RETIRE_ACTION`` (delete). The two are
+        different grants; the old single name ``feishu-run`` is retired and refused.
 
         The same targets are also held under the kernel-level same-target guard (``write_guard``): it releases with the process, checks the
         writer's generation and is what the transport's write methods verify. The ledger stays the only journal of cloud effects."""
         with write_guard.guarded(write_guard.runtime_of(self.root), [write_guard.target_key("feishu-ledger", k) for k in sorted(set(keys))],
-                                 action=f"feishu-run:{run_id}", journal=False):
+                                 action=f"{_run_action(kind)}:{run_id}", journal=False):
             with self._file_locks(keys, run_id):
                 yield
 
@@ -918,6 +938,19 @@ class Ledger:
             for path in held:
                 with contextlib.suppress(OSError):
                     path.unlink()
+
+
+SYNC_ACTION = "feishu-sync-run"       # create / update of cloud rows (source sync execute / reconcile, create execute / reconcile)
+RETIRE_ACTION = "feishu-scope-retire-run"   # deletion of cloud rows (scope retire); never covered by the sync grant, and the other way round
+RETIRED_ACTIONS = write_guard.RETIRED_ACTIONS
+
+
+def _run_action(kind: str) -> str:
+    if kind in RETIRED_ACTIONS:
+        raise write_guard.GuardRefused("ACTION_RENAMED", f"授权动作名 {kind} 已停用，拆为 {RETIRED_ACTIONS[kind]}：同步与删除是不同授权，旧名不再被接受，请换用新名并重新签发授权")
+    if kind not in (SYNC_ACTION, RETIRE_ACTION):
+        raise write_guard.GuardRefused("ACTION_UNKNOWN", f"未知的飞书运行动作 {kind!r}：只有 {SYNC_ACTION}（同步）与 {RETIRE_ACTION}（范围剔除/删除）")
+    return kind
 
 
 def guard_targets(base: str, table: str, *, record_id: str | None = None, stable: str | None = None) -> list[str]:
@@ -976,7 +1009,7 @@ def _payload_key(scope: WriteScope, payload: Any) -> Any:
     return None
 
 
-def _authorise_cloud_write(base: str, table: str, *, record_id: str | None = None, create: bool = False, what: str, payload: Any = None) -> None:
+def _authorise_cloud_write(base: str, table: str, *, record_id: str | None = None, create: bool = False, delete: bool = False, what: str, payload: Any = None) -> None:
     scope = _WRITE_SCOPE.get()
     root = write_guard.runtime_of(scope.directory) if scope is not None else None
     if create:
@@ -991,7 +1024,12 @@ def _authorise_cloud_write(base: str, table: str, *, record_id: str | None = Non
         key = Ledger.target_key(base, table, "create:" + (scope.stable if scope is not None else ""))
     else:
         key = Ledger.target_key(base, table, record_id or "")
-    write_guard.authorise_write(write_guard.target_key("feishu-ledger", key), root=root, what=what)
+    guard = write_guard.authorise_write(write_guard.target_key("feishu-ledger", key), root=root, what=what,
+                                        kinds=(RETIRE_ACTION,) if delete else None)
+    if not delete:
+        family = guard.action.split(":", 1)[0]
+        if family in (RETIRE_ACTION, *RETIRED_ACTIONS):
+            raise write_guard.GuardRefused("ACTION_KIND_MISMATCH", f"{what}在动作 {family} 下发出：创建/更新不属于删除授权，旧名 feishu-run 也不再授权任何写入")
 
 
 def operator() -> dict[str, Any]:
@@ -1182,7 +1220,7 @@ def execute(spec: dict[str, Any], checked: dict[str, Any], transport: Transport,
     log_dir = _fresh_log_dir(spec)
     run_id = uuid.uuid4().hex
     # the stable-key (create) targets too: a create of the same case in another process meets this update at the same target
-    with ledger.locks([*keys.values(), *(_create_key(spec, item) for item in checked["plan"])], run_id):
+    with ledger.locks([*keys.values(), *(_create_key(spec, item) for item in checked["plan"])], run_id, kind=SYNC_ACTION):
         blocks = _all_blocks(ledger, spec, checked, accepted)  # re-check inside the lock: a concurrent run may have just finished
         if blocks:
             raise SyncError("目标在加锁后出现未对账记录，已拒绝：" + json.dumps(blocks, ensure_ascii=False))
@@ -1371,7 +1409,7 @@ def reconcile(spec: dict[str, Any], checked: dict[str, Any], transport: Transpor
             raise SyncError(f"对账 spec 的稳定键与账本意图不一致，已拒绝：{item['recordId']}")
     report: dict[str, Any] = {"schema": REPORT_SCHEMA, "mode": "reconcile", "runId": run_id, "operator": operator(), "startedAt": now(),
                               "ledgerDir": str(ledger.root), "externalWrites": 0, "targets": []}
-    with ledger.locks(list(keys.values()), run_id):
+    with ledger.locks(list(keys.values()), run_id, kind=SYNC_ACTION):
         for item in checked["plan"]:
             key = keys[(item["tableId"], item["recordId"])]
             status = ledger.state(key)
@@ -1741,7 +1779,7 @@ def execute_creates(spec: dict[str, Any], checked: dict[str, Any], transport: Tr
                               "contractConflicts": checked.get("contractConflicts", [])}
     created: dict[str, str] = {}
     stop = False
-    with ledger.locks(keys, run_id):
+    with ledger.locks(keys, run_id, kind=SYNC_ACTION):
         blocks = _create_blocks(spec, checked, ledger)
         if blocks:
             raise SyncError("目标在加锁后出现未对账记录，已拒绝：" + json.dumps(blocks, ensure_ascii=False))
@@ -1937,7 +1975,7 @@ def reconcile_creates(spec: dict[str, Any], checked: dict[str, Any], transport: 
     report: dict[str, Any] = {"schema": REPORT_SCHEMA_V3, "mode": "reconcile", "runId": run_id, "operator": operator(), "startedAt": now(),
                               "ledgerDir": str(ledger.root), "externalWrites": 0, "targets": []}
     keys = [_create_key(spec, i) for i in checked["plan"]]
-    with ledger.locks(keys, run_id):
+    with ledger.locks(keys, run_id, kind=SYNC_ACTION):
         for item in checked["plan"]:
             key = _create_key(spec, item)
             status = ledger.state(key)

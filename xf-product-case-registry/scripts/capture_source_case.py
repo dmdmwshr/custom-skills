@@ -248,6 +248,14 @@ def save_observation_wait(layout, directory: Path, context: dict, stage: str,
     return receipt
 
 
+def _known_case_targets(arguments: dict) -> list[str]:
+    """r8: the batch, the source case (RWID) and the formal case number a known-case capture / packaging writes to (the same keys the ``source.*`` entries use)."""
+    guard = source.write_guard
+    return [guard.target_key("source-batch", str(arguments["batch_id"])), guard.target_key("source-case", str(arguments["rwid"]).strip()),
+            *source._project_targets(arguments["project"])]
+
+
+@source.write_guard.guarded_call("source.capture-known-case", layout_of=lambda a: a["layout"], targets_of=_known_case_targets)
 def capture_known_case(
     layout, browser, batch_id: str, rwid: str, project: str, *,
     category: str | None = None, year: int | None = None, max_pages: int = 5,
@@ -380,6 +388,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--year", type=int)
     result.add_argument("--max-pages", type=int, default=5)
     result.add_argument("--configure", action="store_true")
+    source.write_guard.add_writer_options(result)
     return result
 
 
@@ -387,10 +396,11 @@ def main() -> None:
     args = parser().parse_args()
     _, layout = ws.resolve_workspace(work_root=args.workspace_root, create_layout=False)
     browser = browser_api.Session(args.browser_cwd, args.session, args.browser)
-    result = capture_known_case(
-        layout, browser, args.batch_id, args.rwid, args.project,
-        category=args.category, year=args.year, max_pages=args.max_pages, configure=args.configure,
-    )
+    with source.write_guard.writer_session(args):
+        result = capture_known_case(
+            layout, browser, args.batch_id, args.rwid, args.project,
+            category=args.category, year=args.year, max_pages=args.max_pages, configure=args.configure,
+        )
     print(json.dumps(result, ensure_ascii=False))
 
 

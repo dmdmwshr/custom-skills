@@ -515,6 +515,7 @@ def build_confirmed_documents(
     }
 
 
+@write_guard.guarded_call("local.confirm-documents", layout_of=lambda a: a["layout"], targets_of=lambda a: [write_guard.target_key("case", str(a["project"]))])
 def write_confirmed_documents(api: Any, layout: Any, project: str, document: dict[str, Any]) -> tuple[Path, str]:
     path = layout.work_case_dir(project) / CONFIRMED_NAME
     payload = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")

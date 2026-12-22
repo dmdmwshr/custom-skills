@@ -7,11 +7,12 @@ import re
 import shutil
 import stat
 import tomllib
+import types
 import unicodedata
 import uuid
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -403,6 +404,17 @@ def _has_active_batches(layout: BusinessLayout) -> bool:
     return False
 
 
+def _configure_guard_layout(arguments: dict[str, Any]) -> Any:
+    """r8: configuring a work root that already holds a business root (its ``运行记录``) is a write of production state (the layout, the waterline and
+    the pointer every later command follows) and needs a bound execution or a maintenance authorisation. A root that does not exist yet has nothing
+    to protect: this raises for it, and the call is left to its own validation."""
+    root = Path(os.path.abspath(os.fspath(arguments["work_root"])))
+    if not (root / GUARD_RUNTIME_DIR).is_dir():
+        raise WorkspaceStateError("新工作根还没有业务状态可保护")
+    return types.SimpleNamespace(root=root)
+
+
+@write_guard.guarded_call("workspace.configure", layout_of=_configure_guard_layout, targets_of=lambda a: [write_guard.target_key("workspace-config", "root")])
 def configure_workspace(
     *,
     work_root: str | os.PathLike[str],
@@ -430,10 +442,12 @@ def configure_workspace(
         download_dir = Path.home() / "Downloads"
     downloads = secure_download_dir(download_dir)
 
-    layout = ensure_workspace_layout(BusinessLayout.from_root(
-        root, identity_root=identity_root, reference_roots=reference_roots
-    ))
-    initialize_legacy_waterline(layout)
+    fresh = not (root / GUARD_RUNTIME_DIR).is_dir()              # r8: a root without business state is bootstrapped without authorisation
+    with write_guard.bootstrapping(root / GUARD_RUNTIME_DIR) if fresh else nullcontext():
+        layout = ensure_workspace_layout(BusinessLayout.from_root(
+            root, identity_root=identity_root, reference_roots=reference_roots
+        ))
+        initialize_legacy_waterline(layout)
     content = (
         "# 仅保存本地业务目录；不得写入账号、密码、Cookie 或令牌。\n"
         "[workspace]\n"
@@ -1677,6 +1691,7 @@ def archive_verified_case(
                 history_target, layout.root, "历史工作区目标", must_exist=False
             )
             write_guard.note_file(history_target, None)
+            write_guard.note_moved(work_source, history_target)         # r8: what this action wrote into the work folder is read back in the history folder
             work_source.replace(history_target)
             moved.append((history_target, work_source, "历史工作区"))
             _assert_safe_tree(history_target, layout.root, "历史工作区目标")

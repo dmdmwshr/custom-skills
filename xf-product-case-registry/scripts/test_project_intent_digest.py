@@ -161,7 +161,7 @@ def test_never_armed_registration_with_a_pending_row_lacking_the_digest_is_not_w
 
 def _journal_child(runtime, db, day, key, effect, journal):
     from pathlib import Path
-    wg.install_host_authority(type("Host", (), {"verify": lambda self, identity, targets: None})())
+    wg.install_host_authority(__import__("scripts.testlib_manual", fromlist=["x"]).inert_host())
     wg.install_project_ledger(FileProject(db))
     project, effect, binding = FileProject(db), Path(effect), _binding(day, key, "P-A")
     ident = wg.WriterIdentity(lane=day, run_key=key)
@@ -204,7 +204,7 @@ def _unconfirmed_child(runtime, db, day, key, effect, name, how):
     """One entry (own process, so a later recovery sees a genuinely stopped original) whose ticket is never confirmed: ``name`` = what the project's row
     looks like when confirm_registered() refuses (``None`` = the project has no row); ``how`` = swallow the refusal (normal exit) or let it propagate."""
     from pathlib import Path
-    wg.install_host_authority(type("Host", (), {"verify": lambda self, identity, targets: None})())
+    wg.install_host_authority(__import__("scripts.testlib_manual", fromlist=["x"]).inert_host())
     project = FileProject(db)
     wg.install_project_ledger(project)
     runtime, effect, binding = Path(runtime), Path(effect), _binding(day, key, "P-A")
@@ -418,7 +418,7 @@ EXTRA = wg.target_key("case", "P-A-extra")
 
 def _scoped_child(runtime, db, day, key, effect):
     from pathlib import Path
-    wg.install_host_authority(type("Host", (), {"verify": lambda self, identity, targets: None})())
+    wg.install_host_authority(__import__("scripts.testlib_manual", fromlist=["x"]).inert_host())
     project = FileProject(db)
     wg.install_project_ledger(project)
     runtime, effect, binding = Path(runtime), Path(effect), _binding(day, key, "P-A")

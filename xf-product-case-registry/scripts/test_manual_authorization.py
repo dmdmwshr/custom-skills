@@ -92,7 +92,7 @@ def test_expired_foreign_altered_and_out_of_scope_authorisations_refuse(tmp_path
     _night(runtime, DAY)
     verify = wg.manual_authority().verify
     good = grant(runtime, LANE, ttl=60)
-    assert verify(root=runtime, lane=LANE, grant_id=good["id"], action="nightly.checkpoint:ab", targets=[wg.lane_target(LANE)]) is None
+    assert verify(root=runtime, lane=LANE, grant_id=good["id"], action="nightly.checkpoint:ab", targets=[wg.lane_target(LANE)]).source == "manual"
 
     class Later(datetime):
         @classmethod
@@ -107,7 +107,7 @@ def test_expired_foreign_altered_and_out_of_scope_authorisations_refuse(tmp_path
     (tmp_path / "second" / "运行记录").mkdir(parents=True)
     assert _code(lambda: verify(root=tmp_path / "second" / "运行记录", lane=LANE, grant_id=good["id"], action="a", targets=[])) == "MANUAL_AUTHORIZATION_INVALID"   # not a record of that root
     narrow = grant(runtime, LANE, actions=("nightly.checkpoint",), targets=(wg.lane_target(LANE),))
-    assert verify(root=runtime, lane=LANE, grant_id=narrow["id"], action="nightly.checkpoint:ab", targets=[wg.lane_target(LANE)]) is None
+    assert verify(root=runtime, lane=LANE, grant_id=narrow["id"], action="nightly.checkpoint:ab", targets=[wg.lane_target(LANE)]).source == "manual"
     assert _code(lambda: verify(root=runtime, lane=LANE, grant_id=narrow["id"], action="nightly.finish:ab", targets=[wg.lane_target(LANE)])) == "MANUAL_AUTHORIZATION_SCOPE"
     assert _code(lambda: verify(root=runtime, lane=LANE, grant_id=narrow["id"], action="nightly.checkpoint:ab", targets=[wg.target_key("case", "X")])) == "MANUAL_AUTHORIZATION_SCOPE"
     path = runtime / wg.GUARD_DIR / wg.MANUAL_DIR / f"{good['id']}.json"                       # altered after signing: the digest no longer matches
@@ -118,57 +118,52 @@ def test_expired_foreign_altered_and_out_of_scope_authorisations_refuse(tmp_path
         assert _code(lambda: verify(root=runtime, lane=LANE, grant_id=bad, action="a", targets=[])) in ("NO_MANUAL_AUTHORIZATION", "MANUAL_AUTHORIZATION_INVALID")
 
 
-def test_only_a_person_at_an_interactive_terminal_can_sign(tmp_path):
+def test_a_terminal_typed_confirmation_signs_nothing_and_a_record_needs_the_hosts_issuance(tmp_path):
     runtime = tmp_path / "运行记录"
     runtime.mkdir()
-    assert _code(lambda: wg.confirm_on_terminal(LANE, stdin=Tty(tty=False), stdout=Tty())) == "MANUAL_NOT_INTERACTIVE"      # a pipe / a scheduler / an agent subprocess
-    assert _code(lambda: wg.confirm_on_terminal(LANE, stdin=Tty(), stdout=Tty(tty=False))) == "MANUAL_NOT_INTERACTIVE"
-    assert _code(lambda: wg.confirm_on_terminal(LANE, stdin=Tty(answer="AUTHORIZE x y\n"), stdout=Tty())) == "MANUAL_CONFIRMATION_FAILED"
-    assert _code(lambda: wg.confirm_on_terminal(LANE, stdin=Tty(answer=""), stdout=Tty())) == "MANUAL_CONFIRMATION_FAILED"
-    forged = lambda: wg.TerminalConfirmation(lane=LANE, code="x", at="now")  # noqa: E731
-    assert _code(forged) == "MANUAL_CONFIRMATION_FORGED"
-    shown = Tty()
-    ok = wg.confirm_on_terminal(LANE, stdin=shown, stdout=shown)
-    for bad in (None, "yes", True, {"lane": LANE}):
-        assert _code(lambda: wg.issue_manual_authorization(runtime, lane=LANE, operator="a", reason="b", confirmation=bad)) == "MANUAL_CONFIRMATION_FAILED"
-    assert _code(lambda: wg.issue_manual_authorization(runtime, lane="2026-12-22@m2", operator="a", reason="b", confirmation=ok)) == "MANUAL_CONFIRMATION_FAILED"   # for another lane
-    assert _code(lambda: wg.issue_manual_authorization(runtime, lane=LANE, operator="", reason="b", confirmation=ok)) == "MANUAL_AUTHORIZATION_INVALID"
-    assert _code(lambda: wg.issue_manual_authorization(runtime, lane=LANE, operator="a", reason="b", confirmation=ok, ttl_seconds=10)) == "MANUAL_AUTHORIZATION_INVALID"
-    assert _code(lambda: wg.issue_manual_authorization(runtime, lane=LANE, operator="a", reason="b", confirmation=ok, ttl_seconds=10**6)) == "MANUAL_AUTHORIZATION_INVALID"
+    perfect = Tty()                                                  # a terminal that answers exactly what it is shown: what any agent can do
+    for stdin, stdout in ((Tty(), Tty()), (perfect, perfect), (Tty(tty=False), Tty()), (Tty(answer="AUTHORIZE x y\n"), Tty())):
+        assert _code(lambda: wg.confirm_on_terminal(LANE, stdin=stdin, stdout=stdout)) == "MANUAL_SELF_SIGN_CLOSED"
+    assert perfect.shown == ""                                       # it never even asks
+    for bad in (None, "yes", True, {"lane": LANE}, Tty()):
+        assert _code(lambda: wg.issue_manual_authorization(runtime, lane=LANE, operator="a", reason="b", issuance=bad)) == "MANUAL_SELF_SIGN_CLOSED"
+    for source, message, generation in (("manual", "", "g1"), ("manual", "m1", ""), ("typed-at-terminal", "m1", "g1"), ("", "m1", "g1"), ("manual", "  ", "g1")):
+        assert _code(lambda: wg.issue_manual_authorization(runtime, lane=LANE, operator="a", reason="b", issuance=wg.HostIssuance(source, message, generation))) == "HOST_RECORD_INCOMPLETE"
+    ok = wg.HostIssuance("manual", "msg-1", "gen-1")
+    assert _code(lambda: wg.issue_manual_authorization(runtime, lane=LANE, operator="", reason="b", issuance=ok)) == "MANUAL_AUTHORIZATION_INVALID"
+    assert _code(lambda: wg.issue_manual_authorization(runtime, lane=LANE, operator="a", reason="b", issuance=ok, ttl_seconds=10)) == "MANUAL_AUTHORIZATION_INVALID"
+    assert _code(lambda: wg.issue_manual_authorization(runtime, lane=LANE, operator="a", reason="b", issuance=ok, ttl_seconds=10**6)) == "MANUAL_AUTHORIZATION_INVALID"
     assert not (runtime / wg.GUARD_DIR / wg.MANUAL_DIR).exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="pty")
-def test_the_real_cli_signs_only_on_a_pty_and_never_through_a_pipe(tmp_path):
+def test_the_real_cli_never_signs_not_even_on_a_pty_that_types_the_phrase(tmp_path):
     root, config = synthetic_workspace(tmp_path)
     base = [sys.executable, "-B", "-X", "utf8", str(CLI), "write-guard", "authorize-manual", "--business-root", str(root), "--lane", LANE, "--operator", "测试", "--reason", "合成"]
     piped = subprocess.run(base, input=f"AUTHORIZE {LANE} 000000\n", capture_output=True, text=True, encoding="utf-8", timeout=60, cwd=CLI.parent.parent)
-    assert piped.returncode == 5 and "MANUAL_NOT_INTERACTIVE" in piped.stderr
-    assert not (root / "运行记录" / wg.GUARD_DIR / wg.MANUAL_DIR).exists()
+    assert piped.returncode == 5 and "MANUAL_SELF_SIGN_CLOSED" in piped.stderr
     import pty
 
-    master, slave = pty.openpty()
+    master, slave = pty.openpty()                                   # what an agent with a pty can do: a real terminal, answered by the caller
     process = subprocess.Popen(base, stdin=slave, stdout=slave, stderr=subprocess.PIPE, cwd=CLI.parent.parent)
     os.close(slave)
-    seen = b""
-    deadline = time.time() + 30
-    while time.time() < deadline and b"> " not in seen:
-        if select.select([master], [], [], 0.5)[0]:
-            seen += os.read(master, 4096)
-    code = re.search(rb"AUTHORIZE \S+ ([0-9a-f]{6})", seen)
-    assert code, seen
-    os.write(master, f"AUTHORIZE {LANE} {code.group(1).decode()}\n".encode())
-    while time.time() < deadline and process.poll() is None:
-        if select.select([master], [], [], 0.5)[0]:
-            try:
-                seen += os.read(master, 4096)
-            except OSError:
-                break
+    os.write(master, f"AUTHORIZE {LANE} 000000\n".encode())
     process.wait(30)
+    seen = b""
+    while select.select([master], [], [], 0.2)[0]:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        seen += chunk
     os.close(master)
-    assert process.returncode == 0, process.stderr.read().decode("utf-8", "replace")
+    assert process.returncode == 5 and "MANUAL_SELF_SIGN_CLOSED" in process.stderr.read().decode("utf-8", "replace")
+    assert "确认人工授权通道".encode() not in seen                    # no prompt was shown (what is seen is only the echo of what the caller typed)
+    assert not (root / "运行记录" / wg.GUARD_DIR / wg.MANUAL_DIR).exists()
+    grant(root / "运行记录", LANE)                                   # a host-issued record (reference host) for the read/revoke commands below
     files = list((root / "运行记录" / wg.GUARD_DIR / wg.MANUAL_DIR).glob("ma-*.json"))
-    assert len(files) == 1 and json.loads(files[0].read_text(encoding="utf-8"))["lane"] == LANE
     shown = cli("write-guard", "show-manual", "--business-root", str(root), "--authorization", files[0].stem)
     assert shown[0] == 0 and files[0].stem in shown[1]
     revoked = cli("write-guard", "revoke-manual", "--business-root", str(root), "--authorization", files[0].stem)
@@ -177,7 +172,7 @@ def test_the_real_cli_signs_only_on_a_pty_and_never_through_a_pipe(tmp_path):
 
 def test_an_authorisation_never_turns_a_scheduled_run_into_a_manual_one(tmp_path):
     runtime = tmp_path / "运行记录"
-    wg.install_host_authority(type("Host", (), {"verify": lambda self, identity, targets: None})())
+    wg.install_host_authority(__import__("scripts.testlib_manual", fromlist=["x"]).inert_host())
     nightly.begin(runtime, trigger="scheduled", now=T(DAY + "T02:00:00"))
     wg.install_host_authority(None)                                                              # production view: no host here
     permit = grant(runtime, DAY)

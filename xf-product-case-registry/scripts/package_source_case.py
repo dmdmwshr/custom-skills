@@ -333,6 +333,7 @@ def _nightly_block(layout, rwid: str, project: str) -> str | None:
     return None
 
 
+@source.write_guard.guarded_call("source.package-known-case", layout_of=lambda a: a["layout"], targets_of=capture._known_case_targets)
 def package_known_case(
     layout, config, browser, batch_id: str, rwid: str, project: str, *,
     session: str, browser_name: str = "edge", attempt: int = 1, timeout: int = 60,
@@ -465,14 +466,16 @@ def main() -> None:
         "--refresh-reason", choices=sorted(source.REFRESH_REASONS),
         help="显式更新理由；缺省为只复用已验证原包，不重新打包",
     )
+    source.write_guard.add_writer_options(parser)
     args = parser.parse_args()
     config, layout = ws.resolve_workspace(work_root=args.workspace_root, create_layout=False)
     browser = browser_api.Session(args.browser_cwd, args.session, args.browser)
-    result = package_known_case(
-        layout, config, browser, args.batch_id, args.rwid, args.project,
-        session=args.session, browser_name=args.browser, attempt=args.attempt,
-        timeout=args.timeout_seconds, refresh_reason=args.refresh_reason,
-    )
+    with source.write_guard.writer_session(args):
+        result = package_known_case(
+            layout, config, browser, args.batch_id, args.rwid, args.project,
+            session=args.session, browser_name=args.browser, attempt=args.attempt,
+            timeout=args.timeout_seconds, refresh_reason=args.refresh_reason,
+        )
     print(json.dumps(result, ensure_ascii=False))
 
 

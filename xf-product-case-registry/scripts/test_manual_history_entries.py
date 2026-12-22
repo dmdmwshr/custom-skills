@@ -22,7 +22,7 @@ import scripts.write_guard as wg
 from scripts.test_known_case_collection import (  # noqa: F401 - the ``case`` fixture and its helpers
     BATCH, DETAIL_URL, NOW, PROJECT, RWID, case, capture_bytes, carried_batch, full_fields, new_screenshot,
 )
-from scripts.test_nightly import T, _night
+from scripts.test_nightly import T, _night, end_run
 
 CTX = mp.get_context("spawn")
 OTHER_PROJECT = "99999999T202600002"
@@ -108,9 +108,9 @@ def test_extend_material_batch_refuses_when_the_mapping_drifts_between_the_first
     real = source._resolved_projects
     calls = {"n": 0}
 
-    def drifting(arguments):
+    def drifting(arguments, locked=False):
         calls["n"] += 1
-        return real(arguments) if calls["n"] == 1 else [*real(arguments), wg.target_key("case", "99999999T209999999")]
+        return real(arguments, locked) if calls["n"] == 1 else [*real(arguments, locked), wg.target_key("case", "99999999T209999999")]
 
     monkeypatch.setattr(source, "_resolved_projects", drifting)
     before = capture_bytes(case, derived)
@@ -158,7 +158,7 @@ def test_bind_end_lost_needs_the_dispatch_process_gone_and_claims_nothing_more(t
     nightly.begin(runtime, now=T(DAY + "T02:00:00"))
     nightly.bind(runtime, DAY, session_id="alive", receipt="alive.json", runner_pid=os.getpid(), runner="pytest", now=T(DAY + "T02:01:00"))
     for state in ("LOST", "ENDED", "ENDED_ERROR"):                                          # the dispatch process is this live test process: no end state may be recorded
-        assert _code(lambda: nightly.bind_end(runtime, DAY, receipt="alive.json", state=state)) == "ORIGINAL_WRITER_NOT_PROVEN_STOPPED"
+        assert _code(lambda: end_run(runtime, DAY, receipt="alive.json", state=state)) == "ORIGINAL_WRITER_NOT_PROVEN_STOPPED"
     assert "endedAt" not in nightly._load(nightly._run_dir(runtime, DAY) / "run.json", {})["executions"][0]
 
 
@@ -166,7 +166,7 @@ def test_bind_end_lost_records_that_it_proves_neither_children_nor_effects(tmp_p
     runtime = tmp_path / "运行记录"
     nightly.begin(runtime, now=T(DAY + "T02:00:00"))
     nightly.bind(runtime, DAY, session_id="gone", receipt="gone.json", runner_pid=4_000_000, now=T(DAY + "T02:01:00"))
-    result = nightly.bind_end(runtime, DAY, receipt="gone.json", state="LOST")
+    result = end_run(runtime, DAY, receipt="gone.json", state="LOST")
     assert result["execution"]["endState"] == "LOST" and result["execution"]["endProof"] == {"runnerStopped": True, "childrenProven": False, "effectsProven": False}
     # no runner pid recorded at all: LOST cannot be proven, so it is not recorded
     nightly.begin(runtime, now=T("2026-12-23T02:00:00"))
@@ -175,7 +175,7 @@ def test_bind_end_lost_records_that_it_proves_neither_children_nor_effects(tmp_p
     run = nightly._load(path, {})
     run["executions"][0].pop("runnerPid")
     path.write_text(__import__("json").dumps(run), encoding="utf-8")
-    assert _code(lambda: nightly.bind_end(runtime, "2026-12-23", receipt="nopid.json", state="LOST")) == "ORIGINAL_WRITER_NOT_PROVEN_STOPPED"
+    assert _code(lambda: end_run(runtime, "2026-12-23", receipt="nopid.json", state="LOST")) == "ORIGINAL_WRITER_NOT_PROVEN_STOPPED"
     assert "endedAt" not in nightly._load(path, {})["executions"][0]
 
 
@@ -191,3 +191,9 @@ def test_refresh_stats_only_edits_an_original_finished_row_and_never_enters_the_
     assert refreshed["status"] == "STATS_REFRESHED"
     again = nightly._load(nightly._run_dir(done, DAY) / "run.json", {})
     assert again["status"] == "FINISHED" and len(again["statsRevisions"]) == 1
+
+
+# r8: a spawned child process has no conftest fixture: it runs the real manual verifier with the ambient maintenance lane, like its parent test
+from scripts.testlib_manual import ambient_maintenance  # noqa: E402
+
+ambient_maintenance()

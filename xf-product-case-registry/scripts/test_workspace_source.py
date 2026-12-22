@@ -1636,6 +1636,103 @@ def test_wait_for_download_candidate_distinguishes_ready_stalled_and_ambiguous(
     assert {item["name"] for item in ambiguous["zipCandidates"]} == {"first.zip", "second.zip"}
 
 
+def _tree_digest(root: Path, *, skip: tuple[str, ...] = ("运行记录",)) -> dict[str, str]:
+    import hashlib
+
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*")) if p.is_file() and not any(part in skip for part in p.relative_to(root).parts)}
+
+
+def test_await_download_refuses_before_waiting_or_writing_when_the_writer_names_no_execution(layout: workspace.BusinessLayout, tmp_path: Path) -> None:
+    """r6: with an execution in flight in the root, an anonymous ``await_download`` is refused before it waits and before it records anything
+    (the observation used to be written into ``browser-capture.json`` first and refused only at the attach)."""
+    import scripts.write_guard as wg
+    from scripts.testlib_manual import bound_writer
+
+    _begin_and_stabilize(layout, [_record("fixture-rwid-gate")])
+    screenshot = tmp_path / "gate-detail.png"
+    screenshot.write_bytes(b"detail screenshot")
+    source.add_detail(layout, "fixture-batch", "fixture-rwid-gate", {"项目编号": PROJECT_A, "单位名称": "测试单位", "检查结果": "合格"},
+                      "https://source.example/#/detail?RWID=fixture-rwid-gate", screenshot, captured_at=FIXED_NOW)
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    baseline = _bound_download_baseline(layout, "fixture-batch", "fixture-rwid-gate", downloads)
+    _write_zip(downloads / "ready.zip", {"document.txt": b"ready"})
+    writer = bound_writer(layout.root / "运行记录", "2099-08-21")                        # an execution is in flight in this root
+
+    def never(*_a, **_k):
+        raise AssertionError("the refusal must come before the wait")
+
+    def call(**extra):
+        return source.await_download(layout, "fixture-batch", "fixture-rwid-gate", download_baseline=baseline, download_dir=downloads,
+                                     allowed_download_dir=downloads, timeout_seconds=0, poll_seconds=0, stalled_after_seconds=30, stability_interval=0,
+                                     sleep_fn=lambda _s: None, **extra)
+
+    before = _tree_digest(layout.root)
+    for attach in (False, True):
+        with pytest.raises(wg.GuardRefused) as refused:
+            call(monotonic_fn=never, attach=attach)
+        assert refused.value.code == "WRITER_IDENTITY_UNKNOWN"
+        assert _tree_digest(layout.root) == before                                      # zero effect: browser-capture.json, waterline, batch files, the ZIP
+    assert "downloadDelivery" not in _read_json(layout.batch_dir("fixture-batch") / "browser-capture.json")["records"]["fixture-rwid-gate"]
+    # the same through the real CLI entry (``source await-download --attach``): exit 5, nothing written
+    from types import SimpleNamespace
+
+    import scripts.registry_cli as registry_cli
+
+    baseline_file = tmp_path / "baseline.json"
+    baseline_file.write_text(json.dumps(baseline), encoding="utf-8")
+    real_resolve = workspace.resolve_workspace
+    workspace.resolve_workspace = lambda **_kw: (SimpleNamespace(download_dir=downloads), layout)
+    try:
+        code = registry_cli.main(["source", "await-download", "--batch-id", "fixture-batch", "--rwid", "fixture-rwid-gate", "--download-baseline", str(baseline_file),
+                                  "--timeout-seconds", "0", "--poll-seconds", "0", "--attach"])
+    finally:
+        workspace.resolve_workspace = real_resolve
+    assert code == 5
+    assert {k: v for k, v in _tree_digest(layout.root).items() if "diagnostics/timings" not in k.replace("\\", "/")} == before      # (the CLI's own timing diagnostic is not business data)
+    with wg.session(writer):                                                            # the execution itself still works
+        done = call(monotonic_fn=lambda: 0.0, attach=True)
+    assert done["status"] == "ATTACHED"
+
+
+def test_await_download_persists_only_under_the_guard_and_not_for_an_execution_that_ended_while_it_waited(
+    layout: workspace.BusinessLayout, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """r6: the observation is written under the same-batch / same-RWID / same-case locks and re-checks the writer then: an execution that was
+    ended while the wait ran leaves ``browser-capture.json`` and the waterline exactly as they were."""
+    import scripts.nightly as nightly
+    import scripts.write_guard as wg
+    from scripts.testlib_manual import bound_writer
+
+    _begin_and_stabilize(layout, [_record("fixture-rwid-late")])
+    screenshot = tmp_path / "late-detail.png"
+    screenshot.write_bytes(b"detail screenshot")
+    source.add_detail(layout, "fixture-batch", "fixture-rwid-late", {"项目编号": PROJECT_A, "单位名称": "测试单位", "检查结果": "合格"},
+                      "https://source.example/#/detail?RWID=fixture-rwid-late", screenshot, captured_at=FIXED_NOW)
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    baseline = _bound_download_baseline(layout, "fixture-batch", "fixture-rwid-late", downloads)
+    _write_zip(downloads / "ready.zip", {"document.txt": b"ready"})
+    runtime = layout.root / "运行记录"
+    writer = bound_writer(runtime, "2099-08-21")
+    real_wait = source.wait_for_download_candidate
+
+    def wait_then_the_execution_ends(*args, **kwargs):
+        result = real_wait(*args, **kwargs)
+        nightly.bind_end(runtime, "2099-08-21", receipt="writer.json", state="ENDED", run_key=writer.run_key)      # ended while it waited
+        return result
+
+    monkeypatch.setattr(source, "wait_for_download_candidate", wait_then_the_execution_ends)
+    before = _tree_digest(layout.root)
+    with wg.session(writer), pytest.raises(wg.GuardRefused) as refused:
+        source.await_download(layout, "fixture-batch", "fixture-rwid-late", download_baseline=baseline, download_dir=downloads, allowed_download_dir=downloads,
+                              timeout_seconds=0, poll_seconds=0, stalled_after_seconds=30, stability_interval=0, sleep_fn=lambda _s: None,
+                              monotonic_fn=lambda: 0.0, attach=True)
+    assert refused.value.code == "STALE_GENERATION"
+    assert _tree_digest(layout.root) == before
+
+
 def test_await_download_records_stall_and_auto_attaches_a_complete_zip(
     layout: workspace.BusinessLayout, tmp_path: Path
 ) -> None:
@@ -2445,3 +2542,164 @@ def test_archive_requires_local_proof_and_never_overwrites(
         )
     assert (pending / "new.zip").read_bytes() == b"new"
     assert (active / "new.json").is_file()
+
+
+# ---------------------------------------------------------------------------------------------------------------- r7: the case is decided under the lock
+
+def _rebind_during_wait(layout, monkeypatch, batch_id: str, rwid: str, *, new_project: str | None = None, alias_of: str | None = None):
+    """Substitute for the long wait: after the real wait, the same batch/RWID is rebound to another case number (or merged into another record)
+    while the caller still holds the case number it resolved before the wait. Returns the tree digest as it is right after the rebinding."""
+    real_wait = source.wait_for_download_candidate
+    seen: dict[str, object] = {}
+
+    def wait_then_rebind(*args, **kwargs):
+        result = real_wait(*args, **kwargs)
+        path = layout.batch_dir(batch_id) / "browser-capture.json"
+        state = _read_json(path)
+        record = state["records"][rwid]
+        if new_project:
+            for holder in (record, record.get("detail") or {}):
+                if "projectNo" in holder:
+                    holder["projectNo"] = new_project
+        if alias_of:
+            record["aliasOf"] = alias_of
+        path.write_text(json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        seen["digest"] = _tree_digest(layout.root)
+        return result
+
+    monkeypatch.setattr(source, "wait_for_download_candidate", wait_then_rebind)
+    return seen
+
+
+@pytest.mark.parametrize("attach", [False, True])
+def test_await_download_decides_on_the_case_it_finds_under_the_lock_and_writes_nothing_for_a_rebound_record(
+    layout: workspace.BusinessLayout, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attach: bool
+) -> None:
+    """r7 (item 1): the same batch/RWID is rebound to another case while the wait runs. Before r7 the write used the case number resolved *before*
+    the wait: the new case's capture got ``downloadDelivery`` and the old case's waterline moved. Now the re-read record decides; a record that is
+    no longer the one the caller waited for writes nothing (CLI and direct call alike) and a retry starts again from the pre-check."""
+    import scripts.write_guard as wg
+
+    rwid = "fixture-rwid-rebind"
+    _begin_and_stabilize(layout, [_record(rwid)])
+    screenshot = tmp_path / "rebind-detail.png"
+    screenshot.write_bytes(b"detail screenshot")
+    source.add_detail(layout, "fixture-batch", rwid, {"项目编号": PROJECT_A, "单位名称": "测试单位", "检查结果": "合格"},
+                      f"https://source.example/#/detail?RWID={rwid}", screenshot, captured_at=FIXED_NOW)
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    baseline = _bound_download_baseline(layout, "fixture-batch", rwid, downloads)
+    _write_zip(downloads / "ready.zip", {"document.txt": b"ready"})
+    seen = _rebind_during_wait(layout, monkeypatch, "fixture-batch", rwid, new_project=PROJECT_B)
+
+    def call(**extra):
+        return source.await_download(layout, "fixture-batch", rwid, download_baseline=baseline, download_dir=downloads, allowed_download_dir=downloads,
+                                     timeout_seconds=0, poll_seconds=0, stalled_after_seconds=30, stability_interval=0, sleep_fn=lambda _s: None,
+                                     monotonic_fn=lambda: 0.0, attach=attach, **extra)
+
+    with pytest.raises(wg.GuardRefused) as refused:
+        call()
+    assert refused.value.code == "TARGET_DRIFT"
+    assert _tree_digest(layout.root) == seen["digest"]                       # only the rebinding itself changed anything: no downloadDelivery, no waterline, no attached package
+    assert "downloadDelivery" not in _read_json(layout.batch_dir("fixture-batch") / "browser-capture.json")["records"][rwid]
+    monkeypatch.setattr(source, "wait_for_download_candidate", lambda *a, **k: (_ for _ in ()).throw(AssertionError("a retry must stop at the pre-check")))
+    with pytest.raises(source.SourceIntakeError):
+        call()                                                               # the retry re-checks the record as it is now (baseline no longer belongs to the case) before it waits
+    assert _tree_digest(layout.root) == seen["digest"]
+
+
+def test_await_download_through_the_cli_writes_nothing_for_a_record_rebound_while_it_waited(
+    layout: workspace.BusinessLayout, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    import scripts.registry_cli as registry_cli
+
+    rwid = "fixture-rwid-rebind-cli"
+    _begin_and_stabilize(layout, [_record(rwid)])
+    screenshot = tmp_path / "rebind-cli.png"
+    screenshot.write_bytes(b"detail screenshot")
+    source.add_detail(layout, "fixture-batch", rwid, {"项目编号": PROJECT_A, "单位名称": "测试单位", "检查结果": "合格"},
+                      f"https://source.example/#/detail?RWID={rwid}", screenshot, captured_at=FIXED_NOW)
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    baseline = _bound_download_baseline(layout, "fixture-batch", rwid, downloads)
+    _write_zip(downloads / "ready.zip", {"document.txt": b"ready"})
+    baseline_file = tmp_path / "baseline.json"
+    baseline_file.write_text(json.dumps(baseline), encoding="utf-8")
+    seen = _rebind_during_wait(layout, monkeypatch, "fixture-batch", rwid, new_project=PROJECT_B)
+    monkeypatch.setattr(workspace, "resolve_workspace", lambda **_kw: (SimpleNamespace(download_dir=downloads), layout))
+    code = registry_cli.main(["source", "await-download", "--batch-id", "fixture-batch", "--rwid", rwid, "--download-baseline", str(baseline_file),
+                              "--timeout-seconds", "0", "--poll-seconds", "0", "--attach"])
+    assert code == 5
+    assert {k: v for k, v in _tree_digest(layout.root).items() if "diagnostics/timings" not in k.replace("\\", "/")} == seen["digest"]
+
+
+def test_await_download_writes_nothing_for_a_record_merged_into_another_while_it_waited(
+    layout: workspace.BusinessLayout, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scripts.write_guard as wg
+
+    rwid = "fixture-rwid-merged"
+    _begin_and_stabilize(layout, [_record(rwid)])
+    screenshot = tmp_path / "merged.png"
+    screenshot.write_bytes(b"detail screenshot")
+    source.add_detail(layout, "fixture-batch", rwid, {"项目编号": PROJECT_A, "单位名称": "测试单位", "检查结果": "合格"},
+                      f"https://source.example/#/detail?RWID={rwid}", screenshot, captured_at=FIXED_NOW)
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    baseline = _bound_download_baseline(layout, "fixture-batch", rwid, downloads)
+    _write_zip(downloads / "ready.zip", {"document.txt": b"ready"})
+    seen = _rebind_during_wait(layout, monkeypatch, "fixture-batch", rwid, alias_of="some-other-rwid")
+    with pytest.raises(wg.GuardRefused) as refused:
+        source.await_download(layout, "fixture-batch", rwid, download_baseline=baseline, download_dir=downloads, allowed_download_dir=downloads,
+                              timeout_seconds=0, poll_seconds=0, stalled_after_seconds=30, stability_interval=0, sleep_fn=lambda _s: None,
+                              monotonic_fn=lambda: 0.0, attach=True)
+    assert refused.value.code == "TARGET_DRIFT"
+    assert _tree_digest(layout.root) == seen["digest"]
+
+
+def test_the_lock_time_resolution_fails_closed_when_the_batch_state_cannot_be_read_under_the_lock(
+    layout: workspace.BusinessLayout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """r7 inventory (r8: also before the lock): a state that exists and cannot be read means the case locks may not be the ones the write needs -
+    the resolution refuses at the first look and again under the lock; only a batch that does not exist at all is left to the writer's own error."""
+    import scripts.write_guard as wg
+
+    _begin_and_stabilize(layout, [_record("fixture-rwid-lockres")])
+    arguments = {"workspace": layout, "batch_id": "fixture-batch", "rwid": "fixture-rwid-lockres"}
+    assert source._batch_targets(arguments, False)                           # readable: the case it names is a target
+    path = layout.batch_dir("fixture-batch") / "browser-capture.json"
+    good = path.read_bytes()
+    path.write_bytes(b"{ not json")
+    for locked in (False, True):                                             # r8: refused before the lock as well - the scope of the write is unknown, nothing starts
+        with pytest.raises(wg.GuardRefused) as refused:
+            source._batch_targets(arguments, locked)
+        assert refused.value.code == "TARGET_DRIFT"
+    path.write_bytes(good)
+    assert source._batch_targets(arguments, True)
+    path.unlink()                                                            # a batch that does not exist at all is the writer's own error, not a drift
+    assert source._batch_targets(arguments, True)
+
+    calls = {"n": 0}
+    real = source._resolved_projects
+
+    def breaks_under_the_lock(arguments, locked=False):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise RuntimeError("synthetic failure while resolving under the lock")
+        return real(arguments, locked)
+
+    path.write_bytes(good)
+    monkeypatch.setattr(source, "_resolved_projects", breaks_under_the_lock)
+    before = _tree_digest(layout.root)
+    with pytest.raises(wg.GuardRefused) as drift:
+        source.request_case_material_collection(layout, "fixture-batch", "fixture-rwid-lockres", PROJECT_A, requested_at=FIXED_NOW)
+    assert drift.value.code == "TARGET_DRIFT"
+    assert _tree_digest(layout.root) == before
+
+
+# r8: a spawned child process has no conftest fixture: it runs the real manual verifier with the ambient maintenance lane, like its parent test
+from scripts.testlib_manual import ambient_maintenance  # noqa: E402
+
+ambient_maintenance()

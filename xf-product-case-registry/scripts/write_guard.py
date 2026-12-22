@@ -40,7 +40,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
@@ -86,15 +86,79 @@ class StopProof:
     children_stopped: bool
 
 
+HOST_SOURCES = ("scheduled", "manual")
+
+
+@dataclass(frozen=True)
+class HostRecord:
+    """r9: what the trusted host hands back for every credential it vouches for - the record the independent verifier reads back.
+    ``record_id`` is the host's own number of the authorisation or execution record, ``source`` is ``scheduled`` (a schedule-started run) or
+    ``manual`` (a person's authorisation), ``message_id`` the message that carried it and ``generation`` the generation it was issued for.
+    A verifier that answers anything else (nothing, a bare ``True``, an incomplete record) is refused ``HOST_RECORD_INCOMPLETE``."""
+
+    record_id: str
+    source: str
+    message_id: str
+    generation: str
+
+    def problems(self) -> list[str]:
+        out = [f"缺 {name}" for name, value in (("record_id", self.record_id), ("message_id", self.message_id), ("generation", self.generation))
+               if not isinstance(value, str) or not value.strip()]
+        if self.source not in HOST_SOURCES:
+            out.append(f"source 须是 {'/'.join(HOST_SOURCES)}")
+        return out
+
+    def as_dict(self) -> dict[str, str]:
+        return {"recordId": self.record_id, "source": self.source, "messageId": self.message_id, "generation": self.generation}
+
+
 class HostAuthority(Protocol):
-    def verify(self, identity: WriterIdentity, targets: Sequence[str]) -> None:
+    def verify(self, identity: WriterIdentity, targets: Sequence[str]) -> "HostRecord":
         """Raise ``GuardRefused`` unless the trusted host proves this writer is the only live native T07 execution and holds the
-        cross-entry exclusion for ``targets`` until the guarded block ends."""
+        cross-entry exclusion for ``targets`` until the guarded block ends. Return the host's ``HostRecord`` (source ``scheduled``)."""
+
+    def verify_authorization(self, *, root: Path, lane: str, grant_id: str | None, action: str, targets: Sequence[str]) -> "HostRecord":
+        """r9: a person's authorisation is only ever the host's record. Raise ``GuardRefused`` unless ``grant_id`` is a record the host issued
+        (never one typed at a terminal) that is valid right now for this data root, lane, action and every target; return its ``HostRecord``
+        (source ``manual``). May be provided by ``install_manual_authority`` instead of this method."""
 
 
 _HOST_AUTHORITY: HostAuthority | None = None
+RETIRED_ACTIONS = {"feishu-run": "feishu-sync-run（创建/更新）/ feishu-scope-retire-run（删除）"}     # r5: one name used to cover sync and delete
 _IDENTITY: contextvars.ContextVar[WriterIdentity | None] = contextvars.ContextVar("write_guard_identity", default=None)
 _LOCAL = threading.local()
+
+
+def _records() -> list[dict[str, str]]:
+    records = getattr(_LOCAL, "records", None)
+    if records is None:
+        records = _LOCAL.records = []
+    return records
+
+
+def _accept_record(result: Any, source: str, what: str) -> HostRecord:
+    """r9: a verifier that returns no complete record vouched for nothing the independent verifier could read back: refused."""
+    if isinstance(result, dict):
+        result = HostRecord(str(result.get("recordId", "")), str(result.get("source", "")), str(result.get("messageId", "")), str(result.get("generation", "")))
+    problems = ["宿主没有返回 HostRecord"] if not isinstance(result, HostRecord) else result.problems()
+    if not problems and result.source != source:
+        problems = [f"source 是 {result.source}，此处须是 {source}"]
+    if problems:
+        raise GuardRefused("HOST_RECORD_INCOMPLETE", f"{what}：宿主出具的记录不完整（{'；'.join(problems)}），没有授权记录号/来源/消息号/代次就不放行，未写入")
+    _records().append(result.as_dict())
+    return result
+
+
+def last_host_record(source: str) -> dict[str, str] | None:
+    """The most recent host record of ``source`` accepted on this thread (what ``nightly begin`` stores beside the run it opened)."""
+    return next((dict(r) for r in reversed(_records()) if r.get("source") == source), None)
+
+
+def _host_verify(identity: WriterIdentity, targets: Sequence[str], why: str) -> HostRecord:
+    authority = _HOST_AUTHORITY
+    if authority is None:
+        raise GuardRefused("NO_HOST_AUTHORITY", f"{why}：没有安装 HostAuthority，T07 写入一律拒绝（接口缺省不放行）")
+    return _accept_record(authority.verify(identity, list(targets)), "scheduled", why)
 
 
 def install_host_authority(authority: HostAuthority | None) -> None:
@@ -119,6 +183,49 @@ def session(identity: WriterIdentity | None) -> Iterator[None]:
 
 def current_identity() -> WriterIdentity | None:
     return _IDENTITY.get()
+
+
+MAINTENANCE_LANE = "maintenance"      # r8: the one fixed manual-authorisation lane of a person's own maintenance writes (archive, amendment, intake ...)
+_AUTHORIZATION: contextvars.ContextVar[str | None] = contextvars.ContextVar("write_guard_maintenance_authorization", default=None)
+_ROUND: contextvars.ContextVar[str | None] = contextvars.ContextVar("write_guard_maintenance_round", default=None)      # r8: one ``authorized`` block = one round
+
+
+@contextlib.contextmanager
+def authorized(grant_id: str | None) -> Iterator[None]:
+    """r8: every guarded write inside this block that is not made by a bound execution presents the maintenance authorisation ``grant_id``
+    (``write-guard authorize-manual --lane maintenance``). The grant is only *presented* here: it is re-read and re-checked at the guard's entry,
+    again under the lock and at every landing, so a grant that expires, is revoked or does not cover the action / target stops the write.
+
+    r8 (架构裁决): a maintenance grant is good for **one round on one business day**: the first landing under it records the round (this block, i.e. one
+    command invocation) in ``<id>.round``; a different block presenting the same grant is refused ``MANUAL_AUTHORIZATION_CONSUMED``, and a grant of an
+    earlier business day ``MANUAL_AUTHORIZATION_EXPIRED``."""
+    grant = str(grant_id).strip() if grant_id else None
+    nested = grant is not None and _AUTHORIZATION.get() == grant and _ROUND.get() is not None       # the same grant inside its own block is the same round
+    token = _AUTHORIZATION.set(grant)
+    round_token = _ROUND.set(_ROUND.get() if nested else (os.urandom(8).hex() if grant else None))
+    try:
+        yield
+    finally:
+        _ROUND.reset(round_token)
+        _AUTHORIZATION.reset(token)
+
+
+def current_authorization() -> str | None:
+    return _AUTHORIZATION.get()
+
+
+_BOOTSTRAP: contextvars.ContextVar[str | None] = contextvars.ContextVar("write_guard_bootstrap_root", default=None)
+
+
+@contextlib.contextmanager
+def bootstrapping(runtime: Path) -> Iterator[None]:
+    """r8: the first configuration of a business root that holds no production state yet (no ``运行记录``) lays down its folders and an empty waterline;
+    inside this block the guards of exactly this runtime root need no authorisation - there is nothing to protect until the root has state."""
+    token = _BOOTSTRAP.set(str(Path(runtime).resolve()))
+    try:
+        yield
+    finally:
+        _BOOTSTRAP.reset(token)
 
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -161,25 +268,53 @@ def _start_token(pid: int) -> str:
         return ""
 
 
+ERROR_INVALID_PARAMETER = 87            # what OpenProcess reports for a pid that no process has: the only "does not exist" the OS gives
+STILL_ACTIVE = 259
+
+
+def _windows_process_state(kernel32: Any, last_error: Any, ctypes_module: Any, pid: int) -> bool | None:
+    """``True`` (running), ``False`` (the OS says there is no such process or it has exited), ``None`` (the query itself failed - access
+    denied, any other error). Only "no such process" (``ERROR_INVALID_PARAMETER``) and a read exit code other than ``STILL_ACTIVE`` mean
+    stopped; a denied or failed query never does (r7). ``kernel32`` / ``last_error`` are injectable so the failures can be tested."""
+    handle = kernel32.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        return False if last_error() == ERROR_INVALID_PARAMETER else None
+    try:
+        code = ctypes_module.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes_module.byref(code)):
+            return None
+        return code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def on_windows() -> bool:
+    """Is the process-state question answered by the Win32 API (Windows python has no ``/proc``)? One seam, so the API's failures can be stood in for."""
+    return os.name == "nt"
+
+
 def _process_alive(pid: int, token: str) -> bool | None:
-    """True/False for a process of this host; None when this interpreter cannot tell."""
-    if os.name == "nt":
+    """True/False for a process of this host; None when this interpreter cannot tell, or the query failed or was denied (r7: a failed query
+    is never "the process is gone")."""
+    pid = int(pid)
+    if pid <= 0:
+        return None
+    if on_windows():
         import ctypes
 
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
-        if not handle:
-            return False
-        try:
-            code = ctypes.c_ulong()
-            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
-            return bool(ok) and code.value == 259
-        finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+        return _windows_process_state(ctypes.windll.kernel32, ctypes.GetLastError, ctypes, pid)      # GetLastError right after the failed call, same thread
     if not Path("/proc").is_dir():
         return None
-    current = _start_token(int(pid))
-    if not current:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
         return False
+    except OSError:                       # PermissionError and anything else: the process table could not be read
+        return None
+    try:
+        current = stat.rsplit(")", 1)[1].split()[19]
+    except IndexError:
+        return None
     return current == token if token else True
 
 
@@ -217,6 +352,8 @@ def _claim_hold(root: Path, target: str) -> None:
                 other = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 raise GuardRefused("TARGET_BUSY", f"目标 {target} 的跨端持有标记存在但读不清（可能正在写入），拒绝") from None
+            if not isinstance(other, dict):                         # r7: a hold that parses but is not an owner record is unknown, not "a dead holder's"
+                raise GuardRefused("TARGET_BUSY", f"目标 {target} 的跨端持有标记不是持有者记录（读不清持有者），拒绝") from None
             if other.get("host") == mine["host"] and other.get("os") == mine["os"]:
                 with contextlib.suppress(FileNotFoundError):
                     path.unlink()                                  # the same host's dead holder: we hold the kernel lock, so nobody of this host is in
@@ -245,7 +382,12 @@ def clear_foreign_hold(root: Path, target: str, stop: StopProof | None) -> dict[
     path = _hold_path(Path(root), target)
     if not path.is_file():
         raise GuardRefused("EXACT_ORIGINAL_INTENT_NOT_FOUND", f"{target} 没有持有标记")
-    owner = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        owner = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise GuardRefused("TARGET_BUSY", f"{target} 的持有标记读不清，无法核对持有者是否已停写，保持原状") from error
+    if not isinstance(owner, dict):
+        raise GuardRefused("TARGET_BUSY", f"{target} 的持有标记不是持有者记录，无法核对持有者是否已停写，保持原状")
     label = f"{owner.get('os')}/{owner.get('host')}#{owner.get('pid')}"
     if stop is None or stop.original != label or stop.parent_stopped is not True or stop.children_stopped is not True:
         raise GuardRefused("ORIGINAL_WRITER_NOT_PROVEN_STOPPED", f"持有者 {label} 没有被证明停写（停写证明须点名它，且父子进程都已停）")
@@ -256,19 +398,25 @@ def clear_foreign_hold(root: Path, target: str, stop: StopProof | None) -> dict[
 def read_journal(root: Path, target: str) -> list[dict[str, Any]]:
     """All durable events of one target. A torn last line is an append that never became durable and is ignored; any other damage refuses."""
     path = _journal_path(root, target)
-    if not path.is_file():
-        return []
-    lines = path.read_bytes().split(b"\n")
+    try:
+        if not path.is_file():
+            return []
+        lines = path.read_bytes().split(b"\n")
+    except OSError as error:                           # r7: a journal that exists but cannot be read says nothing about the original effect
+        raise GuardRefused("JOURNAL_UNREADABLE", f"{path.name} 读不出（{error.__class__.__name__}），不能判断原动作效果，须人工对账") from error
     events: list[dict[str, Any]] = []
     for index, raw in enumerate(lines):
         if not raw.strip():
             continue
         try:
-            events.append(json.loads(raw.decode("utf-8")))
+            event = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeError) as error:
             if index == len(lines) - 1:
                 continue
             raise GuardRefused("JOURNAL_UNREADABLE", f"{path.name} 第 {index + 1} 行损坏，不能判断原动作效果，须人工对账") from error
+        if not isinstance(event, dict):
+            raise GuardRefused("JOURNAL_UNREADABLE", f"{path.name} 第 {index + 1} 行不是事件记录，不能判断原动作效果，须人工对账")
+        events.append(event)
     return events
 
 
@@ -291,8 +439,12 @@ def pending_intents(root: Path, target: str) -> list[dict[str, Any]]:
     open_: dict[str, dict[str, Any]] = {}
     for event in read_journal(root, target):
         if event.get("event") == "intent":
+            if not isinstance(event.get("action"), str) or not event["action"]:
+                raise GuardRefused("JOURNAL_UNREADABLE", f"目标 {target} 的日志里有缺 action 的意图记录，不能判断原动作效果，须人工对账")
             open_[event["action"]] = {**event, "effects": []}
         elif event.get("event") == "expect" and event.get("action") in open_:
+            if "effect" not in event:
+                raise GuardRefused("JOURNAL_UNREADABLE", f"目标 {target} 的日志里有缺 effect 的预期记录，不能判断原动作效果，须人工对账")
             open_[event["action"]]["effects"].append(event["effect"])
         elif event.get("event") == "started" and event.get("action") in open_:
             open_[event["action"]]["started"] = True
@@ -382,6 +534,15 @@ def note_file(path: Path, sha256: str | None) -> None:
         _stack()[-1].expect_file(Path(path), sha256)
 
 
+def note_moved(source: Path, destination: Path) -> None:
+    """r8: a directory (or file) is being moved as part of the action: every guard of this thread learns it, so what an *earlier* step of the same
+    action wrote under ``source`` is read back at ``destination`` (an archive moves the work folder that holds the verification file the same
+    action just wrote; reading it back at the old place would always say "absent")."""
+    stack = list(_stack())
+    for guard in stack:
+        guard.expect_moved(Path(source), Path(destination), owner=guard is stack[-1])
+
+
 def active_guard() -> "Guard | None":
     return _stack()[-1] if _stack() else None
 
@@ -412,13 +573,16 @@ def require_held(target: str, what: str = "") -> "Guard":
     return guard
 
 
-def authorise_write(target: str, *, root: Path | None, what: str = "") -> "Guard":
+def authorise_write(target: str, *, root: Path | None, what: str = "", kinds: Iterable[str] | None = None) -> "Guard":
     """The check made at the moment a real external write is about to be sent (cloud transport): the **same data root**, the **same canonical
     target** and the **current** writer identity and generation - not merely 'some lock is held somewhere'.
 
     ``root`` is the runtime root of the data root the caller says the write belongs to (``None`` = the caller declared none: refused).
     A lock of another data root or another target never authorises it; a writer whose lane moved on since the lock was taken is refused
-    here even though it still holds the lock."""
+    here even though it still holds the lock.
+
+    ``kinds`` (r5) names the action families the write may run under (the part of the guard's action before the first ``:``): a delete is only
+    authorised under the delete action and a create/update only under the sync action, so one grant cannot cover both."""
     if root is None:
         raise GuardRefused("TRANSPORT_ROOT_UNBOUND", f"{what or '该写入'}没有声明所属业务根：不允许绕过受管入口直接写")
     scope = str(Path(root).resolve())
@@ -428,6 +592,15 @@ def authorise_write(target: str, *, root: Path | None, what: str = "") -> "Guard
     if guard.recovery:
         raise GuardRefused("RECOVERY_READ_ONLY", "项目恢复只读回原效果，不产生任何业务写入")
     identity = current_identity() or guard.identity
+    if identity is None or not identity.is_execution:
+        # r5: an external (cloud) write is never anonymous. The cloud targets carry no lane, so the lane-based refusal below cannot see a live
+        # scheduled execution next to them: the writer must name its execution (``--run-key`` + lane / manual run), which is then
+        # generation- and authority-checked at every landing.
+        raise GuardRefused("WRITER_IDENTITY_UNKNOWN", f"{what or '该外部写入'}没有出示执行身份（--run-key 与所属通道）：匿名写入拒绝，不论该通道有无未结束的执行")
+    if kinds is not None:
+        family = guard.action.split(":", 1)[0]
+        if family not in kinds:
+            raise GuardRefused("ACTION_KIND_MISMATCH", f"{what or '该外部写入'}属于动作 {family}，不在该写入允许的动作 {sorted(kinds)} 内：同步与删除是不同授权动作，不互相覆盖")
     _check_identity(guard.root, identity, guard.targets, _lanes_of(guard.targets), action=guard.action)
     _same_writer(identity, [guard])
     _ticket_gate(what or "外部写入")
@@ -444,9 +617,18 @@ def _nightly():
     return importlib.import_module(f"{__package__}.nightly" if __package__ else "nightly")
 
 
+def _state_unknown(why: str) -> "GuardRefused":
+    return GuardRefused("EXECUTION_STATE_UNKNOWN", f"业务根内在途执行的记录无法确认（{why}）：不能由“读不出/不完整/读到一半被改”推出“没有”，写入按未知拒绝；先修复/核对运行记录")
+
+
 def _lane_run(root: Path, lane: str) -> dict[str, Any] | None:
+    """The lane's run record (``None`` only for a lane that has no ``run.json``). One that is unreadable, not a well-formed record, or changed
+    while it was read is *unknown* and refuses (``EXECUTION_STATE_UNKNOWN``) - never "no execution" (r7)."""
     nightly = _nightly()
-    return nightly._load(nightly._run_dir(root, lane) / "run.json", None)
+    try:
+        return nightly.load_run(root, lane)
+    except nightly.RunRecordUnknown as error:
+        raise _state_unknown(str(error)) from error
 
 
 def lanes_of_day(root: Path, day: str) -> list[str]:
@@ -466,7 +648,7 @@ def identity_for_run_key(root: Path, lane: str, run_key: str) -> WriterIdentity 
     nightly = _nightly()
     candidates = lanes_of_day(root, lane) if is_regular_lane(lane) else [lane]
     for candidate in candidates:
-        for item in (_lane_run(root, candidate) or {}).get("executions") or []:
+        for item in live_executions(_lane_run(root, candidate), ended=True):
             if nightly.execution_key(item) == run_key:
                 return WriterIdentity(lane=candidate, run_key=run_key)
     return None
@@ -480,8 +662,17 @@ def lane_target(lane: str) -> str:
     return target_key("nightly-lane", lane)
 
 
-def live_executions(run: dict[str, Any] | None) -> list[dict[str, Any]]:
-    return [item for item in (run or {}).get("executions") or [] if not item.get("endedAt")]
+def live_executions(run: dict[str, Any] | None, *, ended: bool = False) -> list[dict[str, Any]]:
+    """The unfinished executions of a run record (all of them with ``ended``). A run without an ``executions`` field has none bound yet; a field
+    that is present but is not a list of execution records is *unknown*, not "none" (r7)."""
+    if run is None:
+        return []
+    executions = run.get("executions") if isinstance(run, dict) else 0
+    if isinstance(run, dict) and "executions" not in run:
+        return []
+    if not isinstance(executions, list) or any(_nightly().execution_problems(item) for item in executions):
+        raise _state_unknown("运行记录的执行条目缺失、残缺或不是列表")
+    return [item for item in (run or {}).get("executions") or [] if ended or not item.get("endedAt")]
 
 
 def execution_stopped(item: dict[str, Any]) -> bool | None:
@@ -516,15 +707,163 @@ def stored_grant(run: dict[str, Any] | None) -> str | None:
     return str(grant["id"]) if isinstance(grant, dict) and grant.get("id") else None
 
 
-def _verify_manual(root: Path, lane: str, grant_id: str | None, action: str, targets: Sequence[str]) -> None:
-    authority = _MANUAL_AUTHORITY
-    if authority is None:
-        raise GuardRefused("NO_MANUAL_AUTHORIZATION", "没有可用的人工授权核验：人工与手工通道的写入需要独立人工授权，不接受 manual 触发标签或自报身份")
-    authority.verify(root=Path(root), lane=lane, grant_id=grant_id, action=action, targets=list(targets))
+SOURCE_TARGET_KINDS = frozenset({"case", "source-case", "source-batch", "waterline"})      # source / intake / history writes: their targets name no lane
+
+
+def _file_signature(path: Path) -> tuple[int, int, int, int]:
+    stat = path.stat()
+    return (stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_ctime_ns)
+
+
+def _lane_dirs(root: Path) -> list[Path]:
+    nightly = _nightly()
+    directory = Path(root) / nightly.RUNS_DIR
+    if not directory.exists():
+        return []
+    lanes = [p for p in directory.iterdir() if p.is_dir() and p.name != nightly.MANUAL_DIR]
+    manual = directory / nightly.MANUAL_DIR
+    if manual.exists():
+        lanes += [p for p in manual.iterdir() if p.is_dir()]
+    return sorted(lanes)
+
+
+def _root_live(root: Path) -> list[tuple[str, str]]:
+    """Every unfinished bound execution of any lane of this data root as ``(lane, run key)``, read **fresh from this call's own bytes**.
+
+    r8: no cache stands behind a decision that permits a write. A cache keyed by file identity (size, mtime, inode, ctime) can answer "nothing in
+    flight" for a record whose identity happens to equal the cached one while an execution is live; so every scan reads and parses every lane's
+    ``run.json`` again, and the answer is only as old as this scan.
+
+    Fail closed (r6, r7): "no execution" is only concluded from records that were really read **and are well-formed**. A run directory that
+    cannot be listed, a lane without a readable ``run.json``, a record that is not valid JSON, or that is not a complete run record of its lane
+    (empty object, ``executions`` that is not a list, a date that is not the lane's, an incomplete execution entry) - all are *unknown* and
+    refuse (``EXECUTION_STATE_UNKNOWN``). The scan must also be *stable*: after the last record was read the lanes are listed again and every
+    record's file identity and content digest compared with what was read - a record that changed or appeared meanwhile makes the scan unknown,
+    so the answer is never "none" for a version that is no longer there. A root that has no run directory at all has no executions."""
+    nightly = _nightly()
+    try:
+        lanes = _lane_dirs(root)
+    except OSError as error:
+        raise _state_unknown(f"运行目录无法列举：{error.__class__.__name__}") from error
+    found: list[tuple[str, str]] = []
+    seen: dict[str, tuple[int, int, int, int]] = {}
+    digests: dict[str, str] = {}                            # the content digest of every record read in this scan
+    for lane_dir in lanes:
+        path = lane_dir / "run.json"
+        try:
+            run, read_signature, digest = nightly.read_run_record(root, lane_dir.name)
+            if run is None:
+                raise ValueError("通道目录里没有 run.json")
+            keys = [nightly.execution_key(item) for item in live_executions(run)]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, nightly.NightlyError) as error:      # JSONDecodeError is a ValueError
+            raise _state_unknown(f"通道 {lane_dir.name} 的 run.json 读不出或不是完整合法的运行记录：{error}") from error
+        seen[str(path)] = read_signature
+        digests[str(path)] = digest
+        found += [(lane_dir.name, key) for key in keys]
+    try:
+        stable = [str(p / "run.json") for p in _lane_dirs(root)] == list(seen) and all(_file_signature(Path(name)) == signature for name, signature in seen.items())
+        stable = stable and all(hashlib.sha256(Path(name).read_bytes()).hexdigest() == digest for name, digest in digests.items())
+    except OSError as error:
+        raise _state_unknown(f"复核运行记录时出错：{error.__class__.__name__}") from error
+    if not stable:
+        raise _state_unknown("运行记录在扫描期间被改写或有通道增减（前后读取不一致）")
+    return found
+
+
+def verify_trusted_closer(root: Path, lane: str, run_key: str, action: str, targets: Sequence[str]) -> None:
+    """Who may end an execution whose stop is **not proven** by the operating system, presenting only that execution's own run key (r6).
+
+    The run key is a selector, not a credential: it is readable in ``run.json``. It therefore proves neither who the caller is nor that the
+    runner stopped. Without an OS-proven stop the closer must be vouched for by the same trust the lane's writes need: the trusted host
+    for a regular scheduled lane (``NO_HOST_AUTHORITY`` while none is installed - production today), the independent manual authorisation
+    recorded for a manual-class lane."""
+    run = _lane_run(root, lane)
+    identity = WriterIdentity(lane=lane, run_key=run_key)
+    if manual_class(lane, run):
+        _verify_manual(root, lane, stored_grant(run), action, targets)
+        return
+    _host_verify(identity, targets, "结束执行时其派发进程的停写没有被系统证明，而运行键只是选择器、证明不了调用者身份：常规业务日须受信宿主证明")
+
+
+def _verify_manual(root: Path, lane: str, grant_id: str | None, action: str, targets: Sequence[str]) -> HostRecord:
+    """r9: a person's authorisation is only what the trusted host vouches for. Nothing installed -> ``NO_HOST_AUTHORITY`` whatever the grant id says
+    (a record file, a terminal confirmation or a label is not a credential); the answer must be a complete ``HostRecord`` of source ``manual``."""
+    host = _HOST_AUTHORITY
+    verifier = getattr(host, "verify_authorization", None) if host is not None else None
+    if verifier is not None:
+        result = verifier(root=Path(root), lane=lane, grant_id=grant_id, action=action, targets=list(targets))
+    elif _MANUAL_AUTHORITY is not None:
+        result = _MANUAL_AUTHORITY.verify(root=Path(root), lane=lane, grant_id=grant_id, action=action, targets=list(targets))
+    else:
+        raise GuardRefused("NO_HOST_AUTHORITY", "人工授权只认宿主出具的 HostAuthority 记录：没有安装 HostAuthority，T07 写入一律拒绝（终端键入确认语、授权文件和 manual 标签都不是凭据）")
+    record = _accept_record(result, "manual", f"人工授权 {grant_id or '（未出示）'}")
+    if lane != MAINTENANCE_LANE and record.record_id in _lane_ended_authorizations(root, lane)[0]:
+        raise GuardRefused("MANUAL_AUTHORIZATION_ENDED", f"授权记录 {record.record_id} 所属的这一轮（通道 {lane}）已 bind-end，授权随之失效；再办须另取授权记录、另开一轮")
+    return record
+
+
+def add_writer_options(parser: Any) -> None:
+    """r8: the options a standalone writing script offers so its guarded writes can be made by a bound execution or under a maintenance grant."""
+    parser.add_argument("--run-key", default="", help="受管执行的运行键（nightly bind 返回），与 --date/--manual-run 一起确定运行通道")
+    parser.add_argument("--date", help="运行日期 YYYY-MM-DD；省略取当前上海日期")
+    parser.add_argument("--manual-run", help="同日手工运行编号")
+    parser.add_argument("--maintenance-authorization", default=None, metavar="ID", help="人工维护授权 id（write-guard authorize-manual --lane maintenance 签发）")
+
+
+@contextlib.contextmanager
+def writer_session(args: Any) -> Iterator[None]:
+    """Run a standalone script's writes as the execution ``--run-key`` names (or anonymously) and under ``--maintenance-authorization``."""
+    identity = None
+    run_key = getattr(args, "run_key", "") or ""
+    if run_key:
+        nightly = _nightly()
+        day = getattr(args, "date", None) or datetime.now(SHANGHAI).date().isoformat()
+        identity = WriterIdentity(lane=nightly.lane_key(day, getattr(args, "manual_run", None) or ""), run_key=run_key)
+    with session(identity), authorized(getattr(args, "maintenance_authorization", None)):
+        yield
+
+
+HOW_TO_AUTHORIZE = ("人工维护写入只认宿主（网关）出具的 HostAuthority 授权记录：经宿主取得针对该动作与目标的授权记录号（一次一轮、仅签发当日有效），"
+                    "再在该命令加 --maintenance-authorization <授权记录号>；终端键入确认语的自签已关闭（任何代理都能自己键入）。受管执行写入则出示执行身份（--run-key，--date，--manual-run）")
+
+
+def require_managed_writer(root: Path, identity: WriterIdentity | None, targets: Sequence[str], action: str, *, claim: bool = False) -> None:
+    """r8 (事项5 乙): a real write of production state is made **only** by a bound execution (its generation re-checked) or under a maintenance
+    authorisation a person signed at a terminal - in **every** circumstance, also when no execution is in flight and nothing is pending. A bare CLI
+    call, a direct call, an actor name and a ``manual`` label authorise nothing. Refused here, before any lock, journal or file is touched."""
+    if identity is not None and identity.is_execution:
+        return
+    scope = str(Path(root).resolve())
+    if _BOOTSTRAP.get() == scope:
+        return
+    outer = next((g for g in _stack() if g.maintenance and str(g.root.resolve()) == scope), None)
+    if outer is not None:                  # a write inside an authorised write (archive -> waterline lock, ...) is covered by the grant of the outermost write point
+        action, targets = outer.action, outer.targets
+    grant = current_authorization()
+    try:
+        record = _verify_manual(root, MAINTENANCE_LANE, grant, action, targets)
+        _spend_round(root, record.record_id, _ROUND.get(), claim=claim)
+    except GuardRefused as error:
+        if not grant:
+            raise GuardRefused("WRITER_IDENTITY_UNKNOWN", f"写入方既不是受管执行（缺执行身份 --run-key），也没有出示人工维护授权：无论当时有无在途执行，匿名写入一律拒绝，未写入。{HOW_TO_AUTHORIZE}") from error
+        raise GuardRefused(error.code, f"人工维护授权 {grant} 不能用于本次写入（{error.message or error.code}），未写入。{HOW_TO_AUTHORIZE}") from error
+
+
+def require_maintenance_credential(root: Path, action: str, targets: Sequence[str]) -> None:
+    """r8: the commands that change the guard's own state (``write-guard reconcile`` / ``release-hold``) take the same two credentials as a write:
+    this lane's grant for exactly this action and target (one round), nothing else - a self-reported stop proof is evidence, not a credential."""
+    grant = current_authorization()
+    try:
+        record = _verify_manual(root, MAINTENANCE_LANE, grant, action, targets)
+        _spend_round(root, record.record_id, _ROUND.get(), claim=True)
+    except GuardRefused as error:
+        if not grant:
+            raise GuardRefused("WRITER_IDENTITY_UNKNOWN", f"{action} 会改变写入保护状态，须先出示人工维护授权（动作 {action}，目标 {', '.join(targets)}），未改动。{HOW_TO_AUTHORIZE}") from error
+        raise GuardRefused(error.code, f"人工维护授权 {grant} 不能用于 {action}（{error.message or error.code}），未改动。{HOW_TO_AUTHORIZE}") from error
 
 
 def _check_identity(root: Path, identity: WriterIdentity | None, targets: Sequence[str], lanes: Iterable[str], claim: bool = False,
-                    needs_host: bool | str = False, action: str = "", manual_grant: str | None = None) -> None:
+                    needs_host: bool | str = False, action: str = "", manual_grant: str | None = None, root_wide: bool = True) -> None:
     """Generation and authority checks (``guarded`` runs them before taking the locks and again under them, and every landing again).
 
     ``claim`` is a writer that is not an execution yet or only closes one (``begin`` / ``bind`` / ``bind-end``): it presents no
@@ -545,10 +884,7 @@ def _check_identity(root: Path, identity: WriterIdentity | None, targets: Sequen
                 _verify_manual(root, identity.lane, stored_grant(run), action, targets)
                 return
             if (needs_host == "always" and is_regular_lane(identity.lane)) or (is_regular_lane(identity.lane) and not manual_class(identity.lane, run)):
-                authority = _HOST_AUTHORITY
-                if authority is None:
-                    raise GuardRefused("NO_HOST_AUTHORITY", "常规业务日是 T07 受信宿主范围：没有宿主原生执行证明与跨入口排他，拒绝开轮或绑定执行")
-                authority.verify(identity, list(targets))
+                _host_verify(identity, targets, "常规业务日是 T07 受信宿主范围，开轮或绑定执行须宿主原生执行证明与跨入口排他")
         return
     if identity is not None and identity.is_execution:
         run = _lane_run(root, identity.lane)
@@ -558,15 +894,22 @@ def _check_identity(root: Path, identity: WriterIdentity | None, targets: Sequen
         if manual_class(identity.lane, run):
             _verify_manual(root, identity.lane, stored_grant(run), action, targets)
         elif is_regular_lane(identity.lane):
-            authority = _HOST_AUTHORITY
-            if authority is None:
-                raise GuardRefused("NO_HOST_AUTHORITY", "常规业务日是 T07 受信宿主范围：没有宿主原生执行证明与跨入口排他，拒绝写入")
-            authority.verify(identity, list(targets))
+            _host_verify(identity, targets, "常规业务日是 T07 受信宿主范围，写入须宿主原生执行证明与跨入口排他")
         return
     for lane in lanes:
         live = live_executions(_lane_run(root, lane))
         if live:
             raise GuardRefused("WRITER_IDENTITY_UNKNOWN", f"通道 {lane} 有未结束的绑定执行（{nightly.execution_key(live[-1])}）：写入方必须出示该执行身份，匿名写入拒绝")
+    if root_wide and any(str(t).split(":", 1)[0] in SOURCE_TARGET_KINDS for t in targets):
+        # r5: the targets of a source / intake / history write (case, batch, RWID, ...) carry no lane, so the lane rule above cannot see that
+        # someone else is executing in this data root. A writer that names no execution (a bare CLI, a direct call) is refused, for source / intake / history targets (``SOURCE_TARGET_KINDS``), while ANY lane of
+        # the root has an unfinished bound execution; the ways in are the execution's own identity or a numbered manual lane under a manual authorisation.
+        found = _root_live(root)
+        if found:
+            lane, key = found[0]
+            raise GuardRefused("WRITER_IDENTITY_UNKNOWN", f"业务根内通道 {lane} 有未结束的绑定执行（{key}）：缺执行身份（--run-key）或人工授权的写入拒绝；人工维护须走带独立人工授权的手工运行")
+    if root_wide:
+        require_managed_writer(root, identity, targets, action)
 
 
 def _same_writer(identity: WriterIdentity | None, outer: Sequence["Guard"]) -> None:
@@ -590,9 +933,10 @@ DEFAULT_MANUAL_TTL_SECONDS = 8 * 3600
 
 
 class ManualAuthority(Protocol):
-    def verify(self, *, root: Path, lane: str, grant_id: str | None, action: str, targets: Sequence[str]) -> None:
-        """Raise ``GuardRefused`` unless ``grant_id`` is an authorisation that is valid right now for this data root, this lane, this action
-        and every one of ``targets`` (not expired, not revoked, issued by a person at an interactive terminal)."""
+    def verify(self, *, root: Path, lane: str, grant_id: str | None, action: str, targets: Sequence[str]) -> "HostRecord":
+        """Same contract as ``HostAuthority.verify_authorization`` (the trusted host's slot when it does not provide that method): raise
+        ``GuardRefused`` unless ``grant_id`` is a record the host issued that is valid right now for this data root, lane, action and every one
+        of ``targets``; return its ``HostRecord`` (source ``manual``)."""
 
 
 _MANUAL_AUTHORITY: ManualAuthority | None = None
@@ -608,42 +952,21 @@ def manual_authority() -> ManualAuthority | None:
     return _MANUAL_AUTHORITY
 
 
-_CONFIRM_TOKEN = object()
+def confirm_on_terminal(lane: str, *, stdin: Any = None, stdout: Any = None) -> Any:
+    """r9: closed. A phrase typed at a terminal proves nothing about who typed it: any agent that can run a command can type it (a pty is enough),
+    which makes the agent the signer of its own authorisation. T07 writes therefore never accept a terminal-typed confirmation; a person's
+    authorisation is only what the trusted host issues (``HostAuthority.verify_authorization`` / ``HostRecord``)."""
+    raise GuardRefused("MANUAL_SELF_SIGN_CLOSED", "终端键入确认语的自签授权已关闭：任何能跑命令的代理都能自己键入，等于代理自签；人工授权只认宿主出具的 HostAuthority 记录")
 
 
 @dataclass(frozen=True)
-class TerminalConfirmation:
-    """A person typed the confirmation phrase at an interactive terminal (stdin and stdout are TTYs). Only ``confirm_on_terminal`` builds one."""
+class HostIssuance:
+    """What the trusted host supplies when it issues a record (reference implementation / test host only): where the authorisation came from
+    (``source``), the message that carried it and the generation it was issued for. Not reachable from any command."""
 
-    lane: str
-    code: str
-    at: str
-    _token: Any = field(default=None, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        if self._token is not _CONFIRM_TOKEN:
-            raise GuardRefused("MANUAL_CONFIRMATION_FORGED", "终端确认只能由 confirm_on_terminal 在交互终端上产生")
-
-
-def confirm_on_terminal(lane: str, *, stdin: Any = None, stdout: Any = None) -> TerminalConfirmation:
-    """Ask the person at this terminal to type ``AUTHORIZE <lane> <code>`` (the code is printed here and random every time). Refuses when stdin
-    or stdout is not an interactive terminal, so a pipe, a scheduler or an agent's subprocess cannot answer."""
-    import sys
-
-    stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
-    try:
-        interactive = bool(stdin.isatty() and stdout.isatty())
-    except (AttributeError, ValueError):
-        interactive = False
-    if not interactive:
-        raise GuardRefused("MANUAL_NOT_INTERACTIVE", "人工授权只能在交互终端上签发：标准输入输出不是终端，拒绝")
-    code = os.urandom(3).hex()
-    stdout.write(f"确认人工授权通道 {lane}：请原样输入  AUTHORIZE {lane} {code}\n> ")
-    stdout.flush()
-    typed = (stdin.readline() or "").strip()
-    if typed != f"AUTHORIZE {lane} {code}":
-        raise GuardRefused("MANUAL_CONFIRMATION_FAILED", "确认语不符：没有签发")
-    return TerminalConfirmation(lane=lane, code=code, at=_now(), _token=_CONFIRM_TOKEN)
+    source: str
+    message_id: str
+    generation: str
 
 
 def _grant_dir(root: Path) -> Path:
@@ -655,21 +978,58 @@ def _grant_digest(record: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def issue_manual_authorization(root: Path, *, lane: str, operator: str, reason: str, confirmation: TerminalConfirmation,
+_GLOB = "*?[]!"
+
+
+def _literal_prefix(pattern: str) -> str:
+    out = ""
+    for char in pattern.strip():
+        if char in _GLOB:
+            break
+        out += char
+    return out
+
+
+def _too_broad_action(pattern: str) -> bool:
+    """An action pattern must start with at least three literal characters (``organize.*`` is a family, ``*``, ``?*``, ``l*`` and ``[!z]*`` are not)."""
+    return len(_literal_prefix(pattern)) < 3
+
+
+def _too_broad_target(pattern: str) -> bool:
+    """A target pattern is ``kind:name``: the kind is literal and the name starts with a literal character (``case:*``, ``*:*``, ``c*`` and ``?*`` are not)."""
+    kind, colon, name = pattern.strip().partition(":")
+    return not colon or not kind or any(c in _GLOB for c in kind) or not name or name[0] in _GLOB
+
+
+def issue_manual_authorization(root: Path, *, lane: str, operator: str, reason: str, issuance: HostIssuance,
                                ttl_seconds: int = DEFAULT_MANUAL_TTL_SECONDS, actions: Sequence[str] = ("*",), targets: Sequence[str] = ("*",)) -> dict[str, Any]:
-    """Record one authorisation bound to this data root, this lane, the named action patterns and target patterns, with a short life.
-    ``confirmation`` proves a person answered at a terminal for this very lane; nothing else can sign."""
-    if not isinstance(confirmation, TerminalConfirmation) or confirmation.lane != lane:
-        raise GuardRefused("MANUAL_CONFIRMATION_FAILED", "没有对应通道的终端确认")
+    """Reference record writer of a trusted host (r9: no terminal, no command reaches it). Records one authorisation bound to this data root, this
+    lane, the named action patterns and target patterns, with a short life, **and the host's own record fields** (``source``, ``messageId``,
+    ``generation``) that the independent verifier reads back. The digest is an integrity check, not a signature."""
+    if not isinstance(issuance, HostIssuance):
+        raise GuardRefused("MANUAL_SELF_SIGN_CLOSED", "授权记录只能由宿主出具（HostIssuance）：终端键入确认语不再被接受")
+    fields = HostRecord("x", issuance.source, issuance.message_id, issuance.generation).problems()
+    if fields:
+        raise GuardRefused("HOST_RECORD_INCOMPLETE", f"宿主出具授权记录须带来源、消息号、代次：{'；'.join(fields)}")
     if not lane or not str(operator).strip() or not str(reason).strip():
         raise GuardRefused("MANUAL_AUTHORIZATION_INVALID", "授权需要通道、操作者和原因")
+    if lane == MAINTENANCE_LANE:
+        broad = [str(a) for a in actions if _too_broad_action(str(a))] + [str(t) for t in targets if _too_broad_target(str(t))]
+        if not actions or not targets or broad:
+            raise GuardRefused("MANUAL_AUTHORIZATION_INVALID", "维护授权必须写明具体动作（如 local.verify-and-archive，或 organize.* 这样带三个以上字面字符前缀的动作族）"
+                                                              "和具体目标（如 case:<项目号>：目标类别与名称前缀都要有字面字符），不签发全部动作或全部目标的通配"
+                                                              + (f"：{', '.join(broad[:3])}" if broad else ""))
     if not 60 <= int(ttl_seconds) <= MAX_MANUAL_TTL_SECONDS:
         raise GuardRefused("MANUAL_AUTHORIZATION_INVALID", f"授权有效期须在 60 秒到 {MAX_MANUAL_TTL_SECONDS} 秒之间")
     now = datetime.now(SHANGHAI)
+    day_end = (now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()      # r8: an authorisation never outlives its business day
+    expires = min(now.timestamp() + int(ttl_seconds), day_end)
     record = {"id": "ma-" + os.urandom(8).hex(), "root": str(Path(root).resolve()), "lane": lane, "operator": str(operator).strip(), "reason": str(reason).strip()[:300],
-              "actions": [str(a) for a in actions], "targets": [str(t) for t in targets], "issuedAt": now.isoformat(timespec="seconds"),
-              "expiresAt": datetime.fromtimestamp(now.timestamp() + int(ttl_seconds), SHANGHAI).isoformat(timespec="seconds"),
-              "confirmedAt": confirmation.at, "host": socket.gethostname(), "pid": os.getpid()}
+              "actions": [str(a) for a in actions], "targets": [str(t) for t in targets], "issuedAt": now.isoformat(timespec="seconds"), "issuedAtNs": time.time_ns(),
+              "businessDay": now.date().isoformat(), "rounds": 1 if lane == MAINTENANCE_LANE else None,
+              "source": issuance.source, "messageId": issuance.message_id, "generation": issuance.generation,
+              "expiresAt": datetime.fromtimestamp(expires, SHANGHAI).isoformat(timespec="seconds"),
+              "confirmedAt": now.isoformat(timespec="seconds"), "host": socket.gethostname(), "pid": os.getpid()}
     record["digest"] = _grant_digest(record)
     folder = _grant_dir(Path(root))
     folder.mkdir(parents=True, exist_ok=True)
@@ -706,10 +1066,61 @@ def revoke_manual_authorization(root: Path, grant_id: str, *, by: str) -> dict[s
     return record
 
 
+def _lane_ended_authorizations(root: Path, lane: str) -> tuple[set[str], list[int]]:
+    """What the lane's run record says about rounds that are over (r9): the ids of the authorisations a ``bind-end`` closed, and the instants (ns) at
+    which executions ended. Unreadable records answer nothing here - their readers refuse them."""
+    try:
+        run = _lane_run(root, lane)
+    except (GuardRefused, OSError, ValueError):
+        return set(), []
+    if not isinstance(run, dict):
+        return set(), []
+    ids = {str(x) for x in (run.get("endedAuthorizations") or []) if isinstance(x, str)}
+    ends = [item["endedAtNs"] for item in (run.get("executions") or []) if isinstance(item, dict) and isinstance(item.get("endedAtNs"), int) and not isinstance(item.get("endedAtNs"), bool)]
+    return ids, ends
+
+
+def _round_file(root: Path, record_id: str) -> Path:
+    import re
+
+    name = record_id if re.fullmatch(r"[A-Za-z0-9._-]{1,80}", record_id) and not record_id.startswith(".") else hashlib.sha256(record_id.encode("utf-8")).hexdigest()[:40]
+    return _grant_dir(Path(root)) / f"{name}.round"
+
+
+def _spend_round(root: Path, record_id: str, token: str | None, *, claim: bool) -> None:
+    """r8/r9: one maintenance authorisation covers one round (one ``authorized`` block). ``<record id>.round`` holds the token of the block that used it
+    first: another block is refused ``MANUAL_AUTHORIZATION_CONSUMED``. ``claim`` writes the token (first landing); without it only a foreign token refuses.
+    Keyed by the **host record's id**, so the rule does not depend on whose records they are."""
+    if not record_id or token is None:
+        return
+    path = _round_file(root, record_id)
+    try:
+        used = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        used = ""
+    except OSError as error:
+        raise GuardRefused("MANUAL_AUTHORIZATION_INVALID", f"授权 {record_id} 的使用记录读不出，按已用处理：{error.__class__.__name__}") from error
+    if used:
+        if used != token:
+            raise GuardRefused("MANUAL_AUTHORIZATION_CONSUMED", f"授权 {record_id} 一次只办一轮，已被另一次操作使用；再办须重新签发")
+        return
+    if not claim:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(token + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError:
+        if path.read_text(encoding="utf-8").strip() != token:      # lost the race: the winner's token decides
+            raise GuardRefused("MANUAL_AUTHORIZATION_CONSUMED", f"授权 {record_id} 一次只办一轮，已被另一次操作使用；再办须重新签发") from None
+
+
 class RecordManualAuthority:
     """The record verifier: the authorisation file written by ``issue_manual_authorization`` is re-read and re-checked on every call."""
 
-    def verify(self, *, root: Path, lane: str, grant_id: str | None, action: str, targets: Sequence[str]) -> None:
+    def verify(self, *, root: Path, lane: str, grant_id: str | None, action: str, targets: Sequence[str]) -> HostRecord:
         import fnmatch
 
         if not grant_id:
@@ -723,15 +1134,24 @@ class RecordManualAuthority:
             raise GuardRefused("MANUAL_AUTHORIZATION_REVOKED", f"授权 {grant_id} 已被撤销")
         if datetime.fromisoformat(record["expiresAt"]) <= datetime.now(SHANGHAI):
             raise GuardRefused("MANUAL_AUTHORIZATION_EXPIRED", f"授权 {grant_id} 已过期")
+        day = datetime.now(SHANGHAI).date().isoformat()
+        if record.get("businessDay") != day:        # r8: valid on the business day it was signed, not after its end (a record without the field is not one r8 issued)
+            raise GuardRefused("MANUAL_AUTHORIZATION_EXPIRED", f"授权 {grant_id} 属于业务日 {record.get('businessDay') or '（未记载）'}，当日结束即失效，今天是 {day}")
+        if lane != MAINTENANCE_LANE:      # r9: by the authorisation's own number, and by a strict microsecond-or-finer order - never by whole seconds
+            ended_ids, ended_ns = _lane_ended_authorizations(root, lane)
+            issued_ns = record.get("issuedAtNs")
+            if str(record["id"]) in ended_ids or (isinstance(issued_ns, int) and any(end > issued_ns for end in ended_ns)):
+                raise GuardRefused("MANUAL_AUTHORIZATION_ENDED", f"授权 {grant_id} 所属的这一轮（通道 {lane}）已有执行 bind-end，授权随之失效；再办须另签授权、另开一轮")
         family = action.split(":", 1)[0]
         if action and not any(fnmatch.fnmatchcase(family, pattern) or fnmatch.fnmatchcase(action, pattern) for pattern in record["actions"]):
             raise GuardRefused("MANUAL_AUTHORIZATION_SCOPE", f"授权不含动作 {family}")
         outside = [t for t in targets if not any(fnmatch.fnmatchcase(t, pattern) for pattern in record["targets"])]
         if outside:
             raise GuardRefused("MANUAL_AUTHORIZATION_SCOPE", f"授权不含目标 {outside[0]}")
+        return HostRecord(str(record["id"]), str(record.get("source", "")), str(record.get("messageId", "")), str(record.get("generation", "")))
 
 
-_MANUAL_AUTHORITY = RecordManualAuthority()
+_MANUAL_AUTHORITY = None            # r9: no default verifier - a person's authorisation exists only where the trusted host installs its verifier
 
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -749,6 +1169,7 @@ class Guard:
     effects: list[dict[str, Any]] = field(default_factory=list)
     owned_targets: tuple[str, ...] = ()
     recovery: bool = False
+    maintenance: bool = False          # r8: a non-execution writer of production state: its authorisation is re-verified at every landing
 
     def _write_event(self, event: dict[str, Any]) -> None:
         for target in self.owned_targets:
@@ -760,6 +1181,8 @@ class Guard:
         identity = current_identity() or self.identity
         if identity is not None and identity.is_execution:
             _check_identity(self.root, identity, self.targets, _lanes_of(self.targets), action=self.action)
+        elif self.maintenance:
+            require_managed_writer(self.root, identity, self.targets, self.action, claim=True)
 
     def _landing(self, path: Path) -> None:
         if self.recovery:
@@ -791,6 +1214,18 @@ class Guard:
         self.effects.append(effect)
         self._write_event({"event": "expect", "effect": effect})
 
+    def expect_moved(self, source: Path, destination: Path, *, owner: bool = True) -> None:
+        """Journal that ``source`` becomes ``destination`` (durably, before the move): earlier effects under ``source`` are judged at ``destination``.
+        Only the guard that journals the move's own expectation (the innermost, ``owner``) counts the move as a write of its own; an outer guard
+        only learns where its earlier files went."""
+        if self.recovery:
+            raise GuardRefused("RECOVERY_READ_ONLY", "项目恢复只读回原效果，不产生任何业务写入")
+        self.recheck()
+        self.began = self.began or owner
+        effect = {"mode": "moved", "from": str(source), "to": str(destination)}
+        self.effects.append(effect)
+        self._write_event({"event": "expect", "effect": effect})
+
     def started(self) -> None:
         """The first real external side effect is about to be sent (cloud write, rename, delete): no longer a cancellable intent."""
         if self.recovery:
@@ -807,6 +1242,10 @@ class Guard:
         self._write_event({"event": "final", "outcome": outcome, "evidence": str(evidence)[:500]})
         self.settled = True
 
+    def own_effects(self) -> bool:
+        """Does this guard hold an expectation of a write of its own (the ``moved`` records of an outer guard only say where its files went)?"""
+        return any(effect.get("mode") != "moved" for effect in self.effects)
+
     def settle_from_effects(self) -> str:
         outcome, evidence = check_effects(self.effects)
         if outcome == "UNKNOWN":
@@ -815,27 +1254,57 @@ class Guard:
         return outcome
 
 
+def _resolve_moves(effects: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """r8: apply the ``moved`` records in order: an effect journaled *before* a move of its folder is read back at the place the folder was moved to.
+    The move itself is read back through the destination's own expectation (the ``file`` effect the mover journals for it)."""
+    resolved: list[dict[str, Any]] = []
+    for effect in effects:
+        if effect.get("mode") != "moved":
+            resolved.append(dict(effect))
+            continue
+        source, destination = str(effect["from"]), str(effect["to"])
+        for earlier in resolved:
+            path = str(earlier["path"])
+            if path == source or path.startswith(source.rstrip("/\\") + os.sep) or path.startswith(source.rstrip("/\\") + "/"):
+                earlier["alt"] = [*earlier.get("alt", []), path]          # a move that was rolled back leaves the file where it was written: both places count
+                earlier["path"] = destination + path[len(source):]
+    return resolved
+
+
 def check_effects(effects: Sequence[dict[str, Any]]) -> tuple[str, str]:
     """Read-only comparison of the journaled expectations with the files as they are now: APPLIED / NOT_APPLIED / UNKNOWN."""
     if not effects:
         return "UNKNOWN", "没有可回读的预期"
+    effects = _resolve_moves(effects)
+    if not effects:
+        return "UNKNOWN", "只有移动记录，没有可回读的预期"
     merged: dict[tuple[str, str], dict[str, Any]] = {}
     plain: list[dict[str, Any]] = []
     for effect in effects:                    # one path changed several times in one action (write, then roll back): first "before", last "after"
         if effect["mode"] == "append":
             plain.append(effect)
-        elif effect["mode"] == "replace":
-            key = ("replace", effect["path"])
-            merged[key] = {**effect, "before": merged[key]["before"]} if key in merged else dict(effect)
+            continue
+        key = ("path", effect["path"])        # r8: whichever mode (a new file, then replaced by the next step of the same action) - the last expectation of a path is what must read back
+        earlier = merged.get(key)
+        if effect["mode"] == "replace":
+            if earlier is None:
+                merged[key] = dict(effect)
+            else:                              # the before-state is the first one: a file this action created has none
+                merged[key] = {**effect, "before": earlier["before"] if earlier["mode"] == "replace" else None}
         else:
-            merged[("file", effect["path"])] = dict(effect)
+            merged[key] = dict(effect)
     state: list[str] = []
     notes: list[str] = []
     for effect in [*merged.values(), *plain]:
         path = Path(effect["path"])
         mode = effect["mode"]
+        alt = [Path(a) for a in effect.get("alt", [])]
         if mode == "replace":
             now = sha256_file(path)
+            for other in alt if now is None else ():
+                now = sha256_file(other)
+                if now is not None:
+                    break
             if effect["before"] == effect["after"]:          # written and rolled back, or an identical rewrite: no difference to read back
                 state.append("S" if now == effect["after"] else "?")
             else:
@@ -854,6 +1323,10 @@ def check_effects(effects: Sequence[dict[str, Any]]) -> tuple[str, str]:
         else:
             now = sha256_file(path)
             exists = path.exists()
+            for other in alt if not exists else ():
+                if other.exists():
+                    path, now, exists = other, sha256_file(other), True
+                    break
             applied = exists and (effect.get("sha") in (None, now))
             state.append("A" if applied else "N" if not exists else "?")
             notes.append(f"{path.name}={(now or ('dir' if exists else 'absent'))[:12]}")
@@ -891,6 +1364,11 @@ def guarded(root: Path, targets: Iterable[str], *, action: str, identity: Writer
     refuses every landing, and is the only mode that does not stop at an unresolved project action.
     """
     root = Path(root)
+    if not _stack():
+        _LOCAL.records = []                                     # r9: the host records collected for the outermost guard start from nothing
+    mark = len(_records())
+    if action.split(":", 1)[0] in RETIRED_ACTIONS:
+        raise GuardRefused("ACTION_RENAMED", f"授权动作名 {action.split(':', 1)[0]} 已停用，拆为 {RETIRED_ACTIONS[action.split(':', 1)[0]]}：旧名不再被接受，请换用新名并重新签发授权")
     identity = identity or current_identity()
     wanted = _normalise(targets)
     held = _held()
@@ -901,19 +1379,20 @@ def guarded(root: Path, targets: Iterable[str], *, action: str, identity: Writer
         identity = next((g.identity for g in outer if g.identity is not None), None)
     check_lanes = sorted({*_lanes_of(wanted), *lanes})
     if outer:                                                   # re-entry is a new write point: same root (the key), same targets, same writer, current generation
-        _check_identity(root, identity, wanted, check_lanes, claim, needs_host, action, manual_grant)
+        _check_identity(root, identity, wanted, check_lanes, claim, needs_host, action, manual_grant, root_wide=not recovery)
         _same_writer(identity, outer)
     if len(covered) == len(wanted) and reentrant_ok:
         yield held[(scope, covered[0])]                      # nested call inside a guard that already covers all of these targets
         return
     fresh = tuple(t for t in wanted if (scope, t) not in held)
     if not outer:
-        _check_identity(root, identity, wanted, check_lanes, claim, needs_host, action, manual_grant)
+        _check_identity(root, identity, wanted, check_lanes, claim, needs_host, action, manual_grant, root_wide=not recovery)
     locks: list[_TargetLock] = []
     holds: list[str] = []
     owned: list[str] = []
     journal = journal and not recovery
-    guard = Guard(root=root, targets=wanted, action=action, identity=identity, recovery=recovery)
+    guard = Guard(root=root, targets=wanted, action=action, identity=identity, recovery=recovery,
+                  maintenance=not claim and not recovery and not (identity is not None and identity.is_execution))
     ticket = active_ticket()
     if ticket is not None and not recovery:
         _ticket_gate("新的共享子动作")                          # a project action's sub-actions start only after the shared side re-read its registration
@@ -926,7 +1405,7 @@ def guarded(root: Path, targets: Iterable[str], *, action: str, identity: Writer
             _claim_hold(root, target)
             holds.append(target)
             owned.append(target)
-        _check_identity(root, identity, wanted, check_lanes, claim, needs_host, action, manual_grant)      # again under the lock: the answer may have changed while waiting
+        _check_identity(root, identity, wanted, check_lanes, claim, needs_host, action, manual_grant, root_wide=not recovery)      # again under the lock: the answer may have changed while waiting
         if not recovery:                                      # project actions are dateless and judged whatever the journal flag: yesterday, another generation,
             _refuse_if_project_pending(root, fresh, own=ticket.binding.key if ticket else None, what=f"目标 {', '.join(fresh)[:120]} ")   # a direct caller
         for target in fresh if journal else ():
@@ -943,6 +1422,7 @@ def guarded(root: Path, targets: Iterable[str], *, action: str, identity: Writer
                                    "lane": identity.lane if identity else "", "runKey": identity.run_key if identity else "",
                                    "actor": identity.actor if identity else "", "pid": os.getpid(), "host": socket.gethostname(),
                                    "os": os.name, "start": _start_token(os.getpid()), "detail": detail[:200],
+                                   "authority": list({tuple(sorted(r.items())): r for r in _records()[mark:]}.values()),      # r9: the host's records this write rests on
                                    **({"project": ticket.binding.key} if ticket is not None else {})})
         if ticket is not None and not recovery and fresh:
             _record_scope(ticket, {"action": action, "targets": list(wanted)}, fresh)
@@ -957,14 +1437,14 @@ def guarded(root: Path, targets: Iterable[str], *, action: str, identity: Writer
                     if not guard.began:                      # nothing reached the outside: the intent is withdrawn, not left pending
                         guard._write_event({"event": "final", "outcome": "NOT_ATTEMPTED", "evidence": "写入前失败，没有副作用"})
                         guard.settled = True
-                    elif guard.effects:                      # failed after side effects: a read-back that proves a clean roll-back (or a full effect) closes it
+                    elif guard.own_effects():                # failed after side effects: a read-back that proves a clean roll-back (or a full effect) closes it
                         outcome, evidence = check_effects(guard.effects)
                         if outcome in ("APPLIED", "NOT_APPLIED"):
                             guard.settle(outcome, "失败后回读：" + evidence)
             raise
         else:
             if not guard.settled and journal:
-                if guard.effects:
+                if guard.own_effects():
                     guard.settle_from_effects()
                 elif not guard.began:
                     guard._write_event({"event": "final", "outcome": "NOT_ATTEMPTED", "evidence": "没有发生写入"})
@@ -1028,12 +1508,28 @@ def status(root: Path, targets: Iterable[str]) -> dict[str, Any]:
     return {t: {"pending": pending_intents(Path(root), t), "events": len(read_journal(Path(root), t))} for t in targets}
 
 
+def preflight(root: Path, targets: Iterable[str], *, action: str, identity: WriterIdentity | None = None) -> None:
+    """Refuse *now*, with no lock taken and nothing written, a writer that ``guarded`` would refuse at entry (identity / generation / authority /
+    unknown in-flight state). For a long operation whose reads and waiting are outside the lock and whose only write is the later guarded
+    persist: the refusal must come before the operation does anything else, and the persist guard re-checks everything again under the lock."""
+    root = Path(root)
+    if action.split(":", 1)[0] in RETIRED_ACTIONS:
+        raise GuardRefused("ACTION_RENAMED", f"授权动作名 {action.split(':', 1)[0]} 已停用")
+    wanted = _normalise(targets)
+    _check_identity(root, identity or current_identity(), wanted, sorted({*_lanes_of(wanted)}), False, False, action, None)
+
+
+GUARDED_CALLS: dict[str, list[Callable[..., Any]]] = {}      # r8: every public writer decorated with ``guarded_call``, by action name (the policy tests walk it)
+
+
 def guarded_call(name: str, *, layout_of: Callable[[dict[str, Any]], Any], targets_of: Callable[[dict[str, Any]], Iterable[str]],
                  wait: float = DEFAULT_WAIT_SECONDS):
     """Decorator for a public writer (called by the CLI or directly): its stable targets are held until it returns and its read-backs match.
 
     ``layout_of(arguments)`` gives the business layout (its ``root`` carries ``运行记录/写入保护``), ``targets_of(arguments)`` the targets.
     Arguments the writer itself would reject (no layout, no target, no such root) are passed through so its own error is reported."""
+    takes_locked = "locked" in inspect.signature(targets_of).parameters      # a resolver that distinguishes the first (tolerant) resolution from the one under the lock
+
     def decorate(function):
         signature = inspect.signature(function)
 
@@ -1044,18 +1540,27 @@ def guarded_call(name: str, *, layout_of: Callable[[dict[str, Any]], Any], targe
                 bound.apply_defaults()
                 runtime = Path(layout_of(bound.arguments).root) / "运行记录"
                 targets = list(targets_of(bound.arguments))
-            except Exception:  # noqa: BLE001 - not guardable here: the function reports its own bad arguments
+            except GuardRefused:
+                raise
+            except OSError as error:       # r8: the first resolution met an I/O failure: the call's scope is unknown, so no write function is started without its lock
+                raise GuardRefused("TARGET_DRIFT", f"无法解析本次调用要写的目标（{error.__class__.__name__}）：范围未知，不启动写入、不放行，重试即可") from error
+            except Exception:  # noqa: BLE001 - not guardable here: bad arguments (missing / ill-typed / unknown layout): the function reports its own error before any write
                 return function(*args, **kwargs)
             if not runtime.parent.is_dir() or not targets:
                 return function(*args, **kwargs)
             with guarded(runtime, targets, action=f"{name}:{os.urandom(6).hex()}", wait=wait):
                 try:                                                       # what the call resolves to may have changed while it waited: lock any addition too
-                    more = [t for t in targets_of(bound.arguments) if t not in targets]
-                except Exception:  # noqa: BLE001
-                    more = []
+                    resolved = targets_of(bound.arguments, locked=True) if takes_locked else targets_of(bound.arguments)
+                except GuardRefused:
+                    raise
+                except Exception as error:  # noqa: BLE001 - r7: what the call targets can no longer be resolved under the lock: unknown, not "unchanged"
+                    raise GuardRefused("TARGET_DRIFT", f"锁内无法重新解析本次调用的目标（{error.__class__.__name__}）：按未知拒绝，未写入，重试即可") from error
+                more = [t for t in resolved if t not in targets]
                 if more:                                                   # the mapping changed between the first resolution and the lock: it was decided on stale facts
                     raise GuardRefused("TARGET_DRIFT", f"锁内重新解析出调用之外的目标 {more[0]}（所选 RWID/案号映射在加锁期间变了）：未写入，重试即可")
                 return function(*args, **kwargs)
+        wrapper.guarded_call_name = name
+        GUARDED_CALLS.setdefault(name, []).append(wrapper)
         return wrapper
     return decorate
 
@@ -1288,17 +1793,24 @@ def all_pending_project_actions(root: Path) -> list[PendingProjectAction]:
     for path in sorted(folder.glob("*.jsonl")):
         try:
             raw = path.read_bytes()
-        except OSError:
-            continue
+        except OSError as error:           # r8: a journal that cannot be read may hold the pending action this scan exists to find - never "none"
+            raise GuardRefused("JOURNAL_UNREADABLE", f"{path.name} 读不出（{error.__class__.__name__}），不能判断是否有项目未决动作，须人工对账") from error
         if b'"project_intent"' not in raw and b'"project_scope"' not in raw:
             continue
-        for line in raw.split(b"\n"):
+        pieces = raw.split(b"\n")
+        for number, line in enumerate(pieces):
             if b'"project_' not in line:
                 continue
             try:
                 event = json.loads(line.decode("utf-8"))
-            except (ValueError, UnicodeError):
-                continue
+            except (ValueError, UnicodeError) as error:
+                if number == len(pieces) - 1:                 # a torn last line is an append that never became durable (as in ``read_journal``)
+                    continue
+                raise GuardRefused("JOURNAL_UNREADABLE", f"{path.name} 第 {number + 1} 行损坏，不能判断是否有项目未决动作，须人工对账") from error
+            if not isinstance(event, dict):
+                raise GuardRefused("JOURNAL_UNREADABLE", f"{path.name} 第 {number + 1} 行不是事件记录，不能判断是否有项目未决动作，须人工对账")
+            if event.get("event") in ("project_intent", "project_scope") and ("binding" not in event or "pkey" not in event):
+                raise GuardRefused("JOURNAL_UNREADABLE", f"{path.name} 第 {number + 1} 行是缺 binding/pkey 的项目记录，不能判断是否有项目未决动作，须人工对账")
             if event.get("event") in ("project_intent", "project_scope") and "binding" in event and event["pkey"] not in found:
                 pending = _pending_from(Path(root), event)
                 if pending is not None:

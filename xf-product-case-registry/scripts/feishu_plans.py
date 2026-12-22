@@ -68,12 +68,12 @@ def write_protection(ledger: sync.Ledger, base: str, table_id: str, record_id: s
     """Why the write gate would refuse this target, or None. Same three protections ``feishu-source-sync`` applies
     before any external call, checked at planning time so one protected record does not stop its whole batch."""
     record_key, create_key = sync.Ledger.target_key(base, table_id, record_id), sync.Ledger.target_key(base, table_id, "create:" + stable_key)
+    if any(isinstance(e, dict) and e.get("event") == "human_release" and not e.get("userAcceptance") for key in (record_key, create_key) for e in ledger.events(key)):
+        return "历史 human_release 未获用户风险接受，保护继续，不写"          # r8: named first - a release nobody accepted is also what leaves an orphan event BLOCKED
     if ledger.state(record_key)["state"] == "BLOCKED":
         return "该目标账本仍未决(BLOCKED)，先对账"
     if ledger.state(create_key)["state"] == "BLOCKED":
         return "同案稳定键的创建仍未决(BLOCKED)，先对账"
-    if any(e.get("event") == "human_release" and not e.get("userAcceptance") for key in (record_key, create_key) for e in ledger.events(key)):
-        return "历史 human_release 未获用户风险接受，保护继续，不写"
     return None
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib
 import json
@@ -2143,6 +2144,22 @@ def add_workspace_resolution_options(command: argparse.ArgumentParser) -> None:
     )
 
 
+MAINTENANCE_OPTION_HELP = ("r8 人工维护授权：对业务根真实写入的命令，若不是受管执行（--run-key），须出示宿主（网关）出具的 HostAuthority 授权记录号（r9：终端键入确认语的自签已关闭）；"
+                           "没有授权的人工写入一律拒绝，无论当时有无在途执行")
+
+
+def _add_maintenance_option(parser: argparse.ArgumentParser) -> None:
+    """r8: every leaf command accepts ``--maintenance-authorization`` (read-only commands ignore it); the write guard decides whether a write needs it."""
+    actions = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    if not actions:
+        if parser.prog.split()[-1:] and not any("--maintenance-authorization" in a.option_strings for a in parser._actions):
+            parser.add_argument("--maintenance-authorization", default=None, metavar="ID", help=MAINTENANCE_OPTION_HELP)
+        return
+    for action in actions:
+        for child in dict.fromkeys(action.choices.values()):
+            _add_maintenance_option(child)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="消防产品案卷 CaseImportManifestV2 工具")
     parser.add_argument("--version", action="version", version=VERSION)
@@ -2692,7 +2709,7 @@ def build_parser() -> argparse.ArgumentParser:
     nightly.add_argument("--date", help="运行日期 YYYY-MM-DD；begin 取当前上海日期")
     nightly.add_argument("--trigger", default="manual", choices=["scheduled", "manual"])
     nightly.add_argument("--actor", default="")
-    nightly.add_argument("--authorization", default="", help="begin（人工触发或手工运行）：独立人工授权标识，由 write-guard authorize-manual 在交互终端签发；触发标签 manual 本身不授予任何写权限")
+    nightly.add_argument("--authorization", default="", help="begin（人工触发或手工运行）、bind-end（不是该执行自己的运行键时）、finish --refresh-stats（修订已收尾运行的统计）：宿主（网关）出具的人工授权记录号（r9：终端自签已关闭）；触发标签 manual 本身不授予任何写权限")
     nightly.add_argument("--stage")
     nightly.add_argument("--status")
     nightly.add_argument("--case")
@@ -2713,7 +2730,7 @@ def build_parser() -> argparse.ArgumentParser:
     nightly.add_argument("--receipt", help="bind/bind-end：派发入口为这次执行写的回执路径")
     nightly.add_argument("--runner-pid", type=int, help="bind：派发入口进程号")
     nightly.add_argument("--runner", default="claude-exec")
-    nightly.add_argument("--run-key", default="", help="写入类动作（checkpoint/finish/observe/coverage/delay-cause…）：本会话 bind 返回的执行运行键；运行通道有未结束的绑定执行时，匿名写入被拒绝")
+    nightly.add_argument("--run-key", default="", help="写入类动作（checkpoint/finish/observe/coverage/delay-cause…）：本会话 bind 返回的执行运行键；运行通道有未结束的绑定执行时，匿名写入被拒绝。bind-end：被结束的那次执行自己的运行键（与 --authorization 二选一，匿名结束一律拒绝）；飞书云写入同样必须带")
     nightly.add_argument("--note", default="")
     nightly.add_argument("--state", help="bind-end：ENDED/ENDED_ERROR/LOST")
     add_workspace_resolution_options(nightly)
@@ -2985,6 +3002,7 @@ def build_parser() -> argparse.ArgumentParser:
     guard.add_argument("--parent-stopped", action="store_true", help="已核实原写入进程已停止")
     guard.add_argument("--children-stopped", action="store_true", help="已核实原写入进程的子进程也已停止")
     guard.set_defaults(func=write_guard_command)
+    _add_maintenance_option(parser)
     return parser
 
 
@@ -3237,7 +3255,7 @@ def nightly_command(args: argparse.Namespace) -> None:
                                        window=tuple(args.window) if args.window else None)
         elif args.action == "finish":
             result = module.finish(root, day or today, summary=args.summary, evidence_dir=_evidence_dir(args, module.split_run_key(day or today)[0]),
-                                   refresh_stats=args.refresh_stats)
+                                   refresh_stats=args.refresh_stats, authorization=args.authorization)
         elif args.action == "status":
             result = module.status(root, day, evidence_dir=_evidence_dir(args, module.split_run_key(day or today)[0]))
             result["observationQueue"] = module.queue_summary(root, today=today)
@@ -3262,7 +3280,7 @@ def nightly_command(args: argparse.Namespace) -> None:
         elif args.action == "bind-end":
             if not (args.receipt and args.state and args.date):
                 raise RegistryError("bind-end 需要 --date、--receipt、--state")
-            result = module.bind_end(root, day, receipt=args.receipt, state=args.state, detail=args.detail)
+            result = module.bind_end(root, day, receipt=args.receipt, state=args.state, detail=args.detail, run_key=args.run_key, authorization=args.authorization)
         elif args.action == "executions":
             result = {"today": today, "openExecutions": module.open_executions(root)}
         elif args.action == "timeline":
@@ -3324,13 +3342,9 @@ def write_guard_command(args: argparse.Namespace) -> None:
         print(json.dumps({"targets": args.target, "pendingProjectActions": [p.as_dict() for p in pending], "externalCalls": "none"}, ensure_ascii=False, indent=2))
         return
     if args.action == "authorize-manual":
-        if not (args.lane and args.operator and args.reason):
-            raise RegistryError("authorize-manual 需要 --lane、--operator、--reason")
-        confirmation = guard.confirm_on_terminal(args.lane)             # refuses a pipe, a scheduler or an agent subprocess: only a person at a terminal
-        record = guard.issue_manual_authorization(runtime, lane=args.lane, operator=args.operator, reason=args.reason, confirmation=confirmation,
-                                                  ttl_seconds=int(args.ttl_minutes) * 60, actions=args.allow_action or ("*",), targets=args.allow_target or ("*",))
-        print(json.dumps({k: record[k] for k in ("id", "lane", "operator", "issuedAt", "expiresAt", "actions", "targets")}, ensure_ascii=False, indent=2))
-        return
+        # r9: closed. A confirmation phrase typed at a terminal is typed just as well by any agent that can run a command (a pty is enough), so it
+        # would make the agent the signer of its own authorisation. A person's authorisation is only the trusted host's HostAuthority record.
+        raise guard.GuardRefused("MANUAL_SELF_SIGN_CLOSED", "终端键入确认语的自签授权已关闭：任何能跑命令的代理都能自己键入，等于代理自签。T07 人工授权只认宿主出具的 HostAuthority 记录，请经宿主（网关）取得授权记录号后用 --maintenance-authorization / --authorization 出示")
     if args.action in ("revoke-manual", "show-manual"):
         if not args.authorization:
             raise RegistryError(f"{args.action} 需要 --authorization")
@@ -3341,12 +3355,14 @@ def write_guard_command(args: argparse.Namespace) -> None:
     if args.action == "release-hold":
         if len(args.target) != 1 or not args.original_writer:
             raise RegistryError("release-hold 需要恰好一个 --target 和 --original-writer（形如 nt/主机名#pid，见拒绝信息）")
+        guard.require_maintenance_credential(runtime, "guard.release-hold", [args.target[0]])
         proof = guard.StopProof(args.original_writer, bool(args.parent_stopped), bool(args.children_stopped))
         owner = guard.clear_foreign_hold(runtime, args.target[0], proof)
         print(json.dumps({"target": args.target[0], "released": owner, "externalCalls": "none"}, ensure_ascii=False, indent=2))
         return
     if len(args.target) != 1 or not args.intent:
         raise RegistryError("reconcile 需要恰好一个 --target 和 --intent")
+    guard.require_maintenance_credential(runtime, "guard.reconcile", [args.target[0]])
     proof = None
     if args.original_writer:
         proof = guard.StopProof(args.original_writer, bool(args.parent_stopped), bool(args.children_stopped))
@@ -3360,6 +3376,11 @@ def _write_identity(args: argparse.Namespace) -> Any:
     write_guard = importlib.import_module(f"{__package__}.write_guard" if __package__ else "write_guard")
     nightly = importlib.import_module(f"{__package__}.nightly" if __package__ else "nightly")
     run_key = getattr(args, "run_key", "") or ""
+    if getattr(args, "action", "") == "bind-end" and getattr(getattr(args, "func", None), "__name__", "") == "nightly_command":
+        # r5: ``bind-end`` presents the key of the execution it ends as a *parameter* (checked inside ``bind_end`` against that very execution),
+        # not as the session's writing identity: the identity of a landing is re-checked for a current generation, and an execution that is
+        # already finished or paused is exactly what a bind-end closes.
+        return write_guard.WriterIdentity(actor=getattr(args, "actor", "") or "cli") if getattr(args, "actor", "") else None
     if not run_key:
         return write_guard.WriterIdentity(actor=getattr(args, "actor", "") or "cli") if getattr(args, "actor", "") else None
     try:
@@ -3882,6 +3903,27 @@ def retired_name(raw: list[str]) -> str | None:
     return None
 
 
+ORGANIZATION_STAGES = ("inventory_command", "ocr_command", "split_command", "normalize_images_command", "normalize_office_command", "compose_command",
+                       "source_facts_ingest_command")
+
+
+def _organization_guard(args: argparse.Namespace, write_guard: Any) -> Any:
+    """r8: the organisation stages of one case (inventory, OCR, split, normalise, compose, source facts) write into its work folder and move its
+    state in the waterline. In the configured workspace each runs as one guarded write on ``case:<项目号>`` - a bound execution or a maintenance
+    authorisation is needed before the first file, and the waterline writes inside it are covered by the same authorisation."""
+    if getattr(getattr(args, "func", None), "__name__", "") not in ORGANIZATION_STAGES or not getattr(args, "workspace_required", False) or not getattr(args, "work_dir", None):
+        return contextlib.nullcontext()
+    try:
+        resolved = resolve_local_case_workspace(args, Path(args.work_dir).resolve())
+    except RegistryError:
+        return contextlib.nullcontext()                      # the stage reports its own unresolvable workspace before it writes
+    if resolved is None:
+        return contextlib.nullcontext()
+    _workspace, layout, project = resolved
+    return write_guard.guarded(Path(layout.root) / "运行记录", [write_guard.target_key("case", project)],
+                               action=f"organize.{args.command}:{os.urandom(6).hex()}")
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_utf8()
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -3894,10 +3936,11 @@ def main(argv: list[str] | None = None) -> int:
     outcome = "FAILED"
     write_guard = importlib.import_module(f"{__package__}.write_guard" if __package__ else "write_guard")
     try:
-        with write_guard.session(_write_identity(args)):
+        with write_guard.session(_write_identity(args)), write_guard.authorized(getattr(args, "maintenance_authorization", None)), _organization_guard(args, write_guard):
             args.func(args)
         outcome = "COMPLETED"
     except write_guard.GuardRefused as error:
+        outcome = "REFUSED"
         print(f"ERROR: 写入保护拒绝（{error.code}）：{error.message or error}；未发生写入或原动作效果待核，先只读回读再处理，不重放", file=sys.stderr)
         return 5
     except RegistryError as error:
@@ -3909,7 +3952,8 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     finally:
         try:
-            record_command_timing(args, started_at, time.monotonic() - started, outcome)
+            if outcome != "REFUSED":                      # r8: a refused command wrote nothing - not even its timing record
+                record_command_timing(args, started_at, time.monotonic() - started, outcome)
         except (RegistryError, ReportingError, OSError, ValueError):
             print("计时记录未保存；业务结果未回滚，历史缺失耗时仍为未知", file=sys.stderr)
     return 0

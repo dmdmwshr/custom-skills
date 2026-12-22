@@ -182,7 +182,7 @@ def retire(
         log.mkdir(parents=True, exist_ok=True)
         (log / "before.json").write_text(json.dumps({"live": {k: sorted(v) for k, v in live.items()}, "expected": expected}, ensure_ascii=False, indent=1), encoding="utf-8")
     results: list[dict[str, Any]] = []
-    with ledger.locks(list(keys.values()), run_id):
+    with ledger.locks(list(keys.values()), run_id, kind=sync.RETIRE_ACTION):
         for table in ORDER:
             ids = targets[table]
             if not ids:

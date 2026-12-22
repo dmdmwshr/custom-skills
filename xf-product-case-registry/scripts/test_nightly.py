@@ -16,6 +16,12 @@ import scripts.write_guard as write_guard
 T = lambda text: datetime.fromisoformat(text).replace(tzinfo=nightly.SHANGHAI)  # noqa: E731
 
 
+def end_run(root, day, *, receipt, state, **kwargs):
+    """Test helper (r5): end the execution the receipt names, presenting that execution's own run key (``bind-end`` refuses anonymous callers)."""
+    items = [i for i in (nightly._load(nightly._run_dir(root, day) / "run.json", None) or {}).get("executions", []) if i["receipt"] == receipt]
+    return nightly.bind_end(root, day, receipt=receipt, state=state, run_key=nightly.execution_key(items[-1]) if items else "", **kwargs)
+
+
 def _full(day, **change):
     report = {"dateField": "检查日期", "scopeFrom": "2026-01-01", "scopeTo": day, "unregistered": [],
               "entries": {name: {"total": 3, "rows": 3, "complete": True, "observedAt": day + "T02:10:00+08:00"} for name in nightly.COVERAGE_ENTRIES}}
@@ -193,9 +199,9 @@ def test_the_executing_session_binds_itself_to_the_run_and_only_that_execution_i
     again = nightly.begin(tmp_path, now=T("2026-11-14T02:00:00"))                               # 次晚：监督者看到的是这次绑定，不是别处的最新回执
     assert [(e["date"], e["sessionId"], e["runnerPid"]) for e in again["openExecutions"]] == [("2026-11-13", "s-1", 11)]
     with pytest.raises(nightly.NightlyError, match="没有绑定这份回执"):
-        nightly.bind_end(tmp_path, "2026-11-13", receipt="/runs/other-project.json", state="ENDED")
-    assert nightly.bind_end(tmp_path, "2026-11-13", receipt="/runs/a-11.json", state="ENDED", now=T("2026-11-14T02:00:30"))["status"] == "RECORDED"
-    assert nightly.bind_end(tmp_path, "2026-11-13", receipt="/runs/a-11.json", state="LOST")["status"] == "ALREADY_ENDED"
+        end_run(tmp_path, "2026-11-13", receipt="/runs/other-project.json", state="ENDED")
+    assert end_run(tmp_path, "2026-11-13", receipt="/runs/a-11.json", state="ENDED", now=T("2026-11-14T02:00:30"))["status"] == "RECORDED"
+    assert end_run(tmp_path, "2026-11-13", receipt="/runs/a-11.json", state="LOST")["status"] == "ALREADY_ENDED"
     resumed = nightly.bind(tmp_path, "2026-11-13", session_id="s-1", receipt="/runs/b-12.json", runner_pid=12)   # 同一会话续接是新的一次执行
     assert resumed["status"] == "BOUND" and [e["receipt"] for e in nightly.open_executions(tmp_path)] == ["/runs/b-12.json"]
 
@@ -483,7 +489,7 @@ def _ended(tmp_path, day, gap_minutes, count=3):
     for n in range(1, count + 1):
         with _me(tmp_path, day):
             nightly.checkpoint(tmp_path, day, stage="organize", status="done", case=f"C-{n}", now=T(day + "T02:00:00") + timedelta(minutes=gap_minutes * n))
-    nightly.bind_end(tmp_path, day, receipt=f"/runs/{day}.json", state="ENDED", now=T(day + "T05:00:00"))
+    end_run(tmp_path, day, receipt=f"/runs/{day}.json", state="ENDED", now=T(day + "T05:00:00"))
 
 
 @pytest.mark.parametrize("gap, expected", [(10, 30), (45, 45), (90, 60)])
@@ -802,13 +808,23 @@ def test_a_late_scheduled_start_needs_a_proven_cause_and_a_manual_start_has_no_e
     assert again["cause"] == "改因" and again["history"][0]["cause"] == "自动化 08:10 才触发"
 
 
+def _dead_pid() -> int:
+    """The pid of a process that has really exited (nothing in the process table)."""
+    import subprocess
+    import sys
+
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    return child.pid
+
+
 def test_a_run_left_running_after_its_executions_ended_is_shown_as_interrupted_and_a_second_execution_is_a_takeover(tmp_path):
     day = "2026-11-13"
     nightly.begin(tmp_path, now=T(day + "T01:56:37"), trigger="scheduled")
     assert nightly.run_view(tmp_path, day)["derivedStatus"] == "RUNNING_UNBOUND"
-    nightly.bind(tmp_path, day, session_id="s1", receipt="/r/1.json", runner_pid=11, now=T(day + "T01:56:40"))
+    nightly.bind(tmp_path, day, session_id="s1", receipt="/r/1.json", runner_pid=_dead_pid(), now=T(day + "T01:56:40"))      # r7: a pid whose process table entry is unreadable (EPERM) is unknown, not gone
     assert nightly.run_view(tmp_path, day)["derivedStatus"] == "ACTIVE"
-    nightly.bind_end(tmp_path, day, receipt="/r/1.json", state="LOST", detail="进程消失", now=T(day + "T09:14:18"))
+    end_run(tmp_path, day, receipt="/r/1.json", state="LOST", detail="进程消失", now=T(day + "T09:14:18"))
     view = nightly.run_view(tmp_path, day)
     assert view["storedStatus"] == "RUNNING" and view["derivedStatus"] == "INTERRUPTED_UNFINISHED" and view["takeovers"] == []
     assert nightly.begin(tmp_path, now=T("2026-11-14T02:05:00"), trigger="scheduled")["earlierUnfinished"][0]["derivedStatus"] == "INTERRUPTED_UNFINISHED"
@@ -1095,7 +1111,7 @@ def test_a_finished_regular_night_gets_an_extra_manual_run_in_its_own_record_and
     nightly.bind(root, key, session_id="s-m1", receipt="r-m1.json", runner_pid=11)
     assert [e["date"] for e in nightly.open_executions(root)] == [key]                      # 默认 supervisor 的 openExecutions 看得见手工运行
     _lane_done(root, key)                                                                    # 没有重做当日已验的每周覆盖，也能收尾
-    nightly.bind_end(root, key, receipt="r-m1.json", state="ENDED")
+    end_run(root, key, receipt="r-m1.json", state="ENDED")
     finished = nightly.finish(root, key, evidence_dir=str(tmp_path / "手工证据"))
     assert finished["status"] == "FINISHED" and nightly.open_executions(root) == []
     assert _bytes(root, day) == regular                                                      # 原日 run.json、checkpoints 字节不变
@@ -1116,7 +1132,7 @@ def test_a_manual_run_is_serialized_against_unfinished_runs_open_executions_and_
         nightly.finish(root, day)
     with pytest.raises(nightly.NightlyError, match="未记终态的绑定执行"):
         nightly.begin(root, now=T(day + "T10:00:00"), manual="m1")                               # 常规执行没记终态：不交叉
-    nightly.bind_end(root, day, receipt="r.json", state="ENDED")
+    end_run(root, day, receipt="r.json", state="ENDED")
     nightly.begin(root, now=T(day + "T10:00:00"), manual="m1")
     with pytest.raises(nightly.NightlyError, match="已有未结束的手工运行"):
         nightly.begin(root, now=T(day + "T10:05:00"), manual="m2")                               # 另一条手工运行未结束
@@ -1211,7 +1227,7 @@ def test_a_manual_resume_is_refused_while_its_own_binding_is_open_and_allowed_af
     nightly.bind(root, key, session_id="s", receipt="r.json", runner_pid=7)
     with pytest.raises(nightly.NightlyError, match="已有未记终态的绑定执行"):
         nightly.begin(root, now=T(day + "T10:30:00"), manual="m1")
-    nightly.bind_end(root, key, receipt="r.json", state="ENDED")                                # 进程异常退出后经对账记终态，才续办
+    end_run(root, key, receipt="r.json", state="ENDED")                                # 进程异常退出后经对账记终态，才续办
     assert nightly.begin(root, now=T(day + "T10:40:00"), manual="m1")["status"] == "RESUME"
 
 
@@ -1256,7 +1272,7 @@ def test_only_one_execution_can_bind_a_manual_run_even_when_two_processes_race_a
     winner = nightly.open_executions(root)[0]
     again = nightly.bind(root, key, session_id=winner["sessionId"], receipt=winner["receipt"], runner_pid=winner["runnerPid"])
     assert again["status"] == "ALREADY_BOUND"                                                      # 同会话同回执幂等
-    nightly.bind_end(root, key, receipt=winner["receipt"], state="ENDED")
+    end_run(root, key, receipt=winner["receipt"], state="ENDED")
     assert nightly.bind(root, key, session_id="s9", receipt="r9.json", runner_pid=109)["status"] == "BOUND"   # 已终态后续办可绑定新回执
     assert len(nightly.open_executions(root)) == 1
 
@@ -1264,11 +1280,12 @@ def test_only_one_execution_can_bind_a_manual_run_even_when_two_processes_race_a
 def test_a_regular_night_keeps_binding_a_resumed_session_with_a_new_receipt(tmp_path):
     root, day = tmp_path / "运行记录", "2026-11-19"
     nightly.begin(root, now=T(day + "T02:00:00"), trigger="scheduled")
-    nightly.bind(root, day, session_id="s", receipt="r1.json", runner_pid=5)
-    if nightly._pid_alive(5) is None:              # an interpreter that cannot look at processes (Windows Python) cannot prove the old runner gone
+    dead = _dead_pid()                             # r7: a pid the Windows API answers "access denied" for (such as 5) is unknown, not gone
+    nightly.bind(root, day, session_id="s", receipt="r1.json", runner_pid=dead)
+    if nightly._pid_alive(dead) is None:           # an interpreter that cannot look at processes (Windows Python) cannot prove the old runner gone
         with pytest.raises(write_guard.GuardRefused, match="ORIGINAL_WRITER_NOT_PROVEN_STOPPED"):
             nightly.bind(root, day, session_id="s", receipt="r2.json", runner_pid=6)
-        nightly.bind_end(root, day, receipt="r1.json", state="LOST", detail="supervisor saw the runner gone")      # what the supervisor passes
+        end_run(root, day, receipt="r1.json", state="LOST", detail="supervisor saw the runner gone")      # what the supervisor passes
     assert nightly.bind(root, day, session_id="s", receipt="r2.json", runner_pid=6)["status"] == "BOUND"
 
 

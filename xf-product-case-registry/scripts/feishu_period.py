@@ -30,6 +30,11 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+try:
+    from . import write_guard
+except ImportError:  # run as a script
+    import write_guard  # type: ignore[no-redef]
+
 try:   # package import (tests) or script directory (installed copy)
     from . import feishu_source_sync as sync
 except ImportError:  # pragma: no cover - script layout
@@ -619,8 +624,10 @@ def save_baseline(directory: Path, baseline: dict[str, Any]) -> None:
     path = Path(directory) / BASELINE_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + ".tmp")
+    text = json.dumps(baseline, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
+    write_guard.note_replace(path, text.encode("utf-8"))        # r9: the landing is where an authorisation's round is claimed and re-verified
     with temp.open("w", encoding="utf-8") as stream:
-        stream.write(json.dumps(baseline, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+        stream.write(text)
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temp, path)
@@ -670,7 +677,11 @@ def run(*, contract: dict[str, Any], base: str, transport: Any, business_root: P
             else:
                 report["stamp"] = {"wouldStamp": [u["key"] for u in outcome["updates"]]}
             if execute:
-                save_baseline(baseline_dir, outcome["baseline"])
+                # r9 (r8 独验 S3): the period baseline decides later registration behaviour; it is a write of the data root like any other: a managed
+                # execution or a host-recorded authorisation, never anonymous - also when this pass changed no cloud row (so no ``apply`` ran before it).
+                with write_guard.guarded(Path(business_root) / "运行记录", [write_guard.target_key("feishu-period-baseline", "stamp")],
+                                         action=f"feishu-period.save-baseline:{uuid.uuid4().hex[:12]}", journal=False):
+                    save_baseline(baseline_dir, outcome["baseline"])
     return report
 
 

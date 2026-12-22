@@ -115,15 +115,20 @@ def _lane_guard(root: Path, name: str, targets: list[str], *, identity: Any = No
                                wait=LANE_WAIT_SECONDS, claim=claim, needs_host=needs_host, lanes=lanes, manual_grant=manual_grant)
 
 
-def _lane_guarded(name: str, *, claim: bool = False, needs_host: bool = False, who: Any = None):
-    """Decorator for ``function(root, day, ...)`` that changes ``day``'s run record. A missing record is left to the function's own error."""
+def _lane_guarded(name: str, *, claim: bool = False, needs_host: bool = False, who: Any = None, grant: Any = None):
+    """Decorator for ``function(root, day, ...)`` that changes ``day``'s run record. A missing record is left to the function's own error.
+
+    ``grant(day, args, kwargs)`` (r5) names the independent manual authorisation the call presents: ``None`` = the call needs none, a string
+    (``""`` = none given) = the call is a manual-authority write and the guard verifies it at entry (``NO_MANUAL_AUTHORIZATION`` when empty)."""
     def decorate(function):
         @functools.wraps(function)
         def wrapper(root: Path, day: str, *args: Any, **kwargs: Any):
             if not (_run_dir(root, day) / "run.json").is_file():
                 return function(root, day, *args, **kwargs)
             identity = who(day, args, kwargs) if who else None
-            with _lane_guard(root, name, [write_guard.lane_target(day)], identity=identity, claim=claim, needs_host=needs_host):
+            manual_grant = grant(day, args, kwargs) if grant else None
+            with _lane_guard(root, name, [write_guard.lane_target(day)], identity=identity, claim=claim or manual_grant is not None, needs_host=needs_host,
+                             manual_grant=manual_grant):
                 return function(root, day, *args, **kwargs)
         return wrapper
     return decorate
@@ -334,8 +339,16 @@ def _earlier_unfinished(root: Path, before: str, *, skip: str = "") -> list[dict
 def _attach_authorization(root: Path, run: dict[str, Any], authorization: str) -> None:
     """Record which independent authorisation this person-started run runs under (the verifier re-reads the record on every write)."""
     if authorization:
-        grant = write_guard.load_manual_grant(root, authorization)
-        run["manualAuthorization"] = {"id": grant["id"], "digest": grant["digest"], "operator": grant["operator"], "issuedAt": grant["issuedAt"]}
+        stored: dict[str, Any] = {"id": authorization}
+        try:                                                    # a record file is only the reference host's; any other host keeps its records elsewhere
+            grant = write_guard.load_manual_grant(root, authorization)
+            stored.update(digest=grant["digest"], operator=grant["operator"], issuedAt=grant["issuedAt"])
+        except write_guard.GuardRefused:
+            pass
+        host = write_guard.last_host_record("manual")           # r9: the host record this authorisation was accepted on (record id, source, message id, generation)
+        if host is not None:
+            stored["hostRecord"] = host
+        run["manualAuthorization"] = stored
 
 
 def _begin(root: Path, *, now: datetime | None = None, trigger: str = "scheduled", actor: str = "",
@@ -359,7 +372,7 @@ def _begin(root: Path, *, now: datetime | None = None, trigger: str = "scheduled
         while cursor.isoformat() < day:
             missed.append(cursor.isoformat())
             cursor += timedelta(days=1)
-    run = _load(path, None)
+    run = load_run(root, day)
     if run is not None and run.get("status") == "FINISHED":
         stats = with_stats(root, day, {}, evidence_dir=evidence_dir)         # 读取同一证据口径，不回显可能是旧口径的已存值，也不写盘
         return {"status": "ALREADY_FINISHED", "date": day, "finishedAt": run.get("finishedAt"), "wrote": False, **stats,
@@ -393,7 +406,7 @@ def _begin_manual(root: Path, *, now: datetime, trigger: str, actor: str, eviden
         raise NightlyError("--date 不带手工编号；编号用 --manual-run 给")
     key = f"{base}@{manual}"
     path = _run_dir(root, key) / "run.json"
-    run = _load(path, None)
+    run = load_run(root, key)
     if run is not None and run.get("status") == "FINISHED":
         stats = with_stats(root, key, {}, evidence_dir=evidence_dir)
         return {"status": "ALREADY_FINISHED", "date": key, "lane": run.get("lane"), "finishedAt": run.get("finishedAt"), "wrote": False, **stats}
@@ -485,10 +498,10 @@ def run_view(root: Path, day: str) -> dict[str, Any]:
     """One run in one place: expected/actual start and delay with its cause, every execution (a second one is a takeover and says
     why the earlier one ended), and a derived state that tells a finished interruption from a run that is really active. The stored
     ``status`` is never rewritten by this view; an old run left ``RUNNING`` after its executions ended shows as INTERRUPTED_UNFINISHED."""
-    run = _load(_run_dir(root, day) / "run.json", None)
+    run = load_run(root, day)
     if run is None:
         return {"date": day, "derivedStatus": "NO_RUN"}
-    executions = run.get("executions", [])
+    executions = executions_of(run)
     open_now = [e for e in executions if not e.get("endedAt")]
     stored = run.get("status")
     if stored != "RUNNING":
@@ -734,9 +747,14 @@ def discover_starts(root: Path, day: str) -> dict[str, Any]:
     return {"date": day, "entries": starts}
 
 
-@_lane_guarded("finish")
+def _refresh_grant(day: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | None:
+    """A statistics refresh edits the history of a FINISHED run: it is a manual-authority write (r5), a normal finish is not."""
+    return str(kwargs.get("authorization") or "") if kwargs.get("refresh_stats") else None
+
+
+@_lane_guarded("finish", grant=_refresh_grant)
 def finish(root: Path, day: str, *, summary: str = "", evidence_dir: str = "", refresh_stats: bool = False,
-           now: datetime | None = None) -> dict[str, Any]:
+           now: datetime | None = None, authorization: str = "") -> dict[str, Any]:
     path = _run_dir(root, day) / "run.json"
     run = _load(path, None)
     if run is None:
@@ -989,7 +1007,7 @@ def bind(root: Path, day: str, *, session_id: str, receipt: str, runner_pid: int
     """Bind the executing model session to this run. Same session and receipt again is a no-op; a resumed
     session comes with a new receipt and is a new execution."""
     path = _run_dir(root, day) / "run.json"
-    run = _load(path, None)
+    run = load_run(root, day)
     if run is None:
         raise NightlyError("该日期没有运行记录，先 begin")
     if not session_id.strip() or not receipt.strip() or runner_pid <= 0:
@@ -1015,29 +1033,51 @@ def bind(root: Path, day: str, *, session_id: str, receipt: str, runner_pid: int
     return {"status": "BOUND", "date": day, "execution": item}
 
 
-@_lane_guarded("bind-end", claim=True)
+def _bind_end_grant(day: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | None:
+    return str(kwargs["authorization"]) if kwargs.get("authorization") else None
+
+
+@_lane_guarded("bind-end", claim=True, grant=_bind_end_grant)
 @_under_begin_lock
-def bind_end(root: Path, day: str, *, receipt: str, state: str, detail: str = "", now: datetime | None = None) -> dict[str, Any]:
+def bind_end(root: Path, day: str, *, receipt: str, state: str, detail: str = "", now: datetime | None = None, run_key: str = "",
+             authorization: str = "") -> dict[str, Any]:
     """Record the observed end of one bound execution: ``ENDED`` (receipt is a complete result), ``ENDED_ERROR``
-    or ``LOST`` (runner gone without a readable receipt; its effects were reconciled by hand)."""
+    or ``LOST`` (runner gone without a readable receipt; its effects were reconciled by hand).
+
+    r5: the caller names who it is. Either the **run key of the very execution being ended** (the runner closing itself, or the host that
+    launched it: the key identifies the execution and needs no current generation, so a finished or paused lane still accepts it) or an
+    independent manual authorisation (``authorization``, verified by the guard for this lane, ``nightly.bind-end`` and the lane target).
+    An anonymous call (neither) is refused, and the runner-process checks below apply to both."""
     if state not in ("ENDED", "ENDED_ERROR", "LOST"):
         raise NightlyError("state 必须是 ENDED/ENDED_ERROR/LOST")
     path = _run_dir(root, day) / "run.json"
-    run = _load(path, None)
-    match = [item for item in (run or {}).get("executions", []) if item["receipt"] == receipt]
+    run = load_run(root, day)
+    match = [item for item in executions_of(run) if item["receipt"] == receipt]
     if not match:
         raise NightlyError("该运行没有绑定这份回执")
     item = match[-1]
+    if not authorization and (not run_key or run_key != execution_key(item)):
+        raise write_guard.GuardRefused("WRITER_IDENTITY_UNKNOWN", f"结束执行 {execution_key(item)} 须出示该执行自己的运行键（--run-key）或有效的人工授权（--authorization）：匿名结束拒绝")
     if item.get("endedAt"):
         return {"status": "ALREADY_ENDED", "date": day, "execution": item, "wrote": False}
     stopped = write_guard.execution_stopped(item)
-    if stopped is None and state == "LOST" and item.get("runnerPid") and os.name == "nt" and write_guard.process_exists(int(item["runnerPid"])) is False:
+    if stopped is None and item.get("runnerPid") and write_guard.on_windows() and write_guard.process_exists(int(item["runnerPid"])) is False:
         stopped = True                                    # Windows python cannot read the command line, but the OS can say the process no longer exists (a live or reused pid stays unproven)
     if item.get("runnerPid") and stopped is False:
         raise write_guard.GuardRefused("ORIGINAL_WRITER_NOT_PROVEN_STOPPED", f"执行 {execution_key(item)} 的派发进程仍在运行：先核实际停止再记终态")
+    if stopped is not True and not authorization:
+        # r6: the run key only selects the execution; it neither proves who the caller is nor that the runner stopped. Without an OS-proven
+        # stop the closer must be the trusted host (regular lane) / the lane's recorded manual authorisation (manual lane). A manual
+        # authorisation presented by the caller is its own independent authority (verified at the guard entry) and stays as in r5.
+        write_guard.verify_trusted_closer(root, day, run_key, f"nightly.bind-end:{os.urandom(4).hex()}", [write_guard.lane_target(day)])
     if state == "LOST" and stopped is not True:
         raise write_guard.GuardRefused("ORIGINAL_WRITER_NOT_PROVEN_STOPPED", f"执行 {execution_key(item)} 记 LOST 须先证明其派发进程已不存在（本机进程核对）；无法核对时保持原状，不记 LOST")
-    item.update(endedAt=(now or now_shanghai()).astimezone(SHANGHAI).isoformat(timespec="seconds"), endState=state)
+    item.update(endedAt=(now or now_shanghai()).astimezone(SHANGHAI).isoformat(timespec="seconds"), endState=state, endedAtNs=time.time_ns())
+    closed = run.setdefault("endedAuthorizations", [])       # r9: the authorisations of this round end with it - by number, not by comparing whole seconds
+    held = run.get("manualAuthorization") or {}
+    for number in (held.get("id"), (held.get("hostRecord") or {}).get("recordId"), authorization):
+        if number and number not in closed:
+            closed.append(str(number))
     if state == "LOST":      # 记录只说派发进程已不在：不证明其子进程已停写，也不证明原效果；这两项另由项目未决动作的认证停写证据与只读回读承担
         item["endProof"] = {"runnerStopped": True, "childrenProven": False, "effectsProven": False}
     if detail:
@@ -1073,11 +1113,132 @@ def execution_key(item: dict[str, Any]) -> str:
     return "e" + str(item["boundAt"]).replace("-", "").replace(":", "").replace("T", "")[:14] + "-" + str(item["sessionId"])[:8]
 
 
+class RunRecordUnknown(NightlyError):
+    """A run record that exists but cannot be trusted: unreadable, not a well-formed record, or changed while it was read (r7).
+    "Unknown" never reads as "no execution in flight"."""
+
+    code = "EXECUTION_STATE_UNKNOWN"
+
+
+END_STATES = frozenset({"ENDED", "ENDED_ERROR", "LOST"})
+_DAY_TEXT = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _time_ok(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        _parse_time(value)
+    except ValueError:
+        return False
+    return True
+
+
+def execution_problems(item: Any, *, strict_end: bool = True) -> list[str]:
+    """Why one stored execution entry is not a complete record (empty = well-formed). ``runnerPid`` and ``note`` may be absent."""
+    if not isinstance(item, dict):
+        return ["执行条目不是对象"]
+    problems = [f"执行条目缺少或不合法的 {name}" for name in ("sessionId", "receipt") if not isinstance(item.get(name), str) or not item[name].strip()]
+    if not _time_ok(item.get("boundAt")):
+        problems.append("执行条目缺少或不合法的 boundAt")
+    pid = item.get("runnerPid")
+    if pid is not None and (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0):
+        problems.append("执行条目的 runnerPid 不是正整数")
+    ended = item.get("endedAt")
+    if ended in (None, ""):
+        if item.get("endState") not in (None, ""):
+            problems.append("执行条目有 endState 却没有 endedAt（终态写了一半）")
+    else:
+        if not _time_ok(ended):
+            problems.append("执行条目的 endedAt 不是有效时刻")
+        if strict_end and item.get("endState") not in END_STATES:
+            problems.append("执行条目已记 endedAt 但 endState 缺失或不是 ENDED/ENDED_ERROR/LOST")
+    return problems
+
+
+def run_problems(run: Any, lane: str = "") -> list[str]:
+    """Why a parsed ``run.json`` is not a well-formed run record of ``lane`` (empty = well-formed). A new run that has no ``executions`` field
+    yet is well-formed (``begin`` writes it before any execution is bound); ``executions`` that is present but not a list is not."""
+    if not isinstance(run, dict):
+        return ["运行记录不是对象"]
+    problems: list[str] = []
+    base = lane.partition("@")[0]
+    day = run.get("date")
+    if not isinstance(day, str) or not _DAY_TEXT.match(day):
+        problems.append("运行记录缺少或不合法的 date")
+    elif lane and day != base:
+        problems.append(f"运行记录的 date（{day}）与所在通道 {lane} 不符")
+    if not isinstance(run.get("status"), str) or not run["status"]:
+        problems.append("运行记录缺少或不合法的 status")
+    if run.get("triggers") is not None and not isinstance(run.get("triggers"), list):
+        problems.append("运行记录的 triggers 不是列表")
+    if lane:
+        stored = run.get("lane")
+        if "@" in lane:
+            manual = lane.partition("@")[2]
+            good = stored == lane or (isinstance(stored, dict) and stored.get("kind") == "manual" and stored.get("id") == manual and stored.get("businessDate") in (None, base))
+            if not good:
+                problems.append(f"手工通道 {lane} 的运行记录没有一致的 lane 声明")
+        elif stored:
+            problems.append(f"常规通道 {lane} 的运行记录带有手工 lane 声明")
+    if "executions" in run:
+        executions = run["executions"]
+        if not isinstance(executions, list):
+            problems.append("运行记录的 executions 不是列表")
+        else:
+            for index, item in enumerate(executions):
+                problems += [f"第 {index + 1} 条：{text}" for text in execution_problems(item)]
+    return problems
+
+
+def check_run(run: Any, lane: str = "") -> dict[str, Any]:
+    """The run record itself when it is well-formed, else ``RunRecordUnknown`` naming why."""
+    problems = run_problems(run, lane)
+    if problems:
+        raise RunRecordUnknown("运行记录不是完整合法的记录：" + "；".join(problems[:3]))
+    return run
+
+
+def read_run_record(root: Path, lane: str) -> tuple[dict[str, Any] | None, tuple[int, int, int, int] | None, str]:
+    """The lane's run record, the file signature and the content digest it was read at: ``(None, None, "")`` for a lane that has no ``run.json``
+    at all; anything that is there but cannot be read, parsed or validated - or that changed while it was read (file identity or content differs
+    between the bytes parsed and a second read after them) - raises ``RunRecordUnknown``."""
+    import hashlib
+
+    path = _run_dir(root, lane) / "run.json"
+    try:
+        before = path.stat()
+    except FileNotFoundError:
+        return None, None, ""
+    except OSError as error:
+        raise RunRecordUnknown(f"通道 {lane} 的 run.json 无法查看：{error.__class__.__name__}") from error
+    try:
+        raw = path.read_bytes()
+        run = json.loads(raw.decode("utf-8"))
+        after = path.stat()
+        again = path.read_bytes()
+    except (OSError, ValueError) as error:       # JSONDecodeError and UnicodeDecodeError are ValueErrors
+        raise RunRecordUnknown(f"通道 {lane} 的 run.json 读不出或不是合法 JSON：{error.__class__.__name__}") from error
+    signature = (before.st_size, before.st_mtime_ns, before.st_ino, before.st_ctime_ns)
+    if signature != (after.st_size, after.st_mtime_ns, after.st_ino, after.st_ctime_ns) or raw != again:
+        raise RunRecordUnknown(f"通道 {lane} 的 run.json 在读取期间被改写（读到的版本前后不一致）")
+    return check_run(run, lane), signature, hashlib.sha256(raw).hexdigest()
+
+
+def load_run(root: Path, lane: str) -> dict[str, Any] | None:
+    return read_run_record(root, lane)[0]
+
+
+def executions_of(run: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The executions of a run that was loaded through ``load_run`` / ``check_run``; an absent field is a run with none bound yet."""
+    return list((run or {}).get("executions") or [])
+
+
 def write_evidence(root: Path, day: str, run_key: str) -> dict[str, Any]:
     """Cloud write evidence of this execution since it was bound: ledger intents/finals (and the durable pending area) at or after the
     bind time. Used to refuse taking a write-before snapshot after writes may already have started."""
-    run = _load(_run_dir(root, day) / "run.json", {}) or {}
-    bound = [item for item in run.get("executions", []) if execution_key(item) == run_key]
+    run = load_run(root, day) or {}
+    bound = [item for item in executions_of(run) if execution_key(item) == run_key]
     since = _parse_time(bound[-1]["boundAt"]) if bound else _parse_time(run["startedAt"]) if run.get("startedAt") else None
     if since is None:
         return {"since": None, "events": 0, "known": False, "intents": []}
@@ -1110,7 +1271,11 @@ def execution_status(run: dict[str, Any] | None, lane: str, run_key: str) -> dic
     A key from an older execution (a newer one took over, or this one was ended) and a key of another lane are refused, so an old
     explicit RUN_KEY can never lead a change branch into planning."""
     reasons: list[str] = []
-    executions = (run or {}).get("executions") or []
+    stored = (run or {}).get("executions")
+    if run is not None and (not isinstance(run, dict) or (stored is not None and not isinstance(stored, list))
+                            or any(execution_problems(item, strict_end=False) for item in stored or [])):
+        return {"lane": lane, "runKey": run_key, "latest": None, "ok": False, "reasons": ["运行记录不是完整合法的记录（执行条目残缺），按未知拒绝"]}
+    executions = stored or []
     run_lane = (run or {}).get("lane") or ""
     if isinstance(run_lane, dict):          # 真实手工运行记录里的 lane 是 {kind, id, businessDate…}；演练夹具直接写 YYYY-MM-DD@编号
         run_lane = f"{run_lane.get('businessDate') or (run or {}).get('date')}@{run_lane.get('id')}" if run_lane.get("id") else ""
@@ -1226,8 +1391,8 @@ def open_executions(root: Path) -> list[dict[str, Any]]:
     """Bound executions with no recorded end, over all runs: what a supervisor checks before dispatching again."""
     found = []
     for day in _run_days(root, lanes=True):      # 常规运行与同日手工运行一并看；手工运行的 date 是运行键 YYYY-MM-DD@编号，可直接用于 --date
-        run = _load(_run_dir(root, day) / "run.json", {})
-        found += [{"date": day, "runStatus": run.get("status"), **item} for item in run.get("executions", []) if not item.get("endedAt")]
+        run = load_run(root, day) or {}
+        found += [{"date": day, "runStatus": run.get("status"), **item} for item in executions_of(run) if not item.get("endedAt")]
     return found
 
 
@@ -1796,14 +1961,28 @@ SILENCE_SAMPLES = 5
 
 
 def _pid_alive(pid: int, runner: str = "claude-exec") -> bool | None:
-    """None when this interpreter cannot look (no /proc, e.g. Windows Python): the supervisor then passes what it saw."""
+    """None when this interpreter cannot look (no /proc, e.g. Windows Python) or the look failed or was denied: the supervisor then passes what
+    it saw. Only "no such process" and "another program" mean gone (r7: ``PermissionError`` and other I/O errors are unknown, not "gone")."""
     if not Path("/proc").is_dir():
         return None
     try:
-        os.kill(int(pid), 0)
-        return runner in Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode("utf-8", "replace")
-    except (OSError, ValueError):
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:                          # os.kill(0 / negative) signals a process group, not a process
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
         return False
+    except OSError:                       # PermissionError (EPERM): the process exists but belongs to someone else - not gone
+        return None
+    try:
+        return runner in Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        return None
 
 
 def progress_times(root: Path, day: str, *, evidence_dir: str, start: datetime, end: datetime | None = None) -> list[datetime]:
@@ -1831,8 +2010,11 @@ def silence_threshold(root: Path, current_start: datetime) -> dict[str, Any]:
     clamped to 30–60 minutes; 30 while fewer samples exist. The silence of the running execution never enters it."""
     samples: list[tuple[datetime, list[float]]] = []
     for day in _run_days(root):
-        run = _load(_run_dir(root, day) / "run.json", {})
-        for execution in run.get("executions", []):
+        try:
+            run = load_run(root, day) or {}
+        except RunRecordUnknown:                  # a statistic over history, not a safety decision: a record that cannot be trusted is no sample
+            continue
+        for execution in executions_of(run):
             if execution.get("endState") != "ENDED" or not execution.get("endedAt"):
                 continue
             began = _parse_time(execution["boundAt"])
@@ -1863,10 +2045,10 @@ def progress_info(root: Path, day: str, now: datetime | None = None, *, alive: A
     """Read-only supervision view of a run's current execution. Over the threshold it only sets ``needsInspection``;
     nothing is killed or dispatched from here."""
     now = (now or now_shanghai()).astimezone(SHANGHAI)
-    run = _load(_run_dir(root, day) / "run.json", None)
+    run = load_run(root, day)
     if run is None:
         raise NightlyError("该日期没有运行记录")
-    executions = run.get("executions", [])
+    executions = executions_of(run)
     current = next((e for e in reversed(executions) if not e.get("endedAt")), None)
     if current is None:
         return {"date": day, "execution": None, "runnerAlive": False, "needsInspection": False,

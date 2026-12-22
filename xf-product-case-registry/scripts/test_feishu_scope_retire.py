@@ -7,6 +7,8 @@ import pytest
 
 from scripts import feishu_scope_retire as retire
 from scripts import feishu_source_sync as sync
+from scripts import write_guard as wg
+from scripts.testlib_manual import bound_writer
 
 BASE = "BASEtoken000000000000000"
 MAIN, INSP, PROD = "tblMain", "tblInsp", "tblProd"
@@ -200,7 +202,13 @@ def test_the_cli_transport_builds_one_exact_high_risk_request_and_refuses_bad_id
     with pytest.raises(sync.write_guard.GuardRefused, match="TRANSPORT_ROOT_UNBOUND"):        # a direct call without a declared data root never reaches the CLI
         transport.delete_records(BASE, MAIN, ["recA", "recB"])
     assert calls == []
-    with sync.guarded_cloud_write(tmp_path, [t for r in ("recA", "recB") for t in sync.guard_targets(BASE, MAIN, record_id=r)], action="test"), sync.write_scope(tmp_path):
+    ledger_dir = tmp_path / "运行记录" / "ledger"
+    targets = [t for r in ("recA", "recB") for t in sync.guard_targets(BASE, MAIN, record_id=r)]
+    with wg.session(None), sync.guarded_cloud_write(ledger_dir, targets, action=f"{sync.RETIRE_ACTION}:t"), sync.write_scope(ledger_dir):
+        with pytest.raises(wg.GuardRefused, match="WRITER_IDENTITY_UNKNOWN"):                  # r5: a cloud delete is never anonymous
+            transport.delete_records(BASE, MAIN, ["recA", "recB"])
+    assert calls == []
+    with wg.session(bound_writer(tmp_path / "运行记录")), sync.guarded_cloud_write(ledger_dir, targets, action=f"{sync.RETIRE_ACTION}:t"), sync.write_scope(ledger_dir):
         transport.delete_records(BASE, MAIN, ["recA", "recB"])
     assert calls[0][:4] == ["lark-cli", "base", "+record-delete", "--base-token"] and calls[0].count("--record-id") == 2 and "--yes" in calls[0]
     for bad in ([], ["recA", "recA"], ["notarecord"]):

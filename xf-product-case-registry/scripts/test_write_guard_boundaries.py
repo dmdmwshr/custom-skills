@@ -28,17 +28,19 @@ import scripts.write_guard as wg
 
 from scripts import test_workspace_source as fixture
 from scripts.test_feishu_mirror import Cloud as MirrorCloud, _ledger, _rows, _run as mirror_run, contract  # noqa: F401 - the contract fixture
-from scripts.test_nightly import T, _night
+from scripts.test_nightly import T, _night, end_run
+from scripts.testlib_manual import bound_writer, maintenance_grant
 
 SCRIPTS = Path(__file__).resolve().parent
-CLI = SCRIPTS / "registry_cli.py"
+CLI = SCRIPTS / "testlib_host_launcher.py"      # r9: the real entry run as a trusted host would (reference record verifier installed)
 CTX = mp.get_context("spawn")
 A_NO, B_NO = fixture.PROJECT_A, fixture.PROJECT_B
 
 
 class _Host:
     def verify(self, identity, targets):  # noqa: ARG002 - stand-in trusted host, only to put a regular-lane execution into the record
-        return None
+        from scripts.testlib_manual import INERT_SCHEDULED
+        return INERT_SCHEDULED
 
 
 def _code(work):
@@ -111,7 +113,8 @@ def test_every_path_of_one_case_meets_on_the_verified_case_number_and_other_case
                                                              observed_at="2099-08-21T10:05:00+08:00")) == "TARGET_BUSY"
         assert list((layout.batch_dir("fixture-batch") / "下载基线").rglob("*.json")) == snapshots     # no download baseline written for the held case
         command = [sys.executable, "-B", "-X", "utf8", str(CLI), "source", "attach-package", "--workspace-config", str(config), "--batch-id", "fixture-batch",
-                   "--rwid", same, "--download", str(z_one), "--download-baseline", str(layout.root / first["relativePath"])]
+                   "--rwid", same, "--download", str(z_one), "--download-baseline", str(layout.root / first["relativePath"]),
+                   "--maintenance-authorization", maintenance_grant(runtime)]
         for extra in ([], ["--project-no", A_NO]):
             done = subprocess.run([*command, *extra], capture_output=True, text=True, encoding="utf-8", timeout=60, cwd=SCRIPTS.parent)
             assert done.returncode == 5 and "TARGET_BUSY" in done.stderr and z_one.exists()
@@ -172,7 +175,7 @@ def test_mirror_snapshot_of_a_bound_execution_lands_for_the_current_generation_a
     cloud, ledger = MirrorCloud(_rows()), _ledger(tmp_path)
     result = mirror_run(contract, cloud, tmp_path, day, ledger, tag="pre", run_key=first)      # the current execution (inert host stand-in): lands
     assert len(result["tables"]) == 2 and all(Path(t["snapshotFile"]).is_file() for t in result["tables"])
-    nightly.bind_end(runtime, day, receipt="one.json", state="LOST")
+    end_run(runtime, day, receipt="one.json", state="LOST")
     second = nightly.execution_key(nightly.bind(runtime, day, session_id="s-two", receipt="two.json", runner_pid=4_000_002,
                                                 now=datetime.fromisoformat(day + "T04:47:00+08:00"))["execution"])
     assert second != first
@@ -194,11 +197,17 @@ class _Runner:
 BASE, TABLE, ROW = "bascSynthetic", "tblSynthetic", "recSYNTHETIC0001"
 
 
+def _present(request, identity):
+    """Test helper (r5): every cloud write of this test is made as ``identity`` (an anonymous cloud write is refused); undone at teardown."""
+    token = wg._IDENTITY.set(identity)
+    request.addfinalizer(lambda: wg._IDENTITY.reset(token))
+
+
 def _transport(runner):
     return sync.LarkCliTransport("/x/unused-cli", "synthetic", "user", runner=runner)
 
 
-def test_a_cloud_write_needs_the_exact_root_table_and_key_lock_and_a_declared_scope(tmp_path):
+def test_a_cloud_write_needs_the_exact_root_table_and_key_lock_and_a_declared_scope(tmp_path, request):
     runtime_a, runtime_b = tmp_path / "work-a" / "运行记录", tmp_path / "work-b" / "运行记录"
     ledger_a, ledger_b = sync.Ledger(runtime_a / "ledger"), sync.Ledger(runtime_b / "ledger")
     runner = _Runner()
@@ -220,7 +229,11 @@ def test_a_cloud_write_needs_the_exact_root_table_and_key_lock_and_a_declared_sc
             assert _code(lambda: transport.create_record(BASE, TABLE, {"f": "某个稳定键"})) == "GUARD_NOT_HELD"       # its stable-key target is not held
         assert runner.calls == []                                                                                # nothing reached the service
         with sync.write_scope(ledger_a.root):
-            assert _code(lambda: transport.upsert(BASE, TABLE, ROW, {"f": 1})) == "OK"                           # the exact target, root and scope
+            assert _code(lambda: transport.upsert(BASE, TABLE, ROW, {"f": 1})) == "WRITER_IDENTITY_UNKNOWN"      # r5: the exact target and scope, but an anonymous writer
+        assert runner.calls == []
+        _present(request, bound_writer(runtime_a))
+        with sync.write_scope(ledger_a.root):
+            assert _code(lambda: transport.upsert(BASE, TABLE, ROW, {"f": 1})) == "OK"                           # the exact target, root and scope, the writer named
     assert len(runner.calls) == 1
     with wg.guarded(runtime_a, other_table + other_row, action="b", journal=False), sync.write_scope(ledger_a.root):
         assert _code(lambda: transport.upsert(BASE, TABLE, ROW, {"f": 2})) == "GUARD_NOT_HELD"                   # other tables/keys' locks never authorise it
@@ -266,7 +279,7 @@ def test_reentry_checks_the_writer_the_generation_and_the_transport_again_and_ke
     target = wg.target_key("feishu-ledger", key)
 
     def dispatch(text):
-        with ledger.locks([key], "reentry"), sync.write_scope(ledger.root):
+        with ledger.locks([key], "reentry", kind=sync.SYNC_ACTION), sync.write_scope(ledger.root):
             transport.upsert(BASE, TABLE, ROW, {"label": text})
 
     with wg.session(wrong):                                                              # a fresh acquisition by a wrong identity
@@ -281,7 +294,7 @@ def test_reentry_checks_the_writer_the_generation_and_the_transport_again_and_ke
             assert _code(lambda: dispatch("nested-unknown-key")) == "STALE_GENERATION"
         assert wg.holds(target) and outer.settled is False                                # a refused re-entry leaves the outer guard untouched
         # the lane moves on while the outer lock is still held: its writer is stale before any real transport call
-        assert nightly.bind_end(runtime, lane, receipt="original.json", state="LOST")["status"] == "RECORDED"
+        assert end_run(runtime, lane, receipt="original.json", state="LOST")["status"] == "RECORDED"
         replacement_key = bind("replacement")
         assert replacement_key != original_key
         before = len(runner.calls)
@@ -301,8 +314,9 @@ def test_reentry_checks_the_writer_the_generation_and_the_transport_again_and_ke
     assert sent == ["legit-nested-inherits-outer", "legit-nested-same-identity", "current-generation"]
 
 
-def test_the_outer_lock_stays_through_the_callers_readback_and_commit_and_is_released_on_error(tmp_path):
+def test_the_outer_lock_stays_through_the_callers_readback_and_commit_and_is_released_on_error(tmp_path, request):
     runtime = tmp_path / "work-a" / "运行记录"
+    _present(request, bound_writer(runtime))
     ledger = sync.Ledger(runtime / "ledger")
     runner = _Runner()
     transport = _transport(runner)
@@ -324,7 +338,7 @@ def test_the_outer_lock_stays_through_the_callers_readback_and_commit_and_is_rel
         return answers[tag]
 
     with wg.guarded(runtime, [target], action="caller", journal=False):
-        with ledger.locks([key], "send"), sync.write_scope(ledger.root):
+        with ledger.locks([key], "send", kind=sync.SYNC_ACTION), sync.write_scope(ledger.root):
             transport.upsert(BASE, TABLE, ROW, {"label": "one"})
         assert peer("after-inner-release", target) == "TARGET_BUSY"                      # the inner unlock does not free the caller's read-back window
         assert peer("other-row", other) == "admitted"                                    # another target is never blocked
@@ -332,11 +346,11 @@ def test_the_outer_lock_stays_through_the_callers_readback_and_commit_and_is_rel
     assert peer("after-commit", target) == "admitted"                                    # the caller's own commit/unlock frees it
     with pytest.raises(RuntimeError):                                                    # an exception inside the window releases everything
         with wg.guarded(runtime, [target], action="caller-2", journal=False):
-            with ledger.locks([key], "send-2"), sync.write_scope(ledger.root):
+            with ledger.locks([key], "send-2", kind=sync.SYNC_ACTION), sync.write_scope(ledger.root):
                 raise RuntimeError("boom")
     assert not wg.holds(target) and peer("after-error", target) == "admitted"
     with wg.guarded(runtime, [target], action="caller-3", journal=False):                # an error of a nested call does not release the outer
-        with pytest.raises(RuntimeError), ledger.locks([key], "send-3"):
+        with pytest.raises(RuntimeError), ledger.locks([key], "send-3", kind=sync.SYNC_ACTION):
             raise RuntimeError("inner boom")
         assert wg.holds(target) and peer("outer-after-inner-error", target) == "TARGET_BUSY"
     assert len(runner.calls) == 1
@@ -393,16 +407,18 @@ def _authorising(v3, mutate=None):
     return T()
 
 
-def test_a_source_sync_create_declares_its_dict_stable_key_and_is_sent_only_when_the_payload_carries_it(tmp_path, monkeypatch):
+def test_a_source_sync_create_declares_its_dict_stable_key_and_is_sent_only_when_the_payload_carries_it(tmp_path, monkeypatch, request):
     v3 = _v3(tmp_path, monkeypatch)
+    _present(request, bound_writer(tmp_path))
     contract, ledger = v3.make_v3_contract(tmp_path), tmp_path / "ledger"
     transport = _authorising(v3)
     report = v3._run_v3(v3.v3_spec(tmp_path, contract, [v3._wire_case()]), transport, ledger, execute=True)
     assert report["status"] == "OK" and report["records"][0]["status"] == "CREATED_VERIFIED" and len(transport.creates) == 1
 
 
-def test_a_source_sync_create_refused_before_sending_leaves_no_pending_intent_and_no_request(tmp_path, monkeypatch):
+def test_a_source_sync_create_refused_before_sending_leaves_no_pending_intent_and_no_request(tmp_path, monkeypatch, request):
     v3 = _v3(tmp_path, monkeypatch)
+    _present(request, bound_writer(tmp_path))
     contract, ledger = v3.make_v3_contract(tmp_path), tmp_path / "ledger"
     other = "32002299C202699999"
     transport = _authorising(v3, mutate=lambda fields: {**fields, v3.KEY: other})               # the payload carries another key than the lock's
@@ -429,7 +445,7 @@ def test_a_mirror_snapshot_presenting_the_old_key_of_a_numbered_manual_lane_is_r
     mirror_run_in = lambda key, tag="pre", **extra: mirror_run(contract, cloud, tmp_path, day, ledger, tag=tag, run_key=key, **extra)  # noqa: E731
     result = mirror_run_in(first)                                                        # the lane's current execution lands, naming only the date
     assert len(result["tables"]) == 2
-    nightly.bind_end(runtime, lane, receipt="first.json", state="LOST")
+    end_run(runtime, lane, receipt="first.json", state="LOST")
     second = bind("second")
     folder = runtime / "飞书镜像"
     before = sorted(p.name for p in folder.rglob("*") if p.is_file())
@@ -440,3 +456,9 @@ def test_a_mirror_snapshot_presenting_the_old_key_of_a_numbered_manual_lane_is_r
     # a plain label that no execution carries on a day whose numbered lane has a live execution is an anonymous writer: refused
     assert _code(lambda: mirror_run_in("someone-elses-label-9", "pre")) == "WRITER_IDENTITY_UNKNOWN"
     assert not cloud.writes
+
+
+# r8: a spawned child process has no conftest fixture: it runs the real manual verifier with the ambient maintenance lane, like its parent test
+from scripts.testlib_manual import ambient_maintenance  # noqa: E402
+
+ambient_maintenance()

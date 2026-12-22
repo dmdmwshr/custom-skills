@@ -18,7 +18,7 @@ import pytest
 import scripts.nightly as nightly
 import scripts.write_guard as wg
 
-from scripts.test_nightly import T, _night
+from scripts.test_nightly import T, _night, end_run
 from scripts.testlib_manual import grant
 
 CTX = mp.get_context("spawn")
@@ -98,7 +98,8 @@ def perform(runtime, project, ident, binding, effect, point=None):
 
 
 def _child(runtime, db, day, key, case, effect, point, action="claim-1"):
-    wg.install_host_authority(type("Host", (), {"verify": lambda self, identity, targets: None})())
+    wg.install_host_authority(__import__("scripts.testlib_manual", fromlist=["x"]).inert_host())
+    wg.install_manual_authority(wg.RecordManualAuthority())          # a spawned child has no conftest: the reference verifier of the trusted host
     wg.install_project_ledger(FileProject(db))
     perform(Path(runtime), FileProject(db), wg.WriterIdentity(lane=day, run_key=key), _binding(day, key, case, action=action), Path(effect), point)
 
@@ -116,7 +117,7 @@ def _end_unprovable(runtime, day):
     run = nightly._load(nightly._run_dir(runtime, day) / "run.json", {})
     for item in run.get("executions", []):
         if not item.get("endedAt") and wg.execution_stopped(item) is not True:
-            nightly.bind_end(runtime, day, receipt=item["receipt"], state="ENDED_ERROR")
+            end_run(runtime, day, receipt=item["receipt"], state="ENDED_ERROR")
 
 
 def _generation(runtime, day, sid, pid=4_000_000, *, begin=True):
@@ -181,7 +182,8 @@ def test_original_effect_is_blocked_across_days_and_only_cleared_by_read_back_pl
         with pytest.raises(wg.GuardRefused) as refused:
             with wg.guarded(runtime, [wg.target_key("case", case)], action=f"other:{os.urandom(3).hex()}", identity=identity):
                 pass
-        assert refused.value.code == "ORIGINAL_EFFECT_UNKNOWN"
+        # r5: a writer that names no execution is refused first for that (a live execution is in this root); every writer that does is stopped by the pending effect
+        assert refused.value.code == ("WRITER_IDENTITY_UNKNOWN" if identity is None or not identity.is_execution else "ORIGINAL_EFFECT_UNKNOWN")
     with pytest.raises(wg.GuardRefused) as refused:                                          # a new generation may not replay the same action either
         perform(runtime, project, ident2, _binding(day, second, case), effect)
     assert refused.value.code in ("ORIGINAL_EFFECT_UNKNOWN", "PROJECT_ACTION_PENDING")
@@ -524,9 +526,11 @@ def test_the_waterline_maps_to_the_case_and_a_whole_file_writer_stops_while_any_
     with pytest.raises(RuntimeError):
         perform_then_fail(runtime, project, ident, binding, effect)
     assert [p.state for p in wg.pending_project_actions(runtime, binding.targets)] == ["ARMED"]
-    assert _code(lambda: ws.upsert_case(layout, case_a, state="DISCOVERED")) == "ORIGINAL_EFFECT_UNKNOWN"      # the case of the pending action: stopped
-    assert ws.upsert_case(layout, case_b, state="DISCOVERED")["projectNo"] == case_b                                # another case sharing the file: free
-    assert _code(lambda: ws.save_waterline(layout, ws.load_waterline(layout))) == "ORIGINAL_EFFECT_UNKNOWN"          # a whole-file write names no case: stopped
+    assert _code(lambda: ws.upsert_case(layout, case_a, state="DISCOVERED")) == "WRITER_IDENTITY_UNKNOWN"      # r5: a writer that names no execution is refused while one is live in this root
+    with wg.session(ident):                                                                                    # the execution itself:
+        assert _code(lambda: ws.upsert_case(layout, case_a, state="DISCOVERED")) == "ORIGINAL_EFFECT_UNKNOWN"      # the case of the pending action: stopped
+        assert ws.upsert_case(layout, case_b, state="DISCOVERED")["projectNo"] == case_b                                # another case sharing the file: free
+        assert _code(lambda: ws.save_waterline(layout, ws.load_waterline(layout))) == "ORIGINAL_EFFECT_UNKNOWN"          # a whole-file write names no case: stopped
     second = _generation(runtime, day, "s2", begin=False)
     ident2 = wg.WriterIdentity(lane=day, run_key=second)
     pending = wg.pending_project_actions(runtime, binding.targets)[0]

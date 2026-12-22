@@ -8,15 +8,18 @@ import pytest
 
 class _InertHost:
     def verify(self, identity, targets):  # noqa: ARG002 - stand-in for the trusted host in unrelated tests
-        return None
+        from scripts.testlib_manual import INERT_SCHEDULED
+        return INERT_SCHEDULED
 
 
 class _InertManual:
     def verify(self, **kwargs):  # noqa: ARG002 - stand-in for an independent manual authorisation in unrelated tests
-        return None
+        from scripts.testlib_manual import INERT_MANUAL
+        return INERT_MANUAL
 
 
 def pytest_configure(config):
+    config.addinivalue_line("markers", "real_write_policy: also run the r8 maintenance-authorisation policy for real (implies real_manual_authority)")
     config.addinivalue_line("markers", "real_host_authority: run without the inert host stand-in (production view)")
     config.addinivalue_line("markers", "real_manual_authority: run with the real manual-authorisation record verifier (production view)")
 
@@ -30,7 +33,14 @@ def _inert_host_authority(request):
         guard.install_host_authority(None)
     else:
         guard.install_host_authority(_InertHost())
-    guard.install_manual_authority(real_manual if request.node.get_closest_marker("real_manual_authority") else _InertManual())
+    if request.node.get_closest_marker("real_write_policy"):
+        guard.install_manual_authority(real_manual)
+    elif request.node.get_closest_marker("real_manual_authority"):
+        from scripts.testlib_manual import AmbientMaintenance
+
+        guard.install_manual_authority(AmbientMaintenance(real_manual))
+    else:
+        guard.install_manual_authority(_InertManual())
     yield
     guard.install_host_authority(None)
-    guard.install_manual_authority(real_manual)
+    guard.install_manual_authority(None)                              # r9: production default - no verifier unless the trusted host installs one
