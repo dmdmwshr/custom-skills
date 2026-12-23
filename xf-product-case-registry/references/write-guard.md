@@ -149,3 +149,11 @@ r8 只认两种凭据：网关/受信宿主证明的受管身份（`--run-key`�
 - 归档被拒后的水位回滚改为逐字节恢复原文件（原先重写 `updatedAt`，时钟跨秒时留下不同摘要与未决写入意图，负载下偶发失败）。
 - 真实首派身份、跨入口（WSL/Windows）真实排他、宿主认证的交互终端与操作者、01-04 对 `ProjectLedger` 的真实适配与停写证据来源均未证明；终端键入确认语不是“是人”的证明，已关闭（r9）。
 - 本机缺 P18 保护合同副本时 `test_feishu_source_sync.py` 整体跳过：来源同步的创建/更新路径只有 `test_write_guard_boundaries.py` 中的合成用例覆盖，完整合同仍待有副本的主机验收。
+
+### r11：`source await-download` 的预检继承外层守卫的执行身份（消防业务事项120，首夜取包被拒）
+
+- **现象与根因**：项目网关把每个 source 步骤包在自己的守卫里（`session(执行身份)` + `guarded(目标, 执行身份)`），再进程内调用共享命令入口；入口对没有 `--run-key` 的命令会开 `session(无执行)`，遮住了外层的会话身份。`guarded()` 对本调用已被外层守卫持有的目标，本来就回落到外层守卫的写入方；但 `await_download` 开头的 `write_guard.preflight` 只读被遮住的会话，于是业务根里有在途执行时，每案都退出 5 `WRITER_IDENTITY_UNKNOWN`。全共享只有这一处用 `preflight`；其余判写入方的地方（`authorize_external_write`、`Guard.recheck`）早已是“会话身份，否则持锁守卫的身份”。
+- **修法（与消防代理提议的补丁同向，另修）**：`preflight` 与 `guarded` 共用 `_covering_guards` / `_outer_identity`：本线程已在**同一业务根**持有本调用**目标**的外层守卫才出借其写入方，且只在会话身份为空时；随后与 `guarded` 一样做 `_same_writer`（不得换成另一个执行）。提议的补丁没有 `_same_writer`，且为内联；本版把“出借规则”收为一处，两条路径不会再分叉。
+- **不放宽的部分**（测试 b1–b5）：没有外层守卫（裸调用、只带 `--actor`）仍拒绝并在等待前零写入；外层守卫在**别的目标**或**别的业务根**上不出借身份；会话里点名另一个有效执行 → `WRITER_IDENTITY_MISMATCH`；外层执行已结束 → `STALE_GENERATION` 在预检就拒；外层守卫自己没有写入方（维护守卫）不出借，业务根里有在途执行时仍拒绝。预检与落点守卫对同一外层守卫给同一结论（测试 d1），预检不比落点守卫更宽。
+- **边界（未改）**：与 `guarded` 一致，外层守卫只覆盖本调用目标的一部分时也出借（`guarded` 一直如此）；该范围由网关的项目票据（`_ticket_gate`、`_record_scope`）和落点守卫继续约束，本版不收紧。
+- 测试 `test_r11_preflight_inherited_identity.py`：整轮（request-material → 假下载 → await-download --attach）在网关守卫内成功一次；同一键重送被 `ORIGINAL_ACTION_ALREADY_RECORDED` 拒绝、零写入；无守卫的直调仍 `WRITER_IDENTITY_UNKNOWN`；真实命令入口 `registry_cli.main` 在网关守卫内退出 0、在外退出 5。

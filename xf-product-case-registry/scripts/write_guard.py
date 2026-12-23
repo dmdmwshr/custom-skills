@@ -1412,6 +1412,19 @@ def _lanes_of(targets: Sequence[str]) -> list[str]:
     return [t.split(":", 1)[1] for t in targets if t.startswith("nightly-lane:")]
 
 
+def _covering_guards(root: Path, wanted: Sequence[str]) -> tuple[list[str], list["Guard"]]:
+    """The targets of ``wanted`` that a guard of this thread already holds on this data root, and those guards (each once)."""
+    held = _held()
+    scope = str(Path(root).resolve())
+    covered = [t for t in wanted if (scope, t) in held]
+    return covered, list({id(held[(scope, t)]): held[(scope, t)] for t in covered}.values())
+
+
+def _outer_identity(outer: Sequence["Guard"]) -> WriterIdentity | None:
+    """The writer a nested call stands for: the first identified writer of the guards that already hold its targets."""
+    return next((g.identity for g in outer if g.identity is not None), None)
+
+
 @contextlib.contextmanager
 def guarded(root: Path, targets: Iterable[str], *, action: str, identity: WriterIdentity | None = None,
             wait: float = DEFAULT_WAIT_SECONDS, detail: str = "", reentrant_ok: bool = True, lanes: Iterable[str] = (),
@@ -1436,10 +1449,9 @@ def guarded(root: Path, targets: Iterable[str], *, action: str, identity: Writer
     wanted = _normalise(targets)
     held = _held()
     scope = str(root.resolve())
-    covered = [t for t in wanted if (scope, t) in held]
-    outer = list({id(held[(scope, t)]): held[(scope, t)] for t in covered}.values())
+    covered, outer = _covering_guards(root, wanted)
     if outer and identity is None:                              # a nested call never drops to anonymous: it writes as the outer writer
-        identity = next((g.identity for g in outer if g.identity is not None), None)
+        identity = _outer_identity(outer)
     check_lanes = sorted({*_lanes_of(wanted), *lanes})
     if outer:                                                   # re-entry is a new write point: same root (the key), same targets, same writer, current generation
         _check_identity(root, identity, wanted, check_lanes, claim, needs_host, action, manual_grant, root_wide=not recovery)
@@ -1579,7 +1591,14 @@ def preflight(root: Path, targets: Iterable[str], *, action: str, identity: Writ
     if action.split(":", 1)[0] in RETIRED_ACTIONS:
         raise GuardRefused("ACTION_RENAMED", f"授权动作名 {action.split(':', 1)[0]} 已停用")
     wanted = _normalise(targets)
-    _check_identity(root, identity or current_identity(), wanted, sorted({*_lanes_of(wanted)}), False, False, action, None)
+    identity = identity or current_identity()
+    _, outer = _covering_guards(root, wanted)
+    if outer and identity is None:        # r11: judge the same writer the later guarded persist writes as. A command entry that names no execution
+        identity = _outer_identity(outer)    # (``registry_cli`` opens ``session(None)``) shadows the session of the gateway guard around it; ``guarded`` falls
+                                             # back to that outer guard's writer for the targets it holds, and so does this check - no further than ``guarded`` does
+    _check_identity(root, identity, wanted, sorted({*_lanes_of(wanted)}), False, False, action, None)
+    if outer:
+        _same_writer(identity, outer)     # the same re-entry rule as ``guarded``: never another execution than the one that holds the targets
 
 
 GUARDED_CALLS: dict[str, list[Callable[..., Any]]] = {}      # r8: every public writer decorated with ``guarded_call``, by action name (the policy tests walk it)
