@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 if __package__:
@@ -78,6 +78,27 @@ def _safe_registered(layout, path: Path, label: str) -> Path:
     return ws._validated_workspace_path(path, layout.root, label, must_exist=False)
 
 
+def _moved_with_pending_case_dir(layout, project: str, relative: str) -> bool:
+    """归档会移走整个“待处理案卷/<案号>”目录，登记的待处理路径随之失效。
+
+    仅当登记路径按字面正好是“待处理案卷/<本案案号>/<文件名>”，案号这一层用 lstat 明确不存在（FileNotFoundError），
+    且上一层“待处理案卷”实际存在、是目录、祖先链无重解析点并在业务根内时，才返回 True（登记位置已无文件，继续查归档）。
+    其他形态返回 False，由调用方照旧核验；断链（lstat 能看到链接本身）、父级是文件、权限错误等异常照旧抛出或核验失败，均为 UNKNOWN。"""
+    source._workspace_relative_path(layout, relative, "原案卷包")      # 先拒绝绝对路径、..、反斜杠和越界
+    case_dir = layout.pending_case_dir(project)
+    literal = Path(layout.root).joinpath(*PurePosixPath(relative).parts)
+    if literal.parent != case_dir:
+        return False
+    _safe_registered(layout, case_dir, "待处理案卷目录")      # 要求“待处理案卷”是目录；核祖先链与业务根
+    if ws._is_reparse(case_dir.parent) or not case_dir.parent.is_dir():
+        return False
+    try:
+        case_dir.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def locate_package(layout, project: str, package: dict, rwid: str | None = None) -> dict:
     """按登记位置回读原包：先看捕获登记的待处理路径，再看水位里本案已登记的归档原件位置（历史逻辑根映射）。
 
@@ -89,11 +110,12 @@ def locate_package(layout, project: str, package: dict, rwid: str | None = None)
     bad = None
     try:
         pending = source._workspace_relative_path(layout, package.get("relativePath"), "原案卷包")
-        _safe_registered(layout, pending, "原案卷包")
-        if pending.is_file():
-            if source._sha256(pending) == sha:
-                return {"state": "OK", "path": pending, "location": "PENDING"}
-            bad = pending
+        if not _moved_with_pending_case_dir(layout, project, package["relativePath"]):
+            _safe_registered(layout, pending, "原案卷包")
+            if pending.is_file():
+                if source._sha256(pending) == sha:
+                    return {"state": "OK", "path": pending, "location": "PENDING"}
+                bad = pending
     except Exception as error:  # noqa: BLE001 - 路径安全失败不能当作缺失
         return {"state": "UNKNOWN", "path": None, "reason": f"登记路径不可安全回读：{type(error).__name__}"}
     try:
@@ -108,6 +130,8 @@ def locate_package(layout, project: str, package: dict, rwid: str | None = None)
                     folders.append(layout.resolve_recorded_path(entry["originalPath"]))
             for previous in (record.get("source") or {}).get("previousGenerations") or []:
                 if previous.get("packageSha256") == sha and previous.get("packageRelativePath"):
+                    if _moved_with_pending_case_dir(layout, project, previous["packageRelativePath"]):
+                        continue      # 旧代登记仍指向已随归档整体移走的待处理目录：该位置已无文件，不当作不可回读
                     files.append(source._workspace_relative_path(layout, previous["packageRelativePath"], "旧代原包"))
         for folder in dict.fromkeys(folders):
             _safe_registered(layout, folder, "归档原件目录")      # 枚举前先验祖先链

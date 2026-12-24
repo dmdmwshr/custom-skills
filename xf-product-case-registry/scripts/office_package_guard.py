@@ -5,6 +5,7 @@ Word XML 部件及实际图片；宏、嵌入包/OLE/控件、外部加载和未
 路径和流接口共用同一检查，流检查结束后恢复原读指针。
 XLSX 沿用同一套包结构、路径、压缩比、加密/链接、宏与嵌入对象、外部加载、嵌套 ZIP 限制，只认工作簿主部件、常见工作表/样式/共享字符串/
 主题/文档属性/批注/表/绘图部件和实际图片；其余（宏、外部链接、图表、数据透视、OLE、控件、未知二进制）一律拒绝。
+旧格式 .xls/.doc/.ppt（OLE2）不展开，仅在外层嵌套 ZIP 判定中认可其自带的主题 ZIP 片段，其余 ZIP 形态照旧拒绝。
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import re
 import stat
 import unicodedata
 import zipfile
+import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -709,15 +711,86 @@ def is_safe_docx_package(
         return False
 
 
+LEGACY_OFFICE_SUFFIXES = frozenset({".xls", ".doc", ".ppt"})
+_OLE_MAGIC = bytes.fromhex("D0CF11E0A1B11AE1")
+_LEGACY_THEME_MAX_ENTRIES = 16
+_THEME_PART = re.compile(
+    r"_rels/(\.rels)?|theme/(theme/(_rels/(themeManager\.xml\.rels)?|theme\d*\.xml|themeManager\.xml)?)?"
+)
+
+
+def is_legacy_office_with_theme(
+    source: str | Path | BinaryIO, *, filename: str, max_member_bytes: int = MAX_DOCX_PART_BYTES
+) -> bool:
+    """旧格式 Office（OLE2 复合文档）自带的主题数据是一小段 ZIP，会让 zipfile.is_zipfile 为真，但它不是嵌套 ZIP。
+
+    全部满足才认：扩展名为 .xls/.doc/.ppt；OLE2 文件头及字节序、版本/扇区大小字段正确；全文件只有一个 ZIP 结尾记录；
+    那段 ZIP 能完整读出（CRC 通过），成员只有主题部件、名称不重复、每个部件声明大小不超过 XML 上限。
+    改名的 ZIP、尾部拼接或在主题前后另藏的 ZIP、主题里夹带其他文件、读不出的都返回 False，沿用原拦截。
+    流接口检查后恢复原读指针。"""
+    if PurePosixPath(filename).suffix.casefold() not in LEGACY_OFFICE_SUFFIXES:
+        return False
+    limit = min(max_member_bytes, MAX_DOCX_PART_BYTES)
+    if isinstance(source, (str, Path)):
+        with open(source, "rb") as stream:
+            data = stream.read(limit + 1)
+    else:
+        position = source.tell()
+        try:
+            source.seek(0)
+            data = source.read(limit + 1)
+        finally:
+            source.seek(position)
+    if len(data) > limit or len(data) < 1024 or not data.startswith(_OLE_MAGIC):
+        return False
+    version, order, sector = (int.from_bytes(data[at:at + 2], "little") for at in (26, 28, 30))
+    if order != 0xFFFE or (version, sector) not in {(3, 9), (4, 12)} or data.count(b"PK\x05\x06") != 1:
+        return False
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as theme:
+            infos = theme.infolist()
+            names = [info.filename for info in infos]
+            if not 0 < len(infos) <= _LEGACY_THEME_MAX_ENTRIES or len(names) != len(set(names)):
+                return False
+            if any(info.file_size > MAX_XML_BYTES or info.flag_bits & 0x1 for info in infos):
+                return False
+            if not all(name == "[Content_Types].xml" or _THEME_PART.fullmatch(name) for name in names):
+                return False
+            if "[Content_Types].xml" not in names or "theme/theme/theme1.xml" not in names:
+                return False
+            for info in infos:      # 逐个完整读出（CRC 随之核对）；主题部件只能是 XML，不能借部件名夹带 ZIP 或二进制
+                if info.is_dir():
+                    if info.file_size:
+                        return False
+                    continue
+                body = theme.read(info)
+                if not body.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"<"):
+                    return False
+                if zipfile.is_zipfile(io.BytesIO(body)):
+                    return False
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, ValueError, EOFError, zlib.error):
+        return False
+    return True
+
+
 def is_safe_office_package(
     source: str | Path | BinaryIO, *, filename: str | None = None, **limits: Any
 ) -> bool:
-    """外层嵌套 ZIP 判定：按文件名扩展名（.docx/.xlsx）走对应的现有安全结构检查；其他扩展名、任何未认可结构都返回 False，保留原拦截行为。"""
+    """外层嵌套 ZIP 判定：按文件名扩展名（.docx/.xlsx）走对应的现有安全结构检查；.xls/.doc/.ppt 只认 OLE2 文件自带的主题 ZIP 片段；
+    其他扩展名、任何未认可结构都返回 False，保留原拦截行为。"""
     named = filename or (str(source) if isinstance(source, (str, Path)) else "")
     suffix = PurePosixPath(named).suffix.casefold() if named else ""
     kind = {".docx": "DOCX", ".xlsx": "XLSX"}.get(suffix)
     if kind is None:
-        return False
+        if suffix not in LEGACY_OFFICE_SUFFIXES:
+            return False
+        limit = limits.get("max_member_bytes", MAX_DOCX_PART_BYTES)
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+            return False
+        try:
+            return is_legacy_office_with_theme(source, filename=named, max_member_bytes=limit)
+        except (OSError, ValueError, TypeError):
+            return False
     try:
         _inspect_package(kind, source, filename=filename, **limits)
         return True
@@ -725,4 +798,5 @@ def is_safe_office_package(
         return False
 
 
-__all__ = ["OfficePackageError", "inspect_docx_package", "inspect_xlsx_package", "is_safe_docx_package", "is_safe_office_package"]
+__all__ = ["OfficePackageError", "inspect_docx_package", "inspect_xlsx_package", "is_legacy_office_with_theme", "is_safe_docx_package",
+           "is_safe_office_package"]

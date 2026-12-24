@@ -760,3 +760,87 @@ def test_xlsx_keeps_the_zip_limits_nested_zip_encryption_external_loading_and_th
     central = raw.index(b"PK\x01\x02")
     struct.pack_into("<H", raw, central + 8, struct.unpack_from("<H", raw, central + 8)[0] | 1)
     assert guard.is_safe_office_package(io.BytesIO(bytes(raw)), filename="a.xlsx") is False
+
+
+# ---- 旧格式 Office（OLE2）自带的主题数据是一小段 ZIP，不是嵌套 ZIP ----
+
+def _theme(extra=None):
+    parts = {"[Content_Types].xml": b"<Types/>", "_rels/.rels": b"<Relationships/>", "theme/theme/themeManager.xml": b"<a/>",
+             "theme/theme/theme1.xml": b"<theme/>", "theme/theme/_rels/themeManager.xml.rels": b"<Relationships/>"}
+    return _archive({**parts, **(extra or {})})
+
+
+def _legacy(*inner, magic=bytes.fromhex("D0CF11E0A1B11AE1"), order=0xFFFE):
+    head = magic + b"\0" * 16 + struct.pack("<HHHH", 0x3E, 3, order, 9)
+    return head.ljust(4096, b"\0") + b"".join(item + b"\0" * 512 for item in inner)
+
+
+def _outer(tmp_path, name, payload):
+    path = tmp_path / "outer.zip"
+    path.write_bytes(_archive({"材料/" + name: payload, "报告.pdf": b"%PDF-1.4"}))
+    return path
+
+
+@pytest.mark.parametrize("name", ["营业执照.xls", "委托书.DOC"])
+def test_legacy_office_with_its_own_theme_is_not_a_nested_zip(tmp_path, name):
+    import scripts.source_intake as source
+
+    payload = _legacy(_theme())
+    assert zipfile.is_zipfile(io.BytesIO(payload))                       # 正是它触发了误拒
+    outer = _outer(tmp_path, name, payload)
+    assert source.inspect_zip_package(outer)["fileCount"] == 2
+    assert source.safe_extract_package(outer, tmp_path / "out")["fileCount"] == 2
+    assert (tmp_path / "out" / "材料" / name).read_bytes() == payload
+
+
+NESTED = _archive({"inside.txt": b"nested"})
+
+
+@pytest.mark.parametrize("name,payload", [
+    ("改名.xls", NESTED),
+    ("改名主题.xls", _theme()),
+    ("尾部拼接.xls", _legacy() + NESTED),
+    ("主题后再拼接.xls", _legacy(_theme()) + NESTED),
+    ("主题前藏一个.xls", _legacy(NESTED, _theme())),
+    ("主题里夹带.xls", _legacy(_theme({"theme/theme/payload.exe": b"MZ"}))),
+    ("文件头字段不对.xls", _legacy(_theme(), order=0)),
+    ("别的扩展名.bin", _legacy(_theme())),
+    ("真嵌套.zip", NESTED),
+], ids=lambda value: value if isinstance(value, str) else "payload")
+def test_real_nested_zip_is_still_refused_next_to_the_legacy_office_rule(tmp_path, name, payload):
+    import scripts.source_intake as source
+
+    outer = _outer(tmp_path, name, payload)
+    with pytest.raises(source.SourceIntakeError, match="嵌套 ZIP"):
+        source.inspect_zip_package(outer)
+    with pytest.raises(source.SourceIntakeError, match="嵌套 ZIP"):
+        source.safe_extract_package(outer, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("name,payload", [
+    ("主题部件里是 ZIP.xls", _legacy(_theme({"theme/theme/theme1.xml": NESTED}))),
+    ("主题部件不是 XML.xls", _legacy(_theme({"theme/theme/theme1.xml": b"MZ\0\0"}))),
+    ("主题部件超过 XML 上限.xls", _legacy(_theme({"theme/theme/theme1.xml": b"<" + b" " * (guard.MAX_XML_BYTES + 1)}))),
+    ("缺主题主部件.ppt", _legacy(_archive({"[Content_Types].xml": b"<Types/>", "_rels/.rels": b"<Relationships/>"}))),
+    ("OLE 版本字段不对.doc", _legacy(_theme()).replace(struct.pack("<HH", 3, 0xFFFE), struct.pack("<HH", 5, 0xFFFE), 1)),
+], ids=lambda value: value if isinstance(value, str) else "payload")
+def test_legacy_rule_is_limited_to_a_plain_theme(tmp_path, name, payload):
+    import scripts.source_intake as source
+
+    outer = _outer(tmp_path, name, payload)
+    with pytest.raises(source.SourceIntakeError, match="嵌套 ZIP"):
+        source.inspect_zip_package(outer)
+    with pytest.raises(source.SourceIntakeError, match="嵌套 ZIP"):
+        source.safe_extract_package(outer, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_legacy_rule_accepts_ppt_and_restores_the_stream_position():
+    payload = _legacy(_theme())
+    stream = io.BytesIO(payload)
+    stream.seek(7)
+    assert guard.is_safe_office_package(stream, filename="汇报.ppt", max_member_bytes=len(payload))
+    assert stream.tell() == 7
+    assert guard.is_safe_office_package(io.BytesIO(payload), filename="汇报.ppt", max_member_bytes=len(payload) - 1) is False
+    assert guard.is_safe_office_package(io.BytesIO(payload), filename="汇报.ppt", max_member_bytes=0) is False
