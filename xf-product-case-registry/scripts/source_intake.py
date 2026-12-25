@@ -4547,6 +4547,38 @@ def _sync_and_cleanup_download_copy(
     )
 
 
+def _registered_outside_pending_evidence(
+    layout: Any, project_no: str, record_key: str, sha: str, refresh_of_sha: str | None
+) -> dict[str, Any] | None:
+    """待处理证据里本案没有任何已登记包时（已归档案的证据随“待处理案卷/<案号>”整体移走），按本案已登记的包判定。
+
+    显式更新：被更新的必须是本案已核实的当前代（verified_package 能按摘要读回、代链合法），位置为已归档、摘要等于
+    ``refresh_of_sha``、RWID 等于本批记录，且新包与它不同；满足才返回该当前代包作为被替换的一代，否则拒绝。
+    不带理由：本案已登记过其他包摘要就拒绝（与未归档案“来源证据已绑定不同案卷包”同一规则），首次接包照旧。"""
+    if __package__:
+        from . import capture_source_case as capture
+    else:
+        import capture_source_case as capture
+    if refresh_of_sha is None:
+        if any(other != sha for other in capture.recorded_package_shas(layout, project_no)):
+            raise SourceIntakeError("本案已登记其他原包（来源证据可能已随归档移走），换包须带换包理由，拒绝")
+        return None
+    try:
+        head = capture.verified_package(layout, project_no)
+    except SourceIntakeError as error:
+        raise SourceIntakeError(f"显式更新找不到可核实的当前代包，拒绝：{error}") from error
+    if (
+        not head
+        or head.get("location") != "ARCHIVED"
+        or head["package"].get("sha256") != refresh_of_sha
+        or str(head.get("rwid")) != record_key
+    ):
+        raise SourceIntakeError("显式更新找不到被更新的当前代包，拒绝")
+    if refresh_of_sha == sha:
+        raise SourceIntakeError("重取的包与已归档的当前代字节相同，不换代")
+    return dict(head["package"])
+
+
 @_guarded_intake("attach-package")
 def attach_package(
     workspace: Any,
@@ -4672,6 +4704,27 @@ def attach_package(
             source,
             stored_existing,
         )
+    # 先判定再写：拒绝时不消费下载基线、不把新包复制进待处理目录。
+    _, existing_evidence = _load_evidence(layout, selected_project, batch_id, state=state)
+    prior_package = (existing_evidence.get("records", {}).get(record_key) or {}).get("package")
+    generation_prior = None
+    supersedes_location = None
+    if prior_package and prior_package.get("sha256") != sha:
+        if refresh_of_sha is None or prior_package.get("sha256") != refresh_of_sha:
+            raise SourceIntakeError("来源证据已绑定不同案卷包，拒绝自动恢复")
+        generation_prior, prior_package = prior_package, None
+    elif (
+        not prior_package
+        and not _is_acceptance_sample(state)
+        and not any((item or {}).get("package") for item in (existing_evidence.get("records") or {}).values())
+    ):
+        generation_prior = _registered_outside_pending_evidence(
+            layout, selected_project, record_key, sha, refresh_of_sha
+        )
+        if generation_prior is not None:
+            supersedes_location = "ARCHIVED"
+    if refresh_of_sha is not None and generation_prior is None:
+        raise SourceIntakeError("显式更新找不到被更新的当前代包，拒绝")
     consumption = _consume_download_baseline(baseline, baseline_path, sha)
     short = sha.removeprefix("sha256:")[:12]
     stored_name = f"{selected_project}_案卷包_{short}.zip"
@@ -4679,15 +4732,6 @@ def attach_package(
     pending.mkdir(parents=True, exist_ok=True)
     stored = pending / stored_name
     _copy_immutable(source, stored)
-    _, existing_evidence = _load_evidence(layout, selected_project, batch_id, state=state)
-    prior_package = (existing_evidence.get("records", {}).get(record_key) or {}).get("package")
-    generation_prior = None
-    if prior_package and prior_package.get("sha256") != sha:
-        if refresh_of_sha is None or prior_package.get("sha256") != refresh_of_sha:
-            raise SourceIntakeError("来源证据已绑定不同案卷包，拒绝自动恢复")
-        generation_prior, prior_package = prior_package, None
-    elif refresh_of_sha is not None and not prior_package:
-        raise SourceIntakeError("显式更新找不到被更新的当前代包，拒绝")
     attached_at = (prior_package or {}).get("attachedAt") or _timestamp()
     package = {
         "originalSuggestedName": (prior_package or {}).get("originalSuggestedName")
@@ -4713,6 +4757,8 @@ def attach_package(
         package["supersedes"] = generation_prior["sha256"]
         package["refreshReason"] = refresh_reason
         package["generation"] = int(generation_prior.get("generation") or 1) + 1
+        if supersedes_location is not None:
+            package["supersedesLocation"] = supersedes_location
     return _sync_and_cleanup_download_copy(
         layout,
         capture_path,

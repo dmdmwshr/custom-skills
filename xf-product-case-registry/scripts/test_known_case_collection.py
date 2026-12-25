@@ -2680,3 +2680,116 @@ def test_a_superseded_generation_whose_pending_directory_is_still_there_keeps_th
     case.layout.pending_case_dir(PROJECT).rmdir()
     case.layout.pending_case_dir(PROJECT).write_text("x", encoding="utf-8")
     assert _state(case) == "UNKNOWN"
+
+
+# ---- 事项163 追加：已归档案（待处理证据随目录移走）在新批次换代 ----
+
+def _tree_digest(root):
+    import hashlib
+
+    # 写入守卫自己的运行日志（运行记录/写入保护）每次调用都记，不算业务写入
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*")) if p.is_file() and p.relative_to(root).parts[0] != "运行记录"} if root.exists() else None
+
+
+def _attach_snapshotted(case, batch, name, text, **kwargs):
+    """记下载基线后、接包前给业务根拍快照；返回（结果或异常, 快照）。"""
+    baseline = source.record_download_baseline(case.layout, batch, RWID, case.downloads)
+    path = case.downloads / name
+    _zip(path, text)
+    before = _tree_digest(case.layout.root)
+    try:
+        result = source.attach_package(case.layout, batch, RWID, path, download_baseline=baseline,
+                                       allowed_download_dir=case.downloads, stability_interval=0,
+                                       sleep_fn=lambda _: None, **kwargs)
+    except source.SourceIntakeError as error:
+        return error, before
+    return result, before
+
+
+def test_an_archived_case_takes_an_audited_new_generation_in_a_new_batch(case):
+    info, folder = _archived_for_real(case)
+    archived = {p.name: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+    completions = ws.load_waterline(case.layout)["cases"][PROJECT]["history"]["completions"]
+    _second_batch(case)
+    of = package._validated_refresh(case.layout, PROJECT, "USER_REQUEST", None)
+    assert of["ofSha"] == info["sha256"]
+    second = _attach(case, BATCH2, "b.zip", "第二代", refresh_of_sha=of["ofSha"], refresh_reason="USER_REQUEST")
+    new = second["records"][RWID]["package"]
+    assert (new["supersedes"], new["generation"], new["supersedesLocation"]) == (info["sha256"], 2, "ARCHIVED")
+    assert new["relativePath"].startswith(f"原始案卷/待处理案卷/{PROJECT}/")
+    assert {p.name: p.read_bytes() for p in folder.rglob("*") if p.is_file()} == archived      # 已归档件原样
+    record = ws.load_waterline(case.layout)["cases"][PROJECT]
+    assert record["history"]["completions"] == completions                                     # 归档登记不改
+    assert (record["source"]["packageSha256"], record["source"]["packageGeneration"], record["source"]["packageSupersedes"]) == (
+        new["sha256"], 2, info["sha256"])
+    assert record["state"] == "PENDING_ORGANIZATION"                                             # 新一代照常待整理
+    head = capture.verified_package(case.layout, PROJECT)
+    assert head["package"]["sha256"] == new["sha256"] and head["location"] == "PENDING"
+    assert head["generations"] == [info["sha256"], new["sha256"]]
+    old = capture.locate_package(case.layout, PROJECT, info, RWID)
+    assert (old["state"], old["location"]) == ("OK", "ARCHIVED")                                 # 旧代仍从归档读回
+
+
+@pytest.mark.parametrize("fault", ["wrong-sha", "same-bytes", "archived-missing", "bad-reason", "no-reason", "other-rwid", "head-pending"])
+def test_an_archived_case_refuses_a_new_generation_it_cannot_prove_and_writes_nothing(case, fault, monkeypatch):
+    info, folder = _archived_for_real(case)
+    _second_batch(case)
+    text = "第二代"
+    kwargs = {"refresh_of_sha": info["sha256"], "refresh_reason": "RECENT_UNQUALIFIED"}
+    if fault == "wrong-sha":
+        kwargs["refresh_of_sha"] = "sha256:" + "0" * 64
+    if fault == "same-bytes":
+        text = "第一代"                                       # 与已归档当前代字节相同
+    if fault == "archived-missing":
+        for item in folder.glob("*.zip"):
+            item.unlink()
+    if fault == "bad-reason":
+        kwargs["refresh_reason"] = "WHATEVER"
+    if fault == "no-reason":
+        kwargs = {}
+    if fault in {"other-rwid", "head-pending"}:
+        real = capture.verified_package
+        changed = {"other-rwid": {"rwid": "99999999999"}, "head-pending": {"location": "PENDING"}}[fault]
+        monkeypatch.setattr(capture, "verified_package", lambda *a, **k: {**real(*a, **k), **changed})
+    result, before = _attach_snapshotted(case, BATCH2, "b.zip", text, **kwargs)
+    assert isinstance(result, source.SourceIntakeError), result
+    assert _tree_digest(case.layout.root) == before                 # 不消费基线、不复制新包、不写水位和证据
+    monkeypatch.undo()
+    if fault != "archived-missing":
+        assert _state(case) == "ARCHIVED"                           # 原包照旧可读回，没有生出冲突
+
+
+def test_a_refusal_leaves_the_baseline_usable_for_the_proper_refresh(case):
+    info, _ = _archived_for_real(case)
+    _second_batch(case)
+    baseline = source.record_download_baseline(case.layout, BATCH2, RWID, case.downloads)
+    path = case.downloads / "b.zip"
+    _zip(path, "第二代")
+    call = dict(download_baseline=baseline, allowed_download_dir=case.downloads, stability_interval=0, sleep_fn=lambda _: None)
+    with pytest.raises(source.SourceIntakeError, match="换包须带换包理由"):
+        source.attach_package(case.layout, BATCH2, RWID, path, **call)
+    second = source.attach_package(case.layout, BATCH2, RWID, path, refresh_of_sha=info["sha256"],
+                                   refresh_reason="RECENT_UNQUALIFIED", **call)
+    assert second["records"][RWID]["package"]["generation"] == 2
+
+
+def test_an_archived_case_whose_source_changed_is_refetched_through_the_audited_refresh(case):
+    """来源内容变化（changePending→NEW_EVIDENCE）后的重新取包：到期即为更新候选，按 RECENT_UNQUALIFIED 走同一条换代路径；不带理由仍拒绝。"""
+    import datetime
+
+    info, _ = _archived_for_real(case)
+    with ws._waterline_lock(case.layout):
+        data = ws.load_waterline(case.layout)
+        data["cases"][PROJECT]["source"]["changePending"] = True
+        ws._save_waterline_unlocked(case.layout, data)
+    later = datetime.date.today() + datetime.timedelta(days=30)
+    decision = views.package_decision_for_project(case.layout, PROJECT, today=later)
+    assert decision["action"] == "REFRESH_CANDIDATE" and "NEW_EVIDENCE" in decision["reasons"]
+    _second_batch(case)
+    with pytest.raises(source.SourceIntakeError, match="换包须带换包理由"):
+        _attach(case, BATCH2, "c.zip", "来源变化后")
+    of = package._validated_refresh(case.layout, PROJECT, "RECENT_UNQUALIFIED", later)
+    second = _attach(case, BATCH2, "b.zip", "来源变化后", refresh_of_sha=of["ofSha"], refresh_reason="RECENT_UNQUALIFIED")
+    assert second["records"][RWID]["package"]["generation"] == 2
+    assert capture.verified_package(case.layout, PROJECT)["generations"] == [info["sha256"], second["records"][RWID]["package"]["sha256"]]
