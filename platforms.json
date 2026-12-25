@@ -64,6 +64,48 @@
       "reason": "主人 2026-12-17（第二批发布时）：“12 月通报还在进行，消防业务（xf 开头）的 skill 不动。”xf-report-filler 是 12 月通报填报手册，Windows Codex 里的旧版暂不更新。",
       "release_when": "12 月通报做完后，经主人同意，随 xf- 开头的消防类手册一并发布到 Windows；发布后人工删除本条登记",
       "installed_tree_sha256": "2bcd13ef543975ed58200d1857315723f9ccb874e67fc919f7962270012f7ac0"
+    },
+    {
+      "target": "claude-wsl-links",
+      "skill": "localvault-credentials",
+      "kind": "extra",
+      "reason": "Windows 专用手册，不进发布库；Claude（WSL）需要消防业务与凭据流程，故 sync-claude-skills.sh 直接链接 Windows Codex 技能目录的现用版本（只读引用不复制）；2026-12-25 事项181（消防业务）。对账只记录，不算漂移。"
+    },
+    {
+      "target": "claude-wsl-links",
+      "skill": "xf-expert-review",
+      "kind": "extra",
+      "reason": "Windows 专用手册，不进发布库；Claude（WSL）需要消防业务与凭据流程，故 sync-claude-skills.sh 直接链接 Windows Codex 技能目录的现用版本（只读引用不复制）；2026-12-25 事项181（消防业务）。对账只记录，不算漂移。"
+    },
+    {
+      "target": "claude-wsl-links",
+      "skill": "xf-information-file-manager",
+      "kind": "extra",
+      "reason": "Windows 专用手册，不进发布库；Claude（WSL）需要消防业务与凭据流程，故 sync-claude-skills.sh 直接链接 Windows Codex 技能目录的现用版本（只读引用不复制）；2026-12-25 事项181（消防业务）。对账只记录，不算漂移。"
+    },
+    {
+      "target": "claude-wsl-links",
+      "skill": "xf-product-case-registry",
+      "kind": "extra",
+      "reason": "Windows 专用手册，不进发布库；Claude（WSL）需要消防业务与凭据流程，故 sync-claude-skills.sh 直接链接 Windows Codex 技能目录的现用版本（只读引用不复制）；2026-12-25 事项181（消防业务）。对账只记录，不算漂移。"
+    },
+    {
+      "target": "claude-wsl-links",
+      "skill": "xf-product-news-html",
+      "kind": "extra",
+      "reason": "Windows 专用手册，不进发布库；Claude（WSL）需要消防业务与凭据流程，故 sync-claude-skills.sh 直接链接 Windows Codex 技能目录的现用版本（只读引用不复制）；2026-12-25 事项181（消防业务）。对账只记录，不算漂移。"
+    },
+    {
+      "target": "claude-wsl-links",
+      "skill": "xf-product-standards",
+      "kind": "extra",
+      "reason": "Windows 专用手册，不进发布库；Claude（WSL）需要消防业务与凭据流程，故 sync-claude-skills.sh 直接链接 Windows Codex 技能目录的现用版本（只读引用不复制）；2026-12-25 事项181（消防业务）。对账只记录，不算漂移。"
+    },
+    {
+      "target": "claude-wsl-links",
+      "skill": "xf-report-filler",
+      "kind": "extra",
+      "reason": "Windows 专用手册，不进发布库；Claude（WSL）需要消防业务与凭据流程，故 sync-claude-skills.sh 直接链接 Windows Codex 技能目录的现用版本（只读引用不复制）；2026-12-25 事项181（消防业务）。对账只记录，不算漂移。"
     }
   ],
   "skills": {
