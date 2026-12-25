@@ -251,8 +251,30 @@ def _request_outcome(layout, config, context, directory, request, timeout, *, st
             "packageClickAttempts": int(started)}
 
 
-def _validated_refresh(layout, project: str, refresh_reason, today) -> dict:
-    """显式更新：必须有合法理由和当前代包；近期不合格周期更新还须计划判定为候选。"""
+def _request_already_attached(layout, batch_id: str, rwid: str, request: dict) -> dict | None:
+    """本批这份下载请求已由本批记录现绑的包消费并接入（消费回执登记的正是这个包）：续办直接回到这个包，
+    不再进入等待（等待会把已接件的案在水位上退回“等待下载”）。只读。"""
+    _, state = source._load_capture(layout, batch_id)
+    bound = ((state.get("records") or {}).get(str(rwid)) or {}).get("package") or {}
+    baseline = Path(str(request.get("baselinePath") or ""))
+    receipt = baseline.with_name(baseline.name + ".consumed.json")
+    if not bound.get("sha256") or not receipt.is_file():
+        return None
+    consumed = ws._read_progress_json(receipt, layout.root, "下载基线消费回执")
+    if consumed.get("packageSha256") != bound["sha256"]:
+        return None
+    return {"status": "RESUME_ORIGINAL_PACKAGE", "projectNo": request.get("projectNo"), "batchId": batch_id,
+            "rwid": str(rwid), "package": bound}
+
+
+def _validated_refresh(layout, project: str, refresh_reason, today, *, batch_id: str | None = None,
+                       rwid: str | None = None) -> dict:
+    """显式更新：必须有合法理由和当前代包；近期不合格周期更新还须是到期更新候选。
+
+    到期资格（RECENT_UNQUALIFIED）只在申请采集时核一次并登记进本批本案的采集请求（绑定批次、RWID、案号和被替换件）；
+    之后本批的打包、建基线、接包凭这份登记放行，不再按新采到的详情重算——来源有了进展正是要重取包的原因。
+    登记只认本批本 RWID、被替换件仍是当前代（或本批已按这次登记接入、尚未归档的新一代）；别的批次、别的案、
+    被替换件已变或已归档的旧登记都不借用，改为按当前证据重新判定。"""
     if refresh_reason not in source.REFRESH_REASONS:
         raise source.SourceIntakeError("显式更新理由不在允许集合内，拒绝重新打包")
     if refresh_reason == "BAD_LOCAL":
@@ -270,17 +292,31 @@ def _validated_refresh(layout, project: str, refresh_reason, today) -> dict:
     head = capture.verified_package(layout, project)
     if not head:
         raise source.SourceIntakeError("该案没有已验证的原包，无需也不能按更新处理")
+    head_sha = head["package"]["sha256"]
     if refresh_reason == "RECENT_UNQUALIFIED":
+        registered = source.registered_refresh_eligibility(layout, batch_id, rwid, project) if batch_id and rwid else None
+        if registered is not None:
+            of_sha = registered["ofSha"]
+            if of_sha == head_sha:
+                return {"ofSha": head_sha, "reason": refresh_reason, "eligibility": registered}
+            if (
+                head["package"].get("supersedes") == of_sha
+                and head.get("batchId") == batch_id
+                and str(head.get("rwid")) == str(rwid)
+                and head.get("location") != "ARCHIVED"
+            ):
+                # 本批已按这次登记接入新一代（尚未归档）：续办沿用登记，当前代就是新接入的这一代
+                return {"ofSha": head_sha, "reason": refresh_reason, "eligibility": registered}
         if __package__:
             from . import ledger_views as views
         else:
             import ledger_views as views
-        decision = views.package_decision_for_project(layout, project, today=today)
-        if decision["action"] != "REFRESH_CANDIDATE":
+        verdict = views.refresh_eligibility(layout, project, batch_id=batch_id, today=today)
+        if not verdict["eligible"]:
             raise source.SourceIntakeError(
-                "当前源证据不构成到期更新候选：" + decision["code"] + "，拒绝重新打包"
+                "当前源证据不构成到期更新候选：" + verdict["decision"]["code"] + "，拒绝重新打包"
             )
-    return {"ofSha": head["package"]["sha256"], "reason": refresh_reason}
+    return {"ofSha": head_sha, "reason": refresh_reason}
 
 
 def _directory_present(path: Path) -> bool:
@@ -345,7 +381,8 @@ def package_known_case(
     refreshing = refresh_reason is not None
     if refreshing:
         # 显式、受审计的更新：complete 不盖过它，但必须有合法理由与当前代包。
-        context["refresh"] = _validated_refresh(layout, project, refresh_reason, today)
+        context["refresh"] = _validated_refresh(layout, project, refresh_reason, today,
+                                                 batch_id=batch_id, rwid=context["rwid"])
     else:
         if source._verified_completed_waterline(layout, project):
             return {"status": "ALREADY_COMPLETED", "projectNo": project, "packageClickAttempts": 0}
@@ -381,6 +418,9 @@ def package_known_case(
         request_path = Path(pending["requestPath"])
     if request_path.exists():
         request = _read_request(layout, request_path, context)
+        attached = _request_already_attached(layout, batch_id, rwid, request)
+        if attached is not None:
+            return {**attached, "packageClickAttempts": 0}
         checkpoint = Path(request["checkpointPath"])
         if checkpoint.exists():
             action = ws._read_progress_json(checkpoint, layout.root, "原打包动作")

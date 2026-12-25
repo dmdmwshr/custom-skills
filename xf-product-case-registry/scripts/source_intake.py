@@ -29,7 +29,7 @@ import unicodedata
 import zipfile
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -67,6 +67,10 @@ DOWNLOAD_BASELINE_VERSION = "DownloadBaselineV1"
 TAIL_CURSOR_VERSION = "TailCursorV1"
 DOWNLOAD_WAIT_VERSION = "DownloadWaitV1"
 REFRESH_REASONS = frozenset({"RECENT_UNQUALIFIED", "BAD_LOCAL", "SPECIAL_ISSUE", "USER_REQUEST"})
+REFRESH_ELIGIBILITY_VERSION = "RefreshEligibilityV1"
+REFRESH_CLOSURE_VERSION = "RefreshClosureV1"
+REFRESH_CLOSURE_OUTCOMES = frozenset({"UNCHANGED_SAME_BYTES", "NO_NEW_PACKAGE", "ABANDONED"})
+REFRESH_RESIDUE_PREFIX = "已收口换代残留-"
 CAPTURE_FILE_NAME = "browser-capture.json"
 EVIDENCE_FILE_NAME = "source-evidence.json"
 try:
@@ -765,7 +769,7 @@ def record_download_baseline(
         ) is None:
             raise SourceIntakeError("详情项目编号已在水位中完成并通过完成核验，无需下载案卷包")
     if refresh_of_sha is not None:
-        _audited_refresh_head(
+        _checked_refresh_target(
             layout, str(record.get("projectNo") or ""), record_key, refresh_of_sha, refresh_reason
         )
     detail = record.get("collectionDetail") if collecting_annual else record.get("detail")
@@ -985,6 +989,10 @@ def _record_download_delivery(
         return
     if _verified_completed_waterline(layout, project_no):
         # 已完成并通过完成核验的案：送达观察只记在本批次；水位保持 COMPLETED，直到受审计换代真正接件成功才改
+        return
+    if record.get("package"):
+        # 本批记录已接入包（例如接件完成后进程被杀、重跑又进了等待）：之后的等待观察只记在本批次，
+        # 不把水位从“待整理”退回“已采详情/等待下载”；接件本身照常由 attach_package 推进水位
         return
     source_status = {
         "READY": "PACKAGE_READY_TO_ATTACH",
@@ -1498,16 +1506,18 @@ def _material_collection_active(
         or any(request.get(key) != value for key, value in expected.items())
     ):
         raise SourceIntakeError("年度材料采集请求与当前批次、RWID 或项目绑定不一致")
+    if record.get("refreshClosure"):
+        raise SourceIntakeError("本批本案的换代已显式收口（source close-refresh），不再在本批采集、建基线或接包；需要时另开批次重新申请")
     stored = (request.get("refreshOfSha"), request.get("refreshReason"))
     given = (refresh_of_sha, refresh_reason)
     if given != (None, None) and stored != (None, None) and given != stored:
-        # 唯一例外：本批已按登记的那次换代接入新一代，重算出的当前代就是它（同一理由）
+        # 唯一例外：本批已按登记的那次换代接入新一代（之后可能又在本批接了更新的一代），重算出的当前代就是本批记录现绑的包，
+        # 登记的被替换件在它的代链上（直接上一代，或本批记录里已被替换下的旧代），理由相同
         bound = record.get("package") or {}
-        if not (
-            given[1] == stored[1]
-            and bound.get("sha256") == given[0]
-            and bound.get("supersedes") == stored[0]
-        ):
+        replaced_here = {bound.get("supersedes")} | {
+            item.get("sha256") for item in record.get("previousPackages") or [] if isinstance(item, dict)
+        }
+        if not (given[1] == stored[1] and bound.get("sha256") == given[0] and stored[0] in replaced_here):
             raise SourceIntakeError("换包理由或被替换件与采集请求登记的不一致，拒绝")
     effective = given if given != (None, None) else stored
     _completed_refresh_head(layout, str(record.get("projectNo") or ""), rwid, *effective)
@@ -1534,11 +1544,15 @@ def request_case_material_collection(
     requested_at: datetime | str | None = None,
     refresh_of_sha: str | None = None,
     refresh_reason: str | None = None,
+    today: date | None = None,
 ) -> dict[str, Any]:
     """显式提升已知不合格单案；保留年度身份、跳过标记和所有原下载断点。
 
     已完成并通过完成核验的案：只有带合法换包理由、且 ``refresh_of_sha`` 是本案已核实已归档的当前代时才可申请，
-    理由与被替换件登记进采集请求，供后续详情、建基线、接包核对；不带理由照旧拒绝。"""
+    理由与被替换件登记进采集请求，供后续详情、建基线、接包核对；不带理由照旧拒绝。
+    近期不合格到期更新（RECENT_UNQUALIFIED）在这里核一次到期资格（当前证据或本批观察之前的证据任一为到期候选），
+    结果登记进本批本案的采集请求（RefreshEligibilityV1，绑定批次、RWID、案号、被替换件），之后不按新详情重算。
+    坏包更新（BAD_LOCAL，未完成案）沿用原判定：原包确实读不回（缺失或摘要不符）且本案只登记过这一个包。"""
 
     if __package__:
         from . import source_coverage as coverage
@@ -1571,7 +1585,7 @@ def request_case_material_collection(
     _check_refresh_arguments(refresh_of_sha, refresh_reason)
     _completed_refresh_head(layout, project, key, refresh_of_sha, refresh_reason)
     if refresh_of_sha is not None:
-        _audited_refresh_head(layout, project, key, refresh_of_sha, refresh_reason)
+        _checked_refresh_target(layout, project, key, refresh_of_sha, refresh_reason)
     if record.get("materialCollection") is not None:
         _material_collection_active(
             layout, state, key, record, refresh_of_sha=refresh_of_sha, refresh_reason=refresh_reason
@@ -1589,6 +1603,10 @@ def request_case_material_collection(
     }
     if refresh_of_sha is not None:
         record["materialCollection"].update(refreshOfSha=refresh_of_sha, refreshReason=refresh_reason)
+    if refresh_reason == "RECENT_UNQUALIFIED":
+        record["materialCollection"]["refreshEligibility"] = _recent_refresh_eligibility(
+            layout, batch_id, key, project, refresh_of_sha, today, requested
+        )
     state["materialRwids"] = list(dict.fromkeys([*state.get("materialRwids", []), key]))
     _refresh_progress(state)
     state["updatedAt"] = requested
@@ -4560,6 +4578,12 @@ def _sync_attached_package(
 
     record = state["records"][record_key]
     record["projectNo"] = project_no
+    bound = record.get("package")
+    if bound and bound.get("sha256") != package["sha256"] and package.get("supersedes") == bound.get("sha256"):
+        # 同一记录里接入更新的一代：被替换的那一代登记原样留在本记录（previousPackages），代链才能从链头一直走到第一代
+        retired = record.setdefault("previousPackages", [])
+        if all((item or {}).get("sha256") != bound["sha256"] for item in retired):
+            retired.append(copy.deepcopy(bound))
     record["package"] = package
     remaining_conflicts = []
     resolved_conflicts = state.setdefault("resolvedConflicts", [])
@@ -4639,9 +4663,94 @@ def _check_refresh_arguments(refresh_of_sha: str | None, refresh_reason: str | N
         raise SourceIntakeError("显式更新理由不在允许集合内")
 
 
+def _checked_refresh_target(
+    layout: Any, project_no: str, record_key: str, refresh_of_sha: str | None, refresh_reason: str | None
+) -> dict[str, Any] | None:
+    """申请采集、建下载基线时核被替换件（只读）。
+
+    未完成案的坏包更新（BAD_LOCAL）沿用原判定，不要求原包能读回——坏包更新的前提正是读不回：原包确为缺失或摘要不符
+    （路径不安全、身份不明等 UNKNOWN 不算），且本案只登记过这一个包、就是 ``refresh_of_sha``；原包能读回则 BAD_LOCAL 不成立。
+    其余理由（以及已完成案的任何理由）要求 ``refresh_of_sha`` 是本案已核实的当前代（见 ``_audited_refresh_head``）。"""
+    if refresh_reason == "BAD_LOCAL" and not _verified_completed_waterline(layout, project_no):
+        capture = _capture_module()
+        try:
+            capture.verified_package(layout, project_no)
+        except capture.PackageUnreadable as error:
+            if error.state in {"FILE_MISSING", "SHA_MISMATCH"} and capture.recorded_package_shas(
+                layout, project_no
+            ) == [refresh_of_sha]:
+                return None
+            raise SourceIntakeError(
+                f"坏包更新的被替换件须是本案唯一登记且确已缺失或损坏的原包，拒绝：{error}"
+            ) from error
+        raise SourceIntakeError("原包可正常回读，BAD_LOCAL 不成立，拒绝")
+    return _audited_refresh_head(layout, project_no, record_key, refresh_of_sha, refresh_reason)
+
+
+def _recent_refresh_eligibility(
+    layout: Any, batch_id: str, record_key: str, project_no: str, refresh_of_sha: str | None,
+    today: date | None, requested: str,
+) -> dict[str, Any]:
+    """申请采集时核一次近期不合格到期资格，返回要登记的内容；不成立就拒绝（调用方尚未写任何东西）。"""
+    if __package__:
+        from .ledger_views import refresh_eligibility
+    else:
+        from ledger_views import refresh_eligibility
+    verdict = refresh_eligibility(layout, project_no, batch_id=batch_id, today=today)
+    decision = verdict["decision"]
+    if not verdict["eligible"]:
+        raise SourceIntakeError("当前源证据不构成到期更新候选：" + str(decision.get("code")) + "，拒绝重新打包")
+    return {
+        "schemaVersion": REFRESH_ELIGIBILITY_VERSION,
+        "reason": "RECENT_UNQUALIFIED",
+        "batchId": batch_id,
+        "rwid": record_key,
+        "projectNo": project_no,
+        "ofSha": refresh_of_sha,
+        "basis": verdict["basis"],
+        "decisionCode": decision.get("code"),
+        "causes": list(decision.get("causes") or decision.get("reasons") or []),
+        "checkedOn": (today or datetime.now(SHANGHAI).date()).isoformat(),
+        "checkedAt": requested,
+    }
+
+
+def registered_refresh_eligibility(layout: Any, batch_id: str, rwid: str, project_no: str) -> dict[str, Any] | None:
+    """本批本案采集请求里登记的近期不合格到期资格（只读）。
+
+    只认绑定齐全且自洽的登记：请求与登记都属于这个批次、这个 RWID、这个案号，请求仍对应本批这条记录，
+    理由都是 RECENT_UNQUALIFIED，登记的被替换件就是请求登记的被替换件，且本批换代没有收口；否则返回 None（调用方按当前证据重新判定）。"""
+    try:
+        _, state = _load_capture(_layout(layout), batch_id)
+    except SourceIntakeError:
+        return None
+    key = str(rwid).strip()
+    record = (state.get("records") or {}).get(key) or {}
+    request = record.get("materialCollection") or {}
+    eligibility = request.get("refreshEligibility") or {}
+    binding = {"batchId": batch_id, "rwid": key, "projectNo": project_no}
+    if (
+        not isinstance(request, dict)
+        or not isinstance(eligibility, dict)
+        or record.get("aliasOf")
+        or record.get("refreshClosure")
+        or record.get("projectNo") != project_no
+        or any(request.get(k) != v for k, v in binding.items())
+        or any(eligibility.get(k) != v for k, v in binding.items())
+        or eligibility.get("schemaVersion") != REFRESH_ELIGIBILITY_VERSION
+        or request.get("refreshReason") != "RECENT_UNQUALIFIED"
+        or eligibility.get("reason") != "RECENT_UNQUALIFIED"
+        or not request.get("refreshOfSha")
+        or eligibility.get("ofSha") != request.get("refreshOfSha")
+        or request.get("sourceRecordFingerprint") != _record_equivalence(record)
+    ):
+        return None
+    return dict(eligibility)
+
+
 def _project_package_shas(layout: Any, project_no: str) -> set[str]:
-    """本案登记过的全部包摘要：各正式采集批次 + 水位当前包、上代链与归档登记（历史归档/手动交件只在水位里）。"""
-    shas = set(_capture_module().recorded_package_shas(layout, project_no))
+    """本案登记过的全部包摘要：各正式采集批次（含同一记录里被新一代替换下的旧代）+ 水位当前包、上代链与归档登记。"""
+    shas = set(_capture_module().recorded_package_shas(layout, project_no, include_retired=True))
     if load_waterline is not None:
         record = (load_waterline(layout).get("cases") or {}).get(project_no) or {}
         source = record.get("source") or {}
@@ -4834,7 +4943,29 @@ def _new_package_generation(
                 supersedes_location = "ARCHIVED"
     if refresh_of_sha is not None and generation_prior is None:
         raise SourceIntakeError("显式更新找不到被更新的当前代包，拒绝")
+    if generation_prior is not None and refresh_reason == "RECENT_UNQUALIFIED":
+        _recent_registration_not_borrowed(layout, batch_id, record_key, project_no, refresh_of_sha)
     return prior_package, generation_prior, supersedes_location
+
+
+def _recent_registration_not_borrowed(
+    layout: Any, batch_id: str, record_key: str, project_no: str, refresh_of_sha: str | None
+) -> None:
+    """本批登记的近期不合格到期资格只覆盖它登记的那个被替换件：本批接下一代（替换的是本批刚接入的新一代）时
+    不借用这份登记，改按当前证据重新判定，不是到期更新候选就拒绝（只读，在任何写入之前）。本批没有登记的照原判定。"""
+    registered = registered_refresh_eligibility(layout, batch_id, record_key, project_no)
+    if registered is None or registered.get("ofSha") == refresh_of_sha:
+        return
+    if __package__:
+        from .ledger_views import refresh_eligibility
+    else:
+        from ledger_views import refresh_eligibility
+    verdict = refresh_eligibility(layout, project_no)
+    if not verdict["eligible"]:
+        raise SourceIntakeError(
+            "本批登记的到期资格只覆盖登记的被替换件，不借给下一代；当前源证据不构成到期更新候选："
+            + str(verdict["decision"].get("code")) + "，拒绝"
+        )
 
 
 @_guarded_intake("attach-package")
@@ -5005,6 +5136,212 @@ def attach_package(
     )
 
 
+def _reparse_or_link(path: Path) -> bool:
+    metadata = path.lstat()
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(metadata.st_mode) or bool(getattr(metadata, "st_file_attributes", 0) & reparse_flag)
+
+
+def _refresh_residue_problem(
+    layout: Any, pending: Path, batch_id: str, record_key: str, project_no: str, record: dict[str, Any]
+) -> str | None:
+    """只读：已完成案的“待处理案卷/<案号>/”是否只装着本案本批这次换代采集留下的来源证据和详情截图。
+
+    要求：目录本身和其中每一项都不是联接/链接；只有一层普通文件；``source-evidence.json`` 属于本案、只登记本批、
+    只有本 RWID 一条记录且没有任何包登记；其余每个文件都是这条记录登记的详情截图（来源证据里的截图与截图观察，
+    或本批记录采集详情里登记的截图、截图观察、分段截图与覆盖索引）且摘要一致。不满足返回原因。"""
+    if _reparse_or_link(pending) or not pending.is_dir():
+        return "待处理目录是联接、链接或不是目录"
+    evidence_path = pending / EVIDENCE_FILE_NAME
+    entries = sorted(pending.iterdir(), key=lambda item: item.name)
+    if any(_reparse_or_link(item) or not item.is_file() for item in entries):
+        return "待处理目录里有联接、链接或子目录"
+    if not evidence_path.is_file():
+        return "待处理目录里没有来源证据"
+    try:
+        evidence = _read_json(evidence_path, "来源证据")
+    except SourceIntakeError as error:
+        return f"来源证据读不出：{error}"
+    records = evidence.get("records") or {}
+    if (
+        evidence.get("schemaVersion") != SOURCE_EVIDENCE_VERSION
+        or evidence.get("projectNo") != project_no
+        or set(evidence.get("batchIds") or []) != {batch_id}
+        or set(records) != {record_key}
+    ):
+        return "来源证据不只属于本案本批这条记录"
+    item = records[record_key] or {}
+    if item.get("package") or item.get("previousPackages"):
+        return "来源证据里有包登记"
+    allowed: dict[str, str] = {}
+    detail = record.get("collectionDetail") or {}
+    shots = [item.get("screenshot"), *(item.get("screenshotObservations") or []),
+             detail.get("screenshot"), *(detail.get("screenshotObservations") or [])]
+    for segment_set in detail.get(SEGMENT_SET_KEY) or []:
+        shots += [segment_set.get("index"), *(segment_set.get("segments") or [])]
+    for shot in shots:
+        if isinstance(shot, dict) and shot.get("relativePath") and shot.get("sha256"):
+            target = (Path(layout.root) / str(shot["relativePath"]).replace("\\", "/")).resolve()
+            allowed[str(target)] = shot["sha256"]
+    for entry in entries:
+        if entry.name == EVIDENCE_FILE_NAME:
+            continue
+        expected = allowed.get(str(entry.resolve()))
+        if expected is None:
+            return f"待处理目录里有不属于这次换代采集的文件：{entry.name}"
+        if _sha256(entry) != expected:
+            return f"详情截图摘要与登记不符：{entry.name}"
+    return None
+
+
+def _residue_references(value: Any, prefix: str) -> list[str]:
+    """水位来源字段里指向残留目录的路径字符串（只读）。"""
+    if isinstance(value, dict):
+        return [hit for item in value.values() for hit in _residue_references(item, prefix)]
+    if isinstance(value, list):
+        return [hit for item in value for hit in _residue_references(item, prefix)]
+    if isinstance(value, str) and value.replace("\\", "/").startswith(prefix):
+        return [value]
+    return []
+
+
+@_guarded_intake("close-refresh")
+def close_refresh(
+    workspace: Any,
+    batch_id: str,
+    rwid: str,
+    *,
+    reason: str,
+    outcome: str = "ABANDONED",
+    closed_at: datetime | str | None = None,
+) -> dict[str, Any]:
+    """显式收口一次停在中途的换代（申请了、可能采了详情或点了打包，但没接成新一代）。
+
+    只对本批里登记过换代申请（采集请求带 refreshOfSha/refreshReason）的这条记录：本批记录没接入新一代
+    （没有包，或仍是被替换件本身）、待处理来源证据里本 RWID 也没登记新包。收口登记进本批记录（RefreshClosureV1：
+    结果、原因、时间、被替换件、本批本案的下载请求及其动作状态）；之后本批不再为本案采集、建基线、接包，
+    这些下载请求不再挡后续批次。已完成案若因这次采集留下“待处理案卷/<案号>/”，且其中只有本案本批这次换代的来源证据
+    和详情截图，就整体改名移到“采集批次/<批次>/material-capture/<案号>/已收口换代残留-<时间>/”（不删除；目标已存在不覆盖；
+    含包、其他文件、联接或不明项一律拒绝、原样不动），原路径、新路径和原因登记在收口记录里，水位里指向它的分类证据路径改指新位置。
+    中途中断重跑同一命令可续。归档件、归档登记、完成态都不动。"""
+    if outcome not in REFRESH_CLOSURE_OUTCOMES:
+        raise SourceIntakeError("收口结果须是 " + "/".join(sorted(REFRESH_CLOSURE_OUTCOMES)))
+    if not isinstance(reason, str) or not reason.strip():
+        raise SourceIntakeError("收口必须写明原因")
+    reason = reason.strip()
+    layout = _layout(workspace)
+    capture_path, state = _load_capture(layout, batch_id)
+    record_key = _require_rwid(rwid)
+    record = (state.get("records") or {}).get(record_key)
+    if record is None:
+        raise SourceIntakeError("收口的 RWID 不在批次清单中")
+    if record.get("aliasOf"):
+        raise SourceIntakeError(f"该 RWID 已合并，请使用主记录 {record['aliasOf']}")
+    project_no = _require_project_no(str(record.get("projectNo") or ""))
+    request = record.get("materialCollection") or {}
+    of_sha, refresh_reason = request.get("refreshOfSha"), request.get("refreshReason")
+    if not of_sha or not refresh_reason:
+        raise SourceIntakeError("本批本案没有登记的换代申请，无需也不能收口")
+    closure = record.get("refreshClosure")
+    if closure and (closure.get("reason") != reason or closure.get("outcome") != outcome):
+        raise SourceIntakeError("本批本案的换代已用不同的结果或原因收口，拒绝改写")
+    bound = record.get("package") or {}
+    if bound and bound.get("sha256") != of_sha:
+        raise SourceIntakeError("本批已接入新一代，不能收口；按正常整理、核验、归档办理")
+    evidence_dir = _case_evidence_dir(layout, state, project_no, batch_id)
+    evidence_file = evidence_dir / EVIDENCE_FILE_NAME
+    if evidence_file.is_file():
+        evidence_item = ((_read_json(evidence_file, "来源证据").get("records") or {}).get(record_key)) or {}
+        pending_package = evidence_item.get("package") or {}
+        if pending_package and pending_package.get("sha256") != of_sha:
+            raise SourceIntakeError("来源证据里本 RWID 已登记新包（接件写到一半），先按原命令续办接件，不能收口")
+    completed = _verified_completed_waterline(layout, project_no)
+    material = layout.batch_dir(batch_id) / "material-capture" / project_no
+    requests = []
+    for path in sorted(material.glob("download-request*.json")) if material.is_dir() else []:
+        value = _read_json(path, "原下载请求")
+        if value.get("projectNo") != project_no or str(value.get("rwid")) != record_key:
+            continue
+        checkpoint = Path(str(value.get("checkpointPath") or ""))
+        action = _read_json(checkpoint, "原打包动作") if checkpoint.is_file() else {}
+        requests.append({
+            "requestRelativePath": path.resolve().relative_to(Path(layout.root).resolve()).as_posix(),
+            "actionState": action.get("state"),
+            "submitted": action.get("submitted"),
+        })
+    residue = (closure or {}).get("residue")
+    if closure is None:
+        stamp = _timestamp(closed_at)
+        residue = None
+        pending = layout.pending_case_dir(project_no)
+        if completed and os.path.lexists(pending):
+            problem = _refresh_residue_problem(layout, pending, batch_id, record_key, project_no, record)
+            if problem:
+                raise SourceIntakeError("待处理案卷目录不能按换代残留移走，收口拒绝、原样不动：" + problem)
+            compact = datetime.fromisoformat(stamp).astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            target = material / f"{REFRESH_RESIDUE_PREFIX}{compact}"
+            if os.path.lexists(target):
+                raise SourceIntakeError("残留目录的目标位置已存在，拒绝覆盖")
+            root = Path(layout.root).resolve()
+            residue = {
+                "status": "MOVING",
+                "fromRelativePath": pending.resolve().relative_to(root).as_posix(),
+                "toRelativePath": material.resolve().relative_to(root).as_posix() + "/" + target.name,
+                "reason": reason,
+            }
+        closure = {
+            "schemaVersion": REFRESH_CLOSURE_VERSION,
+            "batchId": batch_id,
+            "rwid": record_key,
+            "projectNo": project_no,
+            "refreshOfSha": of_sha,
+            "refreshReason": refresh_reason,
+            "outcome": outcome,
+            "reason": reason,
+            "closedAt": stamp,
+            "completedCase": bool(completed),
+            "downloadRequests": requests,
+            "residue": residue,
+        }
+        record["refreshClosure"] = closure
+        state["updatedAt"] = stamp
+        _write_json(capture_path, state)
+    if residue and residue.get("status") == "MOVING":
+        source_dir = Path(layout.root) / residue["fromRelativePath"]
+        target_dir = Path(layout.root) / residue["toRelativePath"]
+        source_there, target_there = os.path.lexists(source_dir), os.path.lexists(target_dir)
+        if source_there and target_there:
+            raise SourceIntakeError("残留目录原位置和目标位置同时存在，结果不明，拒绝继续，请人工核对")
+        if source_there:
+            problem = _refresh_residue_problem(layout, source_dir, batch_id, record_key, project_no, record)
+            if problem:
+                raise SourceIntakeError("待处理案卷目录不能按换代残留移走，原样不动：" + problem)
+            target_dir.parent.mkdir(parents=True, exist_ok=True)
+            write_guard.note_moved(source_dir, target_dir)
+            os.rename(source_dir, target_dir)
+        elif not target_there:
+            raise SourceIntakeError("残留目录原位置和目标位置都不存在，结果不明，拒绝继续，请人工核对")
+        if load_waterline is not None:
+            prefix = residue["fromRelativePath"] + "/"
+            current = ((load_waterline(layout).get("cases") or {}).get(project_no) or {}).get("source") or {}
+            classification = current.get("classification") or {}
+            path = str(classification.get("evidencePath") or "").replace("\\", "/")
+            if path.startswith(prefix):
+                moved = residue["toRelativePath"] + "/" + path[len(prefix):]
+                _maybe_waterline(layout, project_no, source={"classification": {**classification, "evidencePath": moved}})
+                residue["classificationRepointed"] = {"from": path, "to": moved}
+                current = ((load_waterline(layout).get("cases") or {}).get(project_no) or {}).get("source") or {}
+            left = _residue_references(current, prefix)
+            if left:
+                residue["unresolvedWaterlineReferences"] = left
+        residue["status"] = "MOVED"
+        record["refreshClosure"]["residue"] = residue
+        state["updatedAt"] = _timestamp()
+        _write_json(capture_path, state)
+    return {"status": "CLOSED", "batchId": batch_id, "rwid": record_key, "projectNo": project_no,
+            "refreshClosure": record["refreshClosure"]}
+
+
 @_guarded_intake("resolve-refreshed-package-conflicts")
 def resolve_refreshed_package_conflicts(workspace: Any, batch_id: str, rwid: str) -> dict[str, Any]:
     """A PACKAGE_CONFLICT raised before an audited refresh is stale once the record holds the superseding generation."""
@@ -5089,6 +5426,25 @@ def _persist_download_delivery(
     _record_download_delivery(layout, capture_path, state, rwid, current, result)
 
 
+def _baseline_consumed_by_other(baseline: dict[str, Any], baseline_path: Path, sha: str) -> None:
+    """只读：下载基线已有消费回执、且回执登记的不是这个包时拒绝（与 ``_consume_download_baseline`` 同一核对口径）。"""
+    receipt_path = baseline_path.with_name(baseline_path.name + ".consumed.json")
+    if not receipt_path.exists():
+        return
+    existing = _read_json(receipt_path, "下载基线消费回执")
+    expected = {
+        "schemaVersion": "DownloadBaselineConsumptionV1",
+        "batchId": baseline["batchId"],
+        "rwid": baseline["rwid"],
+        "projectNo": baseline["projectNo"],
+        "baselineRelativePath": baseline["relativePath"],
+        "baselineFingerprint": baseline["fingerprint"],
+        "packageSha256": sha,
+    }
+    if any(existing.get(key) != value for key, value in expected.items()):
+        raise SourceIntakeError("下载基线已被其他案卷包消费")
+
+
 def _attach_precheck(
     layout: Any,
     batch_id: str,
@@ -5097,15 +5453,19 @@ def _attach_precheck(
     download: Path,
     refresh_of_sha: str | None,
     refresh_reason: str | None,
+    baseline: dict[str, Any] | None = None,
+    baseline_path: Path | None = None,
 ) -> None:
     """await-download --attach 在记送达之前，按批次状态的最新内容重做接包的只读判定；拒绝就原样抛出，什么都不写。
-    下载文件的稳定性、ZIP 安全检查和基线消费仍由随后的 attach_package 负责。"""
+    包括下载基线是否已被别的包消费（只读核回执）；下载文件的稳定性、ZIP 安全检查和真正的基线消费仍由随后的 attach_package 负责。"""
     _, state = _load_capture(layout, batch_id)
     _waited_record_project(state, record_key, project_no)
     record, selected_project = _attach_record_gate(
         layout, state, record_key, project_no, refresh_of_sha, refresh_reason
     )
     sha = _sha256(download)
+    if baseline is not None and baseline_path is not None:
+        _baseline_consumed_by_other(baseline, baseline_path, sha)
     existing = record.get("package")
     _refuse_same_bytes_refresh(layout, selected_project, existing, sha, refresh_of_sha)
     if existing and not (refresh_of_sha is not None and existing.get("sha256") == refresh_of_sha != sha):
@@ -5157,7 +5517,7 @@ def await_download(
         _attach_record_gate(layout, state, record_key, None, refresh_of_sha, refresh_reason)
     expected_project = record.get("projectNo") or (record.get("detail") or {}).get("projectNo")
     project_no = _require_project_no(str(expected_project or "").strip().upper())
-    baseline, _ = _validate_bound_download_baseline(
+    baseline, baseline_path = _validate_bound_download_baseline(
         layout,
         batch_id,
         record_key,
@@ -5188,7 +5548,7 @@ def await_download(
     if attach and result["status"] == "READY":
         _attach_precheck(
             layout, batch_id, record_key, project_no, Path(str(result["downloadPath"])),
-            refresh_of_sha, refresh_reason,
+            refresh_of_sha, refresh_reason, baseline, baseline_path,
         )
     _persist_download_delivery(workspace, batch_id, record_key, project_no, result, baseline)
     if result["status"] != "READY" or not attach:
@@ -5228,6 +5588,7 @@ __all__ = [
     "add_page",
     "attach_package",
     "await_download",
+    "close_refresh",
     "begin",
     "begin_capture",
     "capture_download_baseline",

@@ -41,14 +41,26 @@ def case_context(layout, batch_id: str, rwid: str, project: str) -> dict:
             "unitName": str(unit), "batchId": batch_id}
 
 
-def recorded_package_shas(layout, project: str) -> list[str]:
-    """只读已登记的包摘要（不回读字节），供坏包诊断判断唯一登记。"""
+def _record_packages(record: dict, *, include_retired: bool) -> list[dict]:
+    """记录现绑的包，以及（可选）同一记录里被新一代替换下、原样保留的旧代登记（previousPackages）。"""
+    packages = [record["package"]] if record.get("package") else []
+    if include_retired:
+        packages += [item for item in record.get("previousPackages") or [] if isinstance(item, dict) and item.get("sha256")]
+    return packages
+
+
+def recorded_package_shas(layout, project: str, *, include_retired: bool = False) -> list[str]:
+    """只读已登记的包摘要（不回读字节），供坏包诊断判断唯一登记。
+
+    默认只看各记录现绑的包（坏包更新“只登记过唯一原包”的口径不变）；``include_retired`` 另计同一记录里被替换下的旧代。"""
     shas = []
     for state in coverage.formal_captures(layout):
         for record in state.get("records", {}).values():
-            package = record.get("package")
-            if record.get("projectNo") == project and package and package["sha256"] not in shas:
-                shas.append(package["sha256"])
+            if record.get("projectNo") != project:
+                continue
+            for package in _record_packages(record, include_retired=include_retired):
+                if package["sha256"] not in shas:
+                    shas.append(package["sha256"])
     return shas
 
 
@@ -161,21 +173,36 @@ def locate_package(layout, project: str, package: dict, rwid: str | None = None)
 
 
 def verified_package(layout, project: str) -> dict | None:
-    """Existing packages lead back to their original capture, never to another click."""
-    found = []
-    for state in coverage.formal_captures(layout):
-        for key, record in state.get("records", {}).items():
-            if record.get("projectNo") != project or not record.get("package"):
-                continue
-            package = record["package"]
-            located = locate_package(layout, project, package, key)
-            if located["state"] != "OK":
-                raise PackageUnreadable(
-                    located["state"], "原案卷包与哈希无法回读；保留失败断点，不重新打包（" + located["reason"] + "）")
-            found.append({"status": "RESUME_ORIGINAL_PACKAGE", "projectNo": project,
-                          "batchId": state["batchId"], "rwid": key, "package": package,
-                          "location": located["location"]})
+    """Existing packages lead back to their original capture, never to another click.
+
+    同一记录里被新一代替换下的旧代（previousPackages）也按登记回读并进入代链核对，链从链头一直走到第一代。
+    任一已登记包读不回照旧拒绝（PackageUnreadable）；唯一例外是坏包更新：读不回（缺失或摘要不符）的那一代
+    已被一个能读回、理由为 BAD_LOCAL 的新一代明确替换——坏包本来就读不回，它作为链上的旧代保留登记、不再阻断。"""
+    found, failures = [], []
+    for retired in (False, True):
+        for state in coverage.formal_captures(layout):
+            for key, record in state.get("records", {}).items():
+                if record.get("projectNo") != project or not record.get("package"):
+                    continue
+                packages = _record_packages(record, include_retired=True)
+                for package in (packages[1:] if retired else packages[:1]):
+                    located = locate_package(layout, project, package, key)
+                    if located["state"] != "OK":
+                        failures.append((package, located))
+                        continue
+                    found.append({"status": "RESUME_ORIGINAL_PACKAGE", "projectNo": project,
+                                  "batchId": state["batchId"], "rwid": key, "package": package,
+                                  "location": located["location"]})
+    bad_local_replaced = {item["package"].get("supersedes") for item in found
+                          if item["package"].get("refreshReason") == "BAD_LOCAL"}
     by_sha = {}
+    for package, located in failures:
+        if located["state"] in {"FILE_MISSING", "SHA_MISMATCH"} and package.get("sha256") in bad_local_replaced:
+            by_sha.setdefault(package["sha256"], {"status": "SUPERSEDED_BAD_PACKAGE", "projectNo": project,
+                                                  "package": package, "location": None})
+            continue
+        raise PackageUnreadable(
+            located["state"], "原案卷包与哈希无法回读；保留失败断点，不重新打包（" + located["reason"] + "）")
     for item in found:
         by_sha.setdefault(item["package"]["sha256"], item)
     if len(by_sha) > 1:
@@ -201,7 +228,7 @@ def verified_package(layout, project: str) -> dict | None:
         head = dict(by_sha[heads[0]])
         head["generations"] = list(reversed(chain))
         return head
-    return found[0] if found else None
+    return next(iter(by_sha.values()), None)
 
 
 def _request_package_attached(directory: Path, request: dict) -> bool:
@@ -211,6 +238,20 @@ def _request_package_attached(directory: Path, request: dict) -> bool:
     state = json.loads(capture_path.read_text(encoding="utf-8"))
     record = (state.get("records") or {}).get(str(request.get("rwid")))
     return bool(record and record.get("package"))
+
+
+def _request_refresh_closed(directory: Path, request: dict) -> bool:
+    """该下载请求所在批次的本案换代已显式收口（source close-refresh 登记了这份请求）：不再作为在途下载续看。"""
+    capture_path = directory / "browser-capture.json"
+    if not capture_path.is_file():
+        return False
+    state = json.loads(capture_path.read_text(encoding="utf-8"))
+    record = (state.get("records") or {}).get(str(request.get("rwid"))) or {}
+    closure = record.get("refreshClosure") or {}
+    return bool(
+        closure.get("projectNo") == request.get("projectNo")
+        and closure.get("batchId") == request.get("batchId")
+    )
 
 
 def pending_download_request(layout, project: str, *, ignore_attached: bool = False) -> dict | None:
@@ -226,6 +267,8 @@ def pending_download_request(layout, project: str, *, ignore_attached: bool = Fa
                 continue
             if ignore_attached and _request_package_attached(directory, request):
                 continue  # 显式刷新只忽略已接件完成的旧请求；未接件的在途/未知请求仍须先对账
+            if _request_refresh_closed(directory, request):
+                continue  # 该批换代已显式收口（登记了原因和这份请求的状态）：不再挡后续批次
             checkpoint = Path(str(request.get("checkpointPath") or ""))
             ws._validated_workspace_path(checkpoint, layout.root, "原下载动作", must_exist=False)
             action = {}
@@ -313,7 +356,8 @@ def capture_known_case(
             from . import package_source_case as packager
         else:
             import package_source_case as packager
-        refresh = packager._validated_refresh(layout, project, refresh_reason, today)
+        refresh = packager._validated_refresh(layout, project, refresh_reason, today,
+                                              batch_id=batch_id, rwid=context["rwid"])
         existing = pending_download_request(layout, project, ignore_attached=True)
     else:
         if source._verified_completed_waterline(layout, project):
@@ -323,7 +367,7 @@ def capture_known_case(
         return {**existing, "packageDownloads": 0, "ocr": 0, "uploads": 0}
     state = source.request_case_material_collection(layout, batch_id, rwid, project,
                                                     refresh_of_sha=refresh.get("ofSha"),
-                                                    refresh_reason=refresh.get("reason"))
+                                                    refresh_reason=refresh.get("reason"), today=today)
     record = state["records"][rwid]
     if verified_detail(layout, record):
         return _summary(context, "DETAIL_ALREADY_CAPTURED")

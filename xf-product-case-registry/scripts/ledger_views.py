@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 from collections import Counter
+from copy import deepcopy
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -1775,10 +1776,14 @@ def package_decision(
     return paced("PKG_REFRESH_DUE_RECENT_UNQUALIFIED")
 
 
-def _package_capture_index(layout: Any) -> dict[str, dict[str, Any]]:
-    """一次扫描正式 capture：每案的源状态观察（已结案单调优先）与已登记包。"""
+def _package_capture_index(layout: Any, *, exclude_batch: str | None = None) -> dict[str, dict[str, Any]]:
+    """一次扫描正式 capture：每案的源状态观察（已结案单调优先）与已登记包（含同一记录里被新一代替换下的旧代）。
+
+    ``exclude_batch``：按“这一批观察之前”的视角判定时，不计该批次的观察与包（只读，供换代申请核到期资格）。"""
     index: dict[str, dict[str, Any]] = {}
     for state in coverage_api.formal_captures(layout):
+        if exclude_batch is not None and state.get("batchId") == exclude_batch:
+            continue
         stamp = str(state.get("updatedAt") or state.get("createdAt") or "")
         for key, record in (state.get("records") or {}).items():
             project = record.get("projectNo") or (record.get("detail") or {}).get("projectNo")
@@ -1791,9 +1796,12 @@ def _package_capture_index(layout: Any) -> dict[str, dict[str, Any]]:
             )
             if klass == "CLOSED" or (klass and entry["status"] != "CLOSED" and stamp >= entry["statusAt"]):
                 entry["status"], entry["statusAt"] = klass, stamp
-            package = record.get("package")
-            if package and package.get("sha256"):
-                entry["packages"][package["sha256"]] = package
+            for package in [*(record.get("previousPackages") or []), record.get("package")]:
+                if not (isinstance(package, dict) and package.get("sha256")):
+                    continue
+                entry["packages"].setdefault(package["sha256"], package)
+                if package is record.get("package"):
+                    entry["packages"][package["sha256"]] = package
                 # 捕获RWID随包摘要保留，供归档定位核对水位RWID（同摘要多RWID冲突视为UNKNOWN）
                 rwids = entry.setdefault("rwids", {}).setdefault(package["sha256"], set())
                 rwids.add(str(key))
@@ -1900,14 +1908,59 @@ def package_decision_for_project(
     today: date | None = None,
     months: int = PACKAGE_WINDOW_MONTHS_DEFAULT,
     refresh_days: int = PACKAGE_REFRESH_DAYS_DEFAULT,
+    before_batch: str | None = None,
 ) -> dict[str, Any]:
+    """``before_batch``：按“该批次观察之前”的视角判定（不计该批次的观察、包和它写进水位的分类、后续观察），只读。"""
     ledger = ws.load_waterline(layout)
     record = (ledger.get("cases") or {}).get(project)
     if not record:
         raise ws.WorkspaceStateError("总账没有该项目")
+    if before_batch is not None:
+        record = _record_before_batch(layout, record, before_batch)
     row = describe(layout, project, record)
-    facts = package_facts(layout, _package_capture_index(layout), project, row, record)
+    facts = package_facts(layout, _package_capture_index(layout, exclude_batch=before_batch), project, row, record)
     return {"projectNo": project, **package_decision(facts, today=today, months=months, refresh_days=refresh_days)}
+
+
+def _record_before_batch(layout: Any, record: dict[str, Any], batch_id: str) -> dict[str, Any]:
+    """水位记录在某批次观察之前的只读视图：去掉该批次写入的分类（年度身份详情会改写已完成案的分类）和该批次的后续观察。
+
+    分类去掉后，生命周期按原有回退读本案已保存的详情（归档证据），与该批次之前的判定一致。不写任何文件。"""
+    view = deepcopy(record)
+    source = view.get("source") or {}
+    batch_dir = Path(layout.batch_dir(batch_id)).resolve()
+    classification = source.get("classification") or {}
+    evidence = str(classification.get("evidencePath") or "").replace("\\", "/")
+    if evidence:
+        try:
+            (Path(layout.root) / evidence).resolve().relative_to(batch_dir)
+        except ValueError:
+            pass
+        else:
+            source.pop("classification", None)
+    followups = source.get("followupObservations")
+    if isinstance(followups, dict):
+        source["followupObservations"] = {
+            key: entry for key, entry in followups.items() if (entry or {}).get("batchId") != batch_id
+        }
+    return view
+
+
+def refresh_eligibility(
+    layout: Any, project: str, *, batch_id: str | None = None, today: date | None = None
+) -> dict[str, Any]:
+    """近期不合格到期更新（RECENT_UNQUALIFIED）的资格：按当前证据，或按换代批次自己观察之前的证据，任一判为到期更新候选即成立。
+
+    换代批次的身份详情可能已经看到来源有了进展（出不合格、已复查、合格结案）；这些进展正是要重取包的原因，
+    不能反过来取消资格。只读；返回判定码、原因与依据（CURRENT / BEFORE_BATCH），不成立时 ``eligible`` 为 False。"""
+    current = package_decision_for_project(layout, project, today=today)
+    if current["action"] == "REFRESH_CANDIDATE":
+        return {"eligible": True, "basis": "CURRENT", "decision": current}
+    if batch_id is not None:
+        before = package_decision_for_project(layout, project, today=today, before_batch=batch_id)
+        if before["action"] == "REFRESH_CANDIDATE":
+            return {"eligible": True, "basis": "BEFORE_BATCH", "decision": before, "current": current}
+    return {"eligible": False, "basis": "CURRENT", "decision": current}
 
 
 
