@@ -64,6 +64,13 @@ class Online(unittest.TestCase):
         self.assertEqual(b['docs_pages'], 3)
 
 
+    def test_md_raw_links_are_not_counted_as_pages(self):
+        index = ('- [Home](https://orca.dev/docs): h ([raw markdown](https://orca.dev/docs/index.md))\n'
+                 '- [CLI](https://orca.dev/docs/cli/overview): c ([raw markdown](https://orca.dev/docs/cli/overview.md))\n')
+        out = probe.online(opener_for({probe.DOCS_INDEX: index, probe.LATEST_RELEASE: '{}'}))
+        self.assertEqual(out['docs_pages'], 2)
+
+
 class Compare(unittest.TestCase):
     def test_reports_added_removed_and_online_changes(self):
         old = dict(commands=['a', 'b'], cli='1.4.310', docs_pages=74, latest_release='v1.4.310')

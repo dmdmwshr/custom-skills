@@ -1,6 +1,6 @@
 # 账号与额度（Codex 多账号、自动切换、活动账号）
 
-来源：官方 `/agents/codex-hot-swap`、`/agents/codex`、`/agents/usage-tracking`、`/agents/claude-code`（`https://orca.dev/docs/raw/…`）；本机回读与实操（2026-12-16，Orca 1.4.311）。读之前先做[官方优先三问](../SKILL.md)。
+来源：官方 `/agents/codex-hot-swap`、`/agents/codex`、`/agents/usage-tracking`、`/agents/claude-code`（`https://orca.dev/docs/<路径>.md`）；本机回读与实操（2026-12-16，Orca 1.4.311）。读之前先做[官方优先三问](../SKILL.md)。
 
 ## 语义（官方）
 

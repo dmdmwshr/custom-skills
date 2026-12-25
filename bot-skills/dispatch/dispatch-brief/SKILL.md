@@ -5,7 +5,7 @@ metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
   x-bot-skill: dispatch
-  x-version: 2026-12-20.1
+  x-version: 2026-12-25.1
 ---
 
 # 交办任务书
@@ -37,11 +37,12 @@ metadata:
 
 ## 交办命令（说明较长先写成文件）
 
-按 03-05 `docs/orca-objects.md` 核 1.4.315 的环境、Bot ID、原聊天、事项 uid、版本与主责。直开项目不等于已经建项，不拿终端句柄或聊天号作 link。归并保留各原号、待答、实物、原派发及预约。reassign、link 不能代替归并。交办前按 quota-handoff 核模型与额度，自动化最高 Sol，不能套用普通工作代理的模型。
+按 03-05 `docs/orca-objects.md` 核环境、Bot ID、原聊天、事项 uid、版本与主责。直开项目不等于已经建项，不拿终端句柄或聊天号作 link。归并保留各原号、待答、实物、原派发及预约。reassign、link 不能代替归并。交办前按 quota-handoff 核模型与额度，自动化最高 Sol，不能套用普通工作代理的模型。
 - 交给 bot：`orca orchestration send --to bot:<名称> --type handoff --subject '<事项概括>' --body-file <文件>`；只提问用 `--type question`。
 - 起工作代理（本机）：`orca orchestration worker-start --environment local --worktree "<原 address.worktree>" --agent <已核执行端> --model <该端可用模型> --effort <该档已核强度> --item <事项号> --spec-file <文件>`；不把 Claude 型号填给 Codex。
 - 配对 WSL 项目：`worker-start --on "Ubuntu-24.04 (WSL)" --agent claude`，指定该环境现有工作区；此时不带 `--item`，派发一次后按派发标识 `orca bot item link <n> dispatch:<id>` 关联。
-- 按 runId、taskId、dispatchId、worker 会话和实际回合核执行。失败先查 failedStage 和原请求号，未知先回读。向已完成代理发 send 可能另起任务，查询用 show/read。
+- 按 runId、taskId、dispatchId、worker 会话和实际回合核执行。失败先查 failedStage 和原请求号，未知先回读。查询用 show/read，不用 send。
+- 追加或返工给本批次自己起过、已结束或已关闭的工作代理：`orca orchestration send --to dispatch:<id> --subject '<任务标题>' --body-file <文件>`（默认类型，不用 `question`），Orca 原地续或重开原对话，不另起第二个；只有协调该批次的聊天能发，报 `consumer_fenced` 才另起工作代理；不把它改绑到别的事项。运行中要打断当前回合才加 `--interrupt`。独立验收、明确重新开始、并行工作仍各起新代理（以本机 `orca skills get orchestration` 为准）。
 
 ## 交办后的跟进（同一回合做完）
 1. 本方仍在执行用 In progress，确实只等外部条件才用 Waiting 并写明条件与提醒。先 show 取当前版本，修改带 `--expected-version`。

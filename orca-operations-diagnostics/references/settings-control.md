@@ -1,6 +1,6 @@
 # 设置控制矩阵（精简版）
 
-完整表（现值、出处、说明）在 03-05 项目 `docs/orca-capability-baseline.md`，随版本更新；这里只给路由。Orca 1.4.315 未见通用的 `settings` 命令（`orca agent-context --json` 的 442 条命令里没有），所以“命令行能不能改”要逐项查。
+完整表（现值、出处、说明）在 03-05 项目 `docs/orca-capability-baseline.md`，随版本更新；这里只给路由。Orca 1.4.322 未见通用的 `settings` 命令（`orca agent-context --json` 的 455 条命令里没有），所以“命令行能不能改”要逐项查。
 
 ## 一、命令行能控制
 
@@ -14,7 +14,7 @@
 | 事项、自动化、编排 | `orca bot item …`、`orca automations …`、`orca orchestration …` |
 | 插件、状态钩子 | `orca plugin …`（总开关 `plugin system on/off`）、`orca agent hooks on/off/status` |
 | 项目、仓库、工作树、主机 | `orca project setup-*`、`orca repo …`、`orca worktree …`、`orca environment …`、`orca host …`、`orca pair`、`orca serve …` |
-| 浏览器资料 | `orca browser identity get/set`、`orca tab profile …` |
+| 浏览器资料 | `orca browser identity get/set`、`orca browser tab profile …`（1.4.322 起浏览器命令归到 `orca browser` 下，旧写法仍可用） |
 | 技能 | `orca skills get/list/install/update/share` |
 | 档案备份 | `orca profile state exports`（列出每小时备份）；`rollback` 要先退出 Orca，整库回滚，只当灾难恢复 |
 

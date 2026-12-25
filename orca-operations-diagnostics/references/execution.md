@@ -8,6 +8,6 @@
 
 ## 派发尝试与额度续办
 
-`run-current/run-show` 核 runId、协调者与代次，`task-list/task-update` 对 taskId、依赖和进度，`worker-list/show/read` 对本次 dispatchId、工作代理、stage、liveness、配置和运行模型。一个任务可有多次尝试。核 failedStage 和原 request ID，用 `request-show` 查原请求，按随版恢复指引处理。stop_unknown 先查原进程。worker_done 只结算交办，资源释放、退出和实物另核。已完成代理再收 send 可能新开跟进，不能用于查询。明确要求等待时按任务书等待。
+`run-current/run-show` 核 runId、协调者与代次，`task-list/task-update` 对 taskId、依赖和进度，`worker-list/show/read` 对本次 dispatchId、工作代理、stage、liveness、配置和运行模型。一个任务可有多次尝试。核 failedStage 和原 request ID，用 `request-show` 查原请求，按随版恢复指引处理。stop_unknown 先查原进程。worker_done 只结算交办，资源释放、退出和实物另核。给本批次里自己起过、已结束或已关闭的工作代理追加工作，用 `send --to dispatch:<id>`（默认类型，不用 `question`），Orca 原地续或重开原对话，回执是 `follow_up`、`reopened` 或 `started_fresh`；只有协调该批次的聊天能发，报 `consumer_fenced` 才另起工作代理；不改绑事项。这种发送会起新回合，不能用于查询。运行中要打断当前回合才加 `--interrupt`。明确要求等待时按任务书等待。
 
 315 重连可能沿用原运行，外接终端须另查。触限先看[账号与额度](accounts-and-quota.md)，查原派发、预约和同一根会话下的后继，停写和已发效果核清后才允许接力。

@@ -4,7 +4,7 @@
 
 ## 文档站
 
-| 要查什么 | 页面（`https://orca.dev/docs` + 路径；raw 版 `https://orca.dev/docs/raw/<路径>`） |
+| 要查什么 | 页面（`https://orca.dev/docs` + 路径；原文版 `https://orca.dev/docs/<路径>.md`，首页 `/docs/index.md`） |
 | --- | --- |
 | **总索引（机器可读，75 页）** | `/llms.txt`（先看它，别凭记忆猜页面） |
 | 设置参考 | `/settings`（官方页比软件界面慢一步，嵌套工作进程深度等项只在界面里） |
@@ -18,7 +18,7 @@
 | WSL、远程、手机 | `/wsl-hosts`、`/remote-servers`、`/ssh`、`/mobile` |
 | 排障 | `/troubleshooting`、`/github-errors` |
 
-取法：`curl -sS https://orca.dev/docs/llms.txt`；`curl -sS https://orca.dev/docs/raw/settings`。检索时先 grep 关键词再读相关段，不整页塞进上下文。官方文档站的源文件也在仓库 `docs/site/content/docs/**.mdx`（主分支，可能比已装版新；已装版以 `skills get` 为准）。
+取法：`curl -sS https://orca.dev/docs/llms.txt`；`curl -sS https://orca.dev/docs/settings.md`。检索时先 grep 关键词再读相关段，不整页塞进上下文。官方文档站的源文件也在仓库 `docs/site/content/docs/**.mdx`（主分支，可能比已装版新；已装版以 `skills get` 为准）。
 
 ## 覆盖度与变化检测（让“掌握”可检查）
 
@@ -26,7 +26,7 @@
 
 | 命令（`python3 -B /mnt/d/ws/03-env/03-05-codex-env-win/scripts/orca_version_watch.py …`） | 作用 |
 | --- | --- |
-| `docs status` | 抓 `llms.txt` 和各 raw 页，对照基线，报 `coverage`（full / part / skim / unread）、`changed`、`new`、`absent_from_index`、`unreviewed`、`unreachable`；联网只读，只带通用客户端名 |
+| `docs status` | 抓 `llms.txt` 和各原文页，对照基线，报 `coverage`（full / part / skim / unread）、`changed`、`new`、`absent_from_index`、`unreviewed`、`unreachable`；联网只读，只带通用客户端名 |
 | `docs mark KEY full --reviewed SNAPSHOT --note 依据` | 仅审阅授权内按实际阅读程度登记，新增页先逐页标记 |
 | `docs accept-changed --reviewed SNAPSHOT --note 依据` | 全部审完才确认索引和已有页。缺页、抓取不全、快照变化均保留，不能据此删页 |
 | `settings status` | 从档案数据库复制副本只读，报设置键总数、分类（m 已在矩阵 / n 本轮评估 / i 无关）和 `new`、`removed`；值不落文件 |
@@ -48,7 +48,7 @@
 | 证据 | 取法 | 注意 |
 | --- | --- | --- |
 | 版本 | `orca --version`；`orca status --json` 的 `result.runtime.appVersion` | 命令行版本与运行中的应用版本可不同，分列 |
-| 命令清单 | `orca agent-context --json`（1.4.315 实读 442 条） | 没有 `settings` 命令；用 probe.py 保存前后快照比较 |
+| 命令清单 | `orca agent-context --json`（1.4.322 实读 455 条） | 没有 `settings` 命令；用 probe.py 保存前后快照比较 |
 | 设置现值与历史 | Orca 档案数据库只读回读，见[界面操作与回读](gui-and-readback.md) | 不直接写；每小时一份备份可看某项设置在哪个小时变的 |
 | 账号与额度 | `orca account list --json` | 见[账号与额度](accounts-and-quota.md) |
 | 模型目录 | Windows 侧 `orca agent models --agent codex`（WSL 里会报 capability_unsupported） | 随活动账号变化 |

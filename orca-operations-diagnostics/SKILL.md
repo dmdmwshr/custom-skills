@@ -4,7 +4,7 @@ description: Orca 官方优先的使用、设置与诊断：能力在哪、命�
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
-  x-version: 2026-12-20.1
+  x-version: 2026-12-25.1
 ---
 
 # Orca 官方优先：使用、设置与诊断
@@ -13,8 +13,8 @@ Orca 统一受理正式交付、协作与自动化。先查对应 Bot 原事项�
 
 ## 先过“官方优先三问”（任何关于 Orca 的判断或设计之前；答案写出处和版本）
 
-1. **官方有吗？** 读[官方来源](references/official-sources.md)：文档总索引 `https://orca.dev/docs/llms.txt`（每页另有 raw：`https://orca.dev/docs/raw/<路径>`）、设置参考、命令行参考、[发布说明](https://github.com/stablyai/orca/releases)。官方页没写不等于没有：再对照软件界面说明和档案数据库的只读回读（嵌套工作进程深度只在界面里，官方设置页没写）。
-2. **核版本和变化。** 对照 CLI、运行端、随版帮助和 [版本变更流程](references/version-change.md)。本机 1.4.315 对象证据和变化页清单见 03-05 `docs/orca-objects.md`。在该项目运行 `python -B -X utf8 scripts/orca_version_watch.py status`，另查 `docs status` 和 `settings status`。历史阅读程度、当前抓取覆盖和完成复核分列。同版本也查文档变化。
+1. **官方有吗？** 读[官方来源](references/official-sources.md)：文档总索引 `https://orca.dev/docs/llms.txt`（每页原文：`https://orca.dev/docs/<路径>.md`，首页 `/docs/index.md`）、设置参考、命令行参考、[发布说明](https://github.com/stablyai/orca/releases)。官方页没写不等于没有：再对照软件界面说明和档案数据库的只读回读（嵌套工作进程深度只在界面里，官方设置页没写）。
+2. **核版本和变化。** 对照 CLI、运行端、随版帮助和 [版本变更流程](references/version-change.md)。最近一次版本复核是 1.4.322，结论见 03-05 `docs/orca-capability-baseline.md` 第十四节，对象关系见 `docs/orca-objects.md`。在该项目运行 `python -B -X utf8 scripts/orca_version_watch.py status`，另查 `docs status` 和 `settings status`。历史阅读程度、当前抓取覆盖和完成复核分列。同版本也查文档变化。
 3. **怎么控制？** 查[设置控制矩阵](references/settings-control.md)：命令行、环境变量、托管策略、文件、仅界面、未知。仅界面的由我们操作界面并回读（[做法](references/gui-and-readback.md)），扫码、验证码、授权点击才找主人。
 
 结论写成“官方有 / 无 / 未知”之后，才决定是否自建；设计文档加一行“原生能力核对”（官方页链接 + 版本 + 结论）。
@@ -37,8 +37,8 @@ Orca 统一受理正式交付、协作与自动化。先查对应 Bot 原事项�
 
 ## 在本机 WSL 里用命令行和探针
 
-本机 Orca 在 Windows 侧，WSL 里的 `orca` 是通向它的桥（`which orca` 指向 `/mnt/c/…/.local/bin/orca`），Linux 原生入口 `orca-ide` 不存在。
-- 探针要显式指定入口，否则在 Linux 上会去找 `orca-ide` 并报“找不到 Orca”：`ORCA_CLI_COMMAND=orca python3 -B scripts/probe.py --online`（2026-12-16 实测输出：命令行与运行端同为 1.4.311、440 条命令、旧探针误计 raw 根为一页，历史输出 76 页、最新发布 v1.4.311）。
+本机 Orca 在 Windows 侧，WSL 里的 `orca` 是通向它的桥（`which orca` 指向 `/mnt/c/…/.local/bin/orca`），PATH 上没有 Linux 原生入口 `orca-ide`；要作用于 WSL 主机本身的命令（如技能薄壳检查 `skills update --all --dry-run`，桥会拒绝代查）用 `~/.orca/cli/bin/orca-ide`。
+- 探针要显式指定入口，否则在 Linux 上会去找 `orca-ide` 并报“找不到 Orca”：`ORCA_CLI_COMMAND=orca python3 -B scripts/probe.py --online`（2026-12-25 实测：命令行与运行端同为 1.4.322、455 条命令、文档 75 页、最新发布 v1.4.322）。
 - `orca agent models` 在 WSL 里会报 `capability_unsupported`，改用 Windows 侧 `D:\Program_Files\Orca\resources\bin\orca.exe`（经 powershell 调用）。
 - **选账号等改动 Windows 主机的命令要用 Windows 侧程序**：`powershell.exe -NoProfile -Command "& 'D:\Program_Files\Orca\resources\bin\orca.exe' account select …"`；WSL 里的 `orca account select` 只改 WSL 运行时（12-16 实测），读（`account list`）两边都行。
 - Windows 03-05 根为 `D:/ws/03-env/03-05-codex-env-win`，已运行 WSL 从 `/mnt/d/ws/03-env/03-05-codex-env-win` 读。原生记录、回执和状态目录均以对应主机为准。
@@ -49,7 +49,7 @@ Orca 统一受理正式交付、协作与自动化。先查对应 Bot 原事项�
 
 ## Windows 工作站的 `orca_ops`
 
-在已部署 Windows 环境维护项目的工作站，从该项目唯一目录调用 `python -B -X utf8 scripts/orca_ops`。WSL 里的 Claude 可经现有 Windows 命令入口调用同一脚本或读本次脱敏回执。其他工作站仅在已确认本地工具后使用。
+在已部署 Windows 环境维护项目的工作站，从该项目唯一目录调用 `python -B -X utf8 scripts/orca_ops`。WSL 里的 Claude 可经现有 Windows 命令入口调用同一脚本或读本次脱敏回执。其他工作站仅在已确认本地工具后使用。从 Orca 托管账号的会话里调用前先清掉继承的 `CODEX_HOME`（`Remove-Item Env:CODEX_HOME`），否则会因读错 Codex 目录而扫描不完整。
 
 | 子命令 | 能回答的问题 |
 |---|---|

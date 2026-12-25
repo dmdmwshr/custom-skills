@@ -4,7 +4,7 @@ description: Orca 正式需求接入与多代理协作：派发接收、进度�
 metadata:
   x-custom-skill: true
   x-source-repo: dmdmwshr/custom-skills
-  x-version: 2026-12-20.1
+  x-version: 2026-12-25.1
 ---
 
 # 协作接力
@@ -53,7 +53,7 @@ Orca 是日常主窗口。所有平台的正式交付，包括简单成果，都
 
 ## 执行与续办
 
-- Orca 1.4.315 按 03-05 `docs/orca-objects.md` 核环境、工作树完整地址、Bot、事项 uid 和版本、runId、taskId、dispatchId、原生线程和回合。项目直开不自动建项。归并保留原号、证据和未结动作。只传进度用 task-update，派发失败先查 failedStage 和原请求号。worker_done、资源释放、真实停写和验收分查。关标签、退出、归档和永久删除分开。归档须有授权并先查多重绑定、父子、预约和恢复依赖。
+- Orca 按 03-05 `docs/orca-objects.md` 核环境、工作树完整地址、Bot、事项 uid 和版本、runId、taskId、dispatchId、原生线程和回合。项目直开不自动建项。归并保留原号、证据和未结动作。只传进度用 task-update，派发失败先查 failedStage 和原请求号。worker_done、资源释放、真实停写和验收分查。关标签、退出、归档和永久删除分开。归档须有授权并先查多重绑定、父子、预约和恢复依赖。
 - Windows 新派、换端、续办前用 `python -B D:/ws/03-env/03-05-codex-env-win/scripts/orca_quota_sample.py --ensure` 刷新本机读数，核实际账号、套餐、五小时、周、适用专项、额外计费关闭与采样时间。超过 300 秒、冲突或缺项记未知。Claude 已核周限等适用拒绝后，由 GPT 依授权从原断点接力。WSL 项目可由 Windows Codex 经已运行的配对 WSL 在原目录接续，不启动 WSL，不在其中安装 Codex。
 - 先核所有旧写者终态、同一根下的后继、原生自动续跑预约已取消或已消费、任务与授权代次、操作号、实物和未知副作用。315 的 continueAt / resetsAt 及 10 分钟展示宽限不能当作停写证明。接力不复用失效授权或重放未知写入。
 

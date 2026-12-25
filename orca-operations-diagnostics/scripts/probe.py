@@ -72,8 +72,9 @@ def online(opener=urllib.request.urlopen, timeout=20):
             return None
     index = get(DOCS_INDEX)
     links = re.findall(r"\]\((https://orca\.dev/docs(?:/[^)\s]*)?)\)", index or "")
+    # 原文链接不算页面：旧格式在 /docs/raw/ 下，2026-12-24 起是页面地址加 .md
     raw = "https://orca.dev/docs/raw"
-    pages = sorted({u for u in links if u != raw and not u.startswith(raw + "/")}) or None
+    pages = sorted({u for u in links if u != raw and not u.startswith(raw + "/") and not u.endswith(".md")}) or None
     try:
         tag = json.loads(get(LATEST_RELEASE) or "null")
         latest = tag.get("tag_name") if isinstance(tag, dict) else None
