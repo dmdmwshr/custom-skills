@@ -148,7 +148,7 @@ def _safe(path: Path, root: Path) -> Path:
     if not candidate.is_relative_to(Path(os.path.abspath(root))):
         raise ReportingError("报告证据路径超出当前工作根")
     for part in (candidate, *candidate.parents):
-        if part.exists() or part.is_symlink():
+        if os.path.lexists(part):      # 含 Windows 断开的联接
             info = part.lstat()
             if part.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
                 raise ReportingError("报告证据路径不允许重解析点")

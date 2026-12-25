@@ -2502,6 +2502,28 @@ def _archived_for_real(case, **kw):
     return info, folder
 
 
+def _dir_link(at, to):
+    """目录链接：Windows 用联接（不需要特权，生产读回走的正是 Windows），其他平台用符号链接。"""
+    import os
+
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(to), str(at))
+    else:
+        try:
+            at.symlink_to(to, target_is_directory=True)
+        except OSError:
+            pytest.skip("环境不支持创建目录链接")
+
+
+def _dangling_dir_link(at, scratch):
+    """在 at 处建一个断开的目录链接：先指向真实目录，再把目标删掉。"""
+    scratch.mkdir()
+    _dir_link(at, scratch)
+    scratch.rmdir()
+
+
 def _state(case):
     try:
         return capture.verified_package(case.layout, PROJECT)["location"]
@@ -2536,7 +2558,7 @@ def test_a_missing_pending_directory_never_leads_to_a_package_click(case):
     assert clicked == []
 
 
-@pytest.mark.parametrize("fault,want", [("unregistered", "FILE_MISSING"), ("other-bytes", "FILE_MISSING"), ("other-rwid", "UNKNOWN"),
+@pytest.mark.parametrize("fault,want", [("unregistered", "UNKNOWN"), ("other-bytes", "FILE_MISSING"), ("other-rwid", "UNKNOWN"),
                                          ("pending-root-gone", "UNKNOWN"), ("case-path-is-a-file", "UNKNOWN"), ("dangling-link", "UNKNOWN"),
                                          ("pending-root-is-link", "UNKNOWN")])
 def test_only_the_moved_case_directory_counts_as_absent(case, fault, want):
@@ -2550,18 +2572,75 @@ def test_only_the_moved_case_directory_counts_as_absent(case, fault, want):
     if fault == "case-path-is-a-file":
         pending.write_text("x", encoding="utf-8")
     if fault == "dangling-link":
-        try:
-            pending.symlink_to(case.layout.root / "nowhere", target_is_directory=True)
-        except OSError:
-            pytest.skip("环境不支持创建目录链接")
+        _dangling_dir_link(pending, case.layout.root / "nowhere")
     if fault == "pending-root-is-link":      # “待处理案卷”本身换成指向真实目录的链接：不算“目录正常”
         real = pending.parent.with_name("real-pending")
         pending.parent.rename(real)
-        try:
-            pending.parent.symlink_to(real, target_is_directory=True)
-        except OSError:
-            pytest.skip("环境不支持创建目录链接")
+        _dir_link(pending.parent, real)
+    # unregistered：案号目录已移走，水位却没有本案任何归档登记（如归档中途断电），移走无从解释，不能当作确定缺包
     assert _state(case) == want
+    if want == "UNKNOWN":
+        with pytest.raises(capture.PackageUnreadable):
+            package._validated_refresh(case.layout, PROJECT, "BAD_LOCAL", None)
+
+
+@pytest.mark.parametrize("case_dir", ["moved", "present"])
+@pytest.mark.parametrize("level", ["generation", "project", "completed-root"])
+def test_a_dangling_link_on_the_archive_side_stays_unknown_and_never_admits_bad_local(case, case_dir, level):
+    """独验必改项：归档代目录（或其上级）是断开的联接/链接时，不论待处理案号目录在不在，都是 UNKNOWN，BAD_LOCAL 不放行。"""
+    import shutil
+
+    info, folder = _archived_for_real(case)
+    if case_dir == "present":
+        case.layout.pending_case_dir(PROJECT).mkdir()
+    at = {"generation": folder, "project": folder.parent, "completed-root": folder.parent.parent}[level]
+    moved_away = case.layout.root / "moved-away"
+    at.rename(moved_away)
+    _dir_link(at, moved_away)
+    shutil.rmtree(moved_away)
+    assert _state(case) == "UNKNOWN"
+    with pytest.raises(capture.PackageUnreadable) as caught:
+        package._validated_refresh(case.layout, PROJECT, "BAD_LOCAL", None)
+    assert caught.value.state == "UNKNOWN"
+
+
+def test_a_package_kept_in_another_registered_generation_of_the_same_case_is_found(case):
+    """同一代目录里保存着登记为另一摘要的包：先查本案全部登记代目录，按摘要找到即可回读，不是缺包，BAD_LOCAL 不成立。"""
+    info, folder = _archived_for_real(case)
+    with ws._waterline_lock(case.layout):
+        data = ws.load_waterline(case.layout)
+        data["cases"][PROJECT]["history"]["completions"][0]["packageSha256"] = "sha256:" + "0" * 64
+        ws._save_waterline_unlocked(case.layout, data)
+    assert _state(case) == "ARCHIVED"
+    with pytest.raises(source.SourceIntakeError, match="BAD_LOCAL 不成立"):
+        package._validated_refresh(case.layout, PROJECT, "BAD_LOCAL", None)
+    for item in folder.glob("*.zip"):        # 本案全部登记位置都没有这个摘要：才是确定缺包
+        item.write_bytes(b"other")
+    assert _state(case) == "FILE_MISSING"
+    assert package._validated_refresh(case.layout, PROJECT, "BAD_LOCAL", None)["reason"] == "BAD_LOCAL"
+
+
+def test_a_package_in_another_case_registered_folder_is_not_borrowed(case):
+    """别案登记的代目录里即使有同摘要的包，也不借来顶替：仍是缺包。"""
+    import shutil
+
+    info, folder = _archived_for_real(case)
+    other = case.layout.root / "原始案卷" / "已处理案卷" / OTHER_PROJECT / "GEN1"
+    other.mkdir(parents=True)
+    for item in folder.glob("*.zip"):
+        shutil.copy2(item, other / item.name)
+        item.write_bytes(b"other")
+    with ws._waterline_lock(case.layout):
+        data = ws.load_waterline(case.layout)
+        import copy
+
+        borrowed = copy.deepcopy(data["cases"][PROJECT])
+        borrowed["projectNo"] = OTHER_PROJECT
+        borrowed["source"] = {}
+        borrowed["history"]["completions"] = [{"generation": "GEN1", "packageSha256": info["sha256"], "originalPath": str(other)}]
+        data["cases"][OTHER_PROJECT] = borrowed
+        ws._save_waterline_unlocked(case.layout, data)
+    assert _state(case) == "FILE_MISSING"
 
 
 def test_a_superseded_generation_registered_under_the_moved_directory_does_not_hide_the_archived_one(case):

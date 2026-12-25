@@ -86,7 +86,7 @@ def _is_reparse(path: Path) -> bool:
 
 def _reject_reparse_chain(path: Path, label: str) -> None:
     for candidate in (path, *path.parents):
-        if not (candidate.exists() or candidate.is_symlink()):
+        if not os.path.lexists(candidate):      # Windows 断开的联接：exists()/is_symlink() 都为假，lexists 能看到
             continue
         if _is_reparse(candidate):
             raise WorkspaceStateError(f"{label}不允许符号链接、联接或其他重解析点：{candidate}")
@@ -1653,7 +1653,7 @@ def archive_verified_case(
             (evidence_target, "核验记录目标"),
         ):
             _validated_workspace_path(target, layout.root, label, must_exist=False)
-            if target.exists() or target.is_symlink():
+            if os.path.lexists(target):
                 raise WorkspaceStateError(f"归档目标已存在，拒绝覆盖：{target}")
 
         moved: list[tuple[Path, Path, str]] = []
@@ -1675,7 +1675,7 @@ def archive_verified_case(
             _validated_workspace_path(
                 completed_target, layout.root, "已处理案卷代际目标", must_exist=False
             )
-            if completed_target.exists() or completed_target.is_symlink():
+            if os.path.lexists(completed_target):
                 raise WorkspaceStateError(f"归档目标已存在，拒绝覆盖：{completed_target}")
             _assert_safe_tree(pending_source, layout.root, "待处理原始案卷")
             _validated_workspace_path(

@@ -99,18 +99,27 @@ def _moved_with_pending_case_dir(layout, project: str, relative: str) -> bool:
     return False
 
 
+def _archived_generations(record: dict | None) -> list[dict]:
+    """水位里本案已登记、带原件位置的归档代别（不论该代登记的是哪个包摘要）。"""
+    return [entry for entry in ((record or {}).get("history") or {}).get("completions") or [] if entry.get("originalPath")]
+
+
 def locate_package(layout, project: str, package: dict, rwid: str | None = None) -> dict:
     """按登记位置回读原包：先看捕获登记的待处理路径，再看水位里本案已登记的归档原件位置（历史逻辑根映射）。
 
-    只在本案登记的路径内按摘要核对，不全盘找同名文件；归档代别只认同一摘要。
+    只在本案登记的路径内按摘要核对，不全盘找同名文件，只认同一摘要。归档位置先查登记为同一摘要的代别目录和旧代登记，
+    再查本案其他已登记代别目录（同一代目录里可能保存着登记为另一摘要的包）；都没有才是缺失。
+    待处理案号目录已整体移走时，只有水位里本案确有归档登记才继续查归档，否则移走无从解释，为 UNKNOWN。
     每个登记目录/候选文件在读取或枚举前都核查完整祖先链与业务根；不安全/越界/身份冲突为 UNKNOWN。"""
     sha = package.get("sha256")
     if not sha:
         return {"state": "UNKNOWN", "path": None, "reason": "包登记缺少摘要"}
     bad = None
+    moved = False
     try:
         pending = source._workspace_relative_path(layout, package.get("relativePath"), "原案卷包")
-        if not _moved_with_pending_case_dir(layout, project, package["relativePath"]):
+        moved = _moved_with_pending_case_dir(layout, project, package["relativePath"])
+        if not moved:
             _safe_registered(layout, pending, "原案卷包")
             if pending.is_file():
                 if source._sha256(pending) == sha:
@@ -120,20 +129,23 @@ def locate_package(layout, project: str, package: dict, rwid: str | None = None)
         return {"state": "UNKNOWN", "path": None, "reason": f"登记路径不可安全回读：{type(error).__name__}"}
     try:
         record = _waterline_cases(layout).get(project)
-        folders, files = [], []
+        generations = _archived_generations(record)
+        if moved and not generations:
+            return {"state": "UNKNOWN", "path": None, "reason": "待处理案号目录已不在，但水位没有本案的归档登记"}
+        folders, others, files = [], [], []
         if record:
             registered = (record.get("source") or {}).get("rwid")
             if rwid and registered and str(registered) != str(rwid):
                 return {"state": "UNKNOWN", "path": None, "reason": "水位 RWID 与捕获登记不一致"}
-            for entry in (record.get("history") or {}).get("completions") or []:
-                if entry.get("packageSha256") == sha and entry.get("originalPath"):
-                    folders.append(layout.resolve_recorded_path(entry["originalPath"]))
+            for entry in generations:
+                (folders if entry.get("packageSha256") == sha else others).append(
+                    layout.resolve_recorded_path(entry["originalPath"]))
             for previous in (record.get("source") or {}).get("previousGenerations") or []:
                 if previous.get("packageSha256") == sha and previous.get("packageRelativePath"):
                     if _moved_with_pending_case_dir(layout, project, previous["packageRelativePath"]):
-                        continue      # 旧代登记仍指向已随归档整体移走的待处理目录：该位置已无文件，不当作不可回读
+                        continue      # 旧代登记仍指向已随归档整体移走的待处理目录（本案有归档登记）：该位置已无文件
                     files.append(source._workspace_relative_path(layout, previous["packageRelativePath"], "旧代原包"))
-        for folder in dict.fromkeys(folders):
+        for folder in dict.fromkeys(folders + others):
             _safe_registered(layout, folder, "归档原件目录")      # 枚举前先验祖先链
             if folder.is_dir():
                 files.extend(sorted(folder.rglob("*.zip")))
@@ -145,7 +157,7 @@ def locate_package(layout, project: str, package: dict, rwid: str | None = None)
         return {"state": "UNKNOWN", "path": None, "reason": f"归档位置不可安全回读：{type(error).__name__}"}
     if bad is not None:
         return {"state": "SHA_MISMATCH", "path": bad, "reason": "登记路径文件摘要与登记不符，且归档位置无同摘要原包"}
-    return {"state": "FILE_MISSING", "path": None, "reason": "登记路径与本案归档登记位置均无此摘要的原包"}
+    return {"state": "FILE_MISSING", "path": None, "reason": "登记路径与本案全部归档登记位置均无此摘要的原包"}
 
 
 def verified_package(layout, project: str) -> dict | None:

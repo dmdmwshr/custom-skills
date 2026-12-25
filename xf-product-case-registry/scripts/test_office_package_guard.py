@@ -844,3 +844,41 @@ def test_legacy_rule_accepts_ppt_and_restores_the_stream_position():
     assert stream.tell() == 7
     assert guard.is_safe_office_package(io.BytesIO(payload), filename="汇报.ppt", max_member_bytes=len(payload) - 1) is False
     assert guard.is_safe_office_package(io.BytesIO(payload), filename="汇报.ppt", max_member_bytes=0) is False
+
+
+def _local_only(parts):
+    """只有本地文件头和数据、没有中央目录和结尾记录的 ZIP 片段。"""
+    raw = _archive(parts)
+    return raw[:raw.index(b"PK\x01\x02")]
+
+
+@pytest.mark.parametrize("name,payload", [      # 独验应改项 3：主题部件只看开头是“<”时会放过的构造
+    ("尖括号后藏 ZIP 再接数据.xls", _legacy(_theme({"theme/theme/theme1.xml": b"<" + NESTED + bytes(range(256)) * 280}))),
+    ("尖括号后接二进制.xls", _legacy(_theme({"theme/theme/theme1.xml": b"<\x00\x01\x02\xff\xfe"}))),
+    ("根元素后夹带内容.xls", _legacy(_theme({"theme/theme/theme1.xml": b"<theme/>" + NESTED}))),
+    ("主题前藏无结尾记录的 ZIP.xls", _legacy(_local_only({"inside.txt": b"nested"}), _theme())),
+    ("主题后接 RAR.xls", _legacy(_theme(), b"Rar!\x1a\x07\x01\x00" + b"\x00" * 64)),
+    ("主题后接 7z.xls", _legacy(_theme(), b"7z\xbc\xaf\x27\x1c\x00\x04" + b"\x00" * 64)),
+    ("主题部件含 DTD.xls", _legacy(_theme({"theme/theme/theme1.xml": b'<!DOCTYPE a [<!ENTITY x "y">]><a>&x;</a>'}))),
+], ids=lambda value: value if isinstance(value, str) else "payload")
+def test_legacy_theme_parts_must_be_complete_xml_documents(tmp_path, name, payload):
+    import scripts.source_intake as source
+
+    outer = _outer(tmp_path, name, payload)
+    with pytest.raises(source.SourceIntakeError, match="嵌套 ZIP"):
+        source.inspect_zip_package(outer)
+    with pytest.raises(source.SourceIntakeError, match="嵌套 ZIP"):
+        source.safe_extract_package(outer, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_realistic_legacy_theme_with_declarations_and_namespaces_is_accepted():
+    declared = b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+    theme = _theme({
+        "[Content_Types].xml": declared + b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                               b'<Default Extension="xml" ContentType="application/xml"/></Types>',
+        "theme/theme/theme1.xml": b"\xef\xbb\xbf" + declared + b'<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+                                  b'name="Office"><a:themeElements/></a:theme>\r\n',
+    })
+    payload = _legacy(theme)
+    assert guard.is_safe_office_package(io.BytesIO(payload), filename="营业执照.xls", max_member_bytes=len(payload))

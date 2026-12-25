@@ -69,7 +69,7 @@ def object_hash(value: Any) -> str:
 def safe_path(path: Path, boundary: Path | None = None) -> Path:
     absolute = Path(os.path.abspath(path))
     for part in (absolute, *absolute.parents):
-        if part.exists() or part.is_symlink():
+        if os.path.lexists(part):      # 含 Windows 断开的联接
             metadata = part.lstat()
             if part.is_symlink() or getattr(metadata, "st_file_attributes", 0) & REPARSE:
                 raise OcrError("OCR 路径不允许符号链接或重解析点")

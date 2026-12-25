@@ -714,6 +714,7 @@ def is_safe_docx_package(
 LEGACY_OFFICE_SUFFIXES = frozenset({".xls", ".doc", ".ppt"})
 _OLE_MAGIC = bytes.fromhex("D0CF11E0A1B11AE1")
 _LEGACY_THEME_MAX_ENTRIES = 16
+_OTHER_ARCHIVE_MAGICS = (b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c")      # RAR4/RAR5、7z 文件头
 _THEME_PART = re.compile(
     r"_rels/(\.rels)?|theme/(theme/(_rels/(themeManager\.xml\.rels)?|theme\d*\.xml|themeManager\.xml)?)?"
 )
@@ -724,9 +725,11 @@ def is_legacy_office_with_theme(
 ) -> bool:
     """旧格式 Office（OLE2 复合文档）自带的主题数据是一小段 ZIP，会让 zipfile.is_zipfile 为真，但它不是嵌套 ZIP。
 
-    全部满足才认：扩展名为 .xls/.doc/.ppt；OLE2 文件头及字节序、版本/扇区大小字段正确；全文件只有一个 ZIP 结尾记录；
-    那段 ZIP 能完整读出（CRC 通过），成员只有主题部件、名称不重复、每个部件声明大小不超过 XML 上限。
-    改名的 ZIP、尾部拼接或在主题前后另藏的 ZIP、主题里夹带其他文件、读不出的都返回 False，沿用原拦截。
+    全部满足才认：扩展名为 .xls/.doc/.ppt；OLE2 文件头及字节序、版本/扇区大小字段正确；全文件只有一个 ZIP 结尾记录，
+    本地文件头和中央目录记录的个数都正好等于那段 ZIP 的成员数，全文件不含 RAR、7z 文件头；那段 ZIP 能完整读出（CRC 通过），
+    成员只有主题部件、名称不重复、每个部件不超过 XML 上限，且每个文件部件都能按安全规则（不许 DTD/实体，节点数与深度有上限）
+    完整解析为一个 XML 文档，根元素之后不许再有任何内容。
+    改名的 ZIP、尾部拼接或在主题前后另藏的 ZIP（含没有结尾记录的）、主题里夹带其他文件、部件不是完整 XML、读不出的都返回 False，沿用原拦截。
     流接口检查后恢复原读指针。"""
     if PurePosixPath(filename).suffix.casefold() not in LEGACY_OFFICE_SUFFIXES:
         return False
@@ -746,6 +749,8 @@ def is_legacy_office_with_theme(
     version, order, sector = (int.from_bytes(data[at:at + 2], "little") for at in (26, 28, 30))
     if order != 0xFFFE or (version, sector) not in {(3, 9), (4, 12)} or data.count(b"PK\x05\x06") != 1:
         return False
+    if any(magic in data for magic in _OTHER_ARCHIVE_MAGICS):
+        return False
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as theme:
             infos = theme.infolist()
@@ -758,15 +763,19 @@ def is_legacy_office_with_theme(
                 return False
             if "[Content_Types].xml" not in names or "theme/theme/theme1.xml" not in names:
                 return False
+            if data.count(b"PK\x03\x04") != len(infos) or data.count(b"PK\x01\x02") != len(infos):
+                return False      # 另有本地文件头/中央目录记录：主题前后还藏着别的 ZIP 片段
             for info in infos:      # 逐个完整读出（CRC 随之核对）；主题部件只能是 XML，不能借部件名夹带 ZIP 或二进制
                 if info.is_dir():
                     if info.file_size:
                         return False
                     continue
                 body = theme.read(info)
-                if not body.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"<"):
-                    return False
                 if zipfile.is_zipfile(io.BytesIO(body)):
+                    return False
+                try:      # 完整解析：根元素前后夹带的二进制、ZIP 或其他内容都会解析失败
+                    ET.fromstring(body, parser=ET.XMLParser(target=_SafeXmlBuilder()))
+                except (ET.ParseError, OfficePackageError):
                     return False
     except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, ValueError, EOFError, zlib.error):
         return False
