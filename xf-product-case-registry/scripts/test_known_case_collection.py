@@ -802,8 +802,9 @@ BATCH2 = "fixture-known-annual-refresh"
 
 
 def _zip(path, text):
+    # 固定成员时间：同样内容两次打包字节相同（否则“同字节”反例会随跨秒与否时过时不过）
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("synthetic.txt", text)
+        archive.writestr(zipfile.ZipInfo("synthetic.txt", (2026, 1, 1, 0, 0, 0)), text)
 
 
 def _second_batch(case):

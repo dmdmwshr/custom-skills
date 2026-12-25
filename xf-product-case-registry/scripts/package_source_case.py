@@ -357,8 +357,11 @@ def package_known_case(
         return {"status": "UNKNOWN", "reason": reason, "projectNo": project, "packageClickAttempts": 0}
     record, state = context["record"], context["state"]
     annual = state.get("filters", {}).get("selectionMode") == "ANNUAL_CASE_BASELINE"
+    refresh = context.get("refresh") or {}
     if annual:
-        if not source._material_collection_active(layout, state, rwid, record):
+        if not source._material_collection_active(layout, state, rwid, record,
+                                                  refresh_of_sha=refresh.get("ofSha"),
+                                                  refresh_reason=refresh.get("reason")):
             raise source.SourceIntakeError("年度索引须先显式提升并采集完整详情，才能打包")
         detail = capture.verified_detail(layout, record)
     else:
@@ -431,7 +434,9 @@ def package_known_case(
             raise source.SourceIntakeError("原打包叶子发生变化；保留证据，不覆盖")
     else:
         source._write_json_exclusive(leaf_path, leaf_value)
-    baseline = source.record_download_baseline(layout, batch_id, rwid, config.download_dir)
+    baseline = source.record_download_baseline(layout, batch_id, rwid, config.download_dir,
+                                               refresh_of_sha=refresh.get("ofSha"),
+                                               refresh_reason=refresh.get("reason"))
     origin = urlsplit(state["sourceOrigin"])
     request = {
         "browser": browser_name, "session": session,

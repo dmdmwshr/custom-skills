@@ -295,8 +295,10 @@ def _known_case_targets(arguments: dict) -> list[str]:
 def capture_known_case(
     layout, browser, batch_id: str, rwid: str, project: str, *,
     category: str | None = None, year: int | None = None, max_pages: int = 5,
-    configure: bool = False,
+    configure: bool = False, refresh_reason: str | None = None, today=None,
 ) -> dict:
+    """refresh_reason：受审计换代（含已完成并归档的案）。理由与被替换的当前代按打包入口同一判定核实后登记进采集请求；
+    不带理由时已完成案照旧返回 ALREADY_COMPLETED、已有原包照旧复用。"""
     context = case_context(layout, batch_id, rwid, project)
     filters = context["state"].get("filters", {})
     if filters.get("selectionMode") != coverage.ANNUAL_MODE:
@@ -305,12 +307,23 @@ def capture_known_case(
         year is not None and year != filters.get("year")
     ):
         raise source.SourceIntakeError("指定类别或年份与原年度批次不一致")
-    if source._verified_completed_waterline(layout, project):
-        return _summary(context, "ALREADY_COMPLETED")
-    existing = verified_package(layout, project) or pending_download_request(layout, project)
+    refresh: dict = {}
+    if refresh_reason is not None:
+        if __package__:
+            from . import package_source_case as packager
+        else:
+            import package_source_case as packager
+        refresh = packager._validated_refresh(layout, project, refresh_reason, today)
+        existing = pending_download_request(layout, project, ignore_attached=True)
+    else:
+        if source._verified_completed_waterline(layout, project):
+            return _summary(context, "ALREADY_COMPLETED")
+        existing = verified_package(layout, project) or pending_download_request(layout, project)
     if existing:
         return {**existing, "packageDownloads": 0, "ocr": 0, "uploads": 0}
-    state = source.request_case_material_collection(layout, batch_id, rwid, project)
+    state = source.request_case_material_collection(layout, batch_id, rwid, project,
+                                                    refresh_of_sha=refresh.get("ofSha"),
+                                                    refresh_reason=refresh.get("reason"))
     record = state["records"][rwid]
     if verified_detail(layout, record):
         return _summary(context, "DETAIL_ALREADY_CAPTURED")
@@ -424,6 +437,10 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--year", type=int)
     result.add_argument("--max-pages", type=int, default=5)
     result.add_argument("--configure", action="store_true")
+    result.add_argument(
+        "--refresh-reason", choices=sorted(source.REFRESH_REASONS),
+        help="受审计换代：已完成/已有原包的案按此理由重新采集完整详情；缺省为已完成即停、已有原包即复用",
+    )
     source.write_guard.add_writer_options(result)
     return result
 
@@ -436,6 +453,7 @@ def main() -> None:
         result = capture_known_case(
             layout, browser, args.batch_id, args.rwid, args.project,
             category=args.category, year=args.year, max_pages=args.max_pages, configure=args.configure,
+            refresh_reason=args.refresh_reason,
         )
     print(json.dumps(result, ensure_ascii=False))
 

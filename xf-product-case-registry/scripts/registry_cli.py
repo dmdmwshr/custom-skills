@@ -1993,11 +1993,16 @@ def source_snapshot_downloads_command(args: argparse.Namespace) -> None:
     workspace = workspace_api()
     try:
         config, layout = workspace.resolve_workspace(**workspace_kwargs(args), create_layout=False)
+        refresh: dict[str, Any] = {}
+        if getattr(args, "refresh_reason", None):
+            refresh = explicit_refresh(source, layout, args.batch_id, args.rwid, args.refresh_reason)
         result = source.record_download_baseline(
             layout,
             args.batch_id,
             args.rwid,
             config.download_dir,
+            refresh_of_sha=refresh.get("ofSha"),
+            refresh_reason=refresh.get("reason"),
         )
     except (source.SourceIntakeError, workspace.WorkspaceStateError) as error:
         raise RegistryError(str(error)) from error
@@ -2477,6 +2482,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_workspace_resolution_options(source_snapshot)
     source_snapshot.add_argument("--batch-id", required=True)
     source_snapshot.add_argument("--rwid", "--record-key", dest="rwid", required=True)
+    source_snapshot.add_argument(
+        "--refresh-reason",
+        choices=("RECENT_UNQUALIFIED", "BAD_LOCAL", "SPECIAL_ISSUE", "USER_REQUEST"),
+        help="受审计换代：已完成并归档的案按此理由建基线，被替换件须是本案已核实的当前代",
+    )
     source_snapshot.set_defaults(func=source_snapshot_downloads_command)
 
     source_await = source_sub.add_parser(
