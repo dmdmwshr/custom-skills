@@ -26,8 +26,10 @@ from typing import Any, Iterable
 CATALOG_REVIEW_VERSION = "CatalogReviewV1"
 NEW_DOCUMENT_NOTE_VERSION = "NewDocumentNoteV1"
 REVIEW_OUTCOMES = ("UNCHANGED", "CHANGED", "INCOMPLETE", "BASELINE_ONLY", "NEEDS_HUMAN")
-LOOKED_OUTCOMES = frozenset({"UNCHANGED", "CHANGED", "BASELINE_ONLY", "NEEDS_HUMAN"})  # 算“看过一次”（定回看 7 天起点）
-CALM_OUTCOMES = frozenset({"UNCHANGED", "BASELINE_ONLY"})  # 看过且无需换包：也推迟原有到期更新的 7 天起点
+LOOKED_OUTCOMES = frozenset({"UNCHANGED", "CHANGED", "BASELINE_ONLY", "NEEDS_HUMAN"})  # 算“看过一次”（只定回看本身的 7 天起点）
+COMPARED_OUTCOMES = frozenset({"UNCHANGED", "CHANGED", "NEEDS_HUMAN"})  # 真的和存底比过：消化新文书提醒
+# 只有“比过且没变”才算没变：满足停看条件、推后原有到期更新。只存底（BASELINE_ONLY）没有东西可比，不下结论，不算没变。
+CALM_OUTCOMES = frozenset({"UNCHANGED"})
 DRAFT_MARKS = ("暂存", "待审批", "审批中", "待发送", "已退回")
 _TRAILING_MARKS = re.compile(r"(\[[^\[\]]*\])+$")
 _OPEN_STATUSES = ("处理中", "已检查", "检查中", "未检查")
@@ -130,21 +132,66 @@ def _full_key(entry: dict[str, str]) -> tuple[str, ...]:
     return (entry["group"], entry["title"], entry["createdAt"], entry["approvalDate"], entry["status"])
 
 
+def bare_title(title: str) -> str:
+    return _TRAILING_MARKS.sub("", _text(title)).strip()
+
+
 def _title_key(entry: dict[str, str]) -> tuple[str, ...]:
-    return (entry["group"], _TRAILING_MARKS.sub("", entry["title"]).strip())
+    return (entry["group"], bare_title(entry["title"]))
+
+
+def _same_time(left: str, right: str) -> bool:
+    """时间一侧缺失就不比；两侧都有时按较短一侧比前缀（“创建日期”只有日期、“创建时间”带时分秒，审批日期有的只到分钟）。"""
+    if not left or not right:
+        return True
+    shorter = min(len(left), len(right))
+    return left[:shorter] == right[:shorter]
+
+
+def _loose_match(base: dict[str, str], seen: dict[str, str]) -> bool:
+    return (
+        base["group"] == seen["group"] and base["title"] == seen["title"] and base["status"] == seen["status"]
+        and _same_time(base["createdAt"], seen["createdAt"]) and _same_time(base["approvalDate"], seen["approvalDate"])
+    )
 
 
 def compare(baseline: list[dict[str, str]], observed: list[dict[str, str]]) -> dict[str, Any]:
-    """观察相对基线多出的（added，即多了或换了）与少掉的（removed）；读数种类不同时只比名称（TITLE_ONLY）。"""
+    """观察相对基线多出的（added，即多了或换了）与少掉的（removed）。
+
+    同一种读数（FULL）：先按完整键配对；剩下的再按“分组、名称、状态相同，创建时间与审批日期一侧缺失不比、两侧都有按前缀比”配对，
+    所以读数器以后补读到创建时间、或只读到日期，不会把没变的目录误判成有变化。读数种类不同（TITLE_ONLY）只比分组和去掉尾注的名称。"""
     method = "FULL" if catalog_format(baseline) == catalog_format(observed) else "TITLE_ONLY"
-    key = _full_key if method == "FULL" else _title_key
-    base, seen = Counter(key(e) for e in baseline), Counter(key(e) for e in observed)
-    added, removed = seen - base, base - seen
+    if method == "TITLE_ONLY":
+        base, seen = Counter(_title_key(e) for e in baseline), Counter(_title_key(e) for e in observed)
+        added_keys, removed_keys = seen - base, base - seen
 
-    def expand(counter: Counter) -> list[list[str]]:
-        return [list(item) for item, count in sorted(counter.items()) for _ in range(count)]
+        def expand(counter: Counter) -> list[list[str]]:
+            return [list(item) for item, count in sorted(counter.items()) for _ in range(count)]
 
-    return {"method": method, "added": expand(added), "removed": expand(removed),
+        return {"method": method, "added": expand(added_keys), "removed": expand(removed_keys),
+                "baselineCount": len(baseline), "observedCount": len(observed)}
+    base_left = sorted(baseline, key=_full_key)
+    added: list[dict[str, str]] = []
+    exact = Counter(_full_key(e) for e in base_left)
+    unmatched_seen = []
+    for entry in sorted(observed, key=_full_key):
+        if exact[_full_key(entry)] > 0:
+            exact[_full_key(entry)] -= 1
+        else:
+            unmatched_seen.append(entry)
+    remaining = []  # 完整键没配上的基线条目
+    for entry in base_left:
+        if exact[_full_key(entry)] > 0:
+            remaining.append(entry)
+            exact[_full_key(entry)] -= 1
+    for entry in unmatched_seen:
+        hit = next((i for i, base in enumerate(remaining) if _loose_match(base, entry)), None)
+        if hit is None:
+            added.append(entry)
+        else:
+            remaining.pop(hit)
+    return {"method": method, "added": [list(_full_key(e)) for e in added],
+            "removed": [list(_full_key(e)) for e in remaining],
             "baselineCount": len(baseline), "observedCount": len(observed)}
 
 
@@ -153,52 +200,91 @@ def catalog_fingerprint(entries: list[dict[str, str]]) -> str:
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _entry_day(entry: dict[str, str]) -> str:
+    """条目上能看到的最晚日期（创建时间或审批日期的日期部分；都没有返回空串）。"""
+    days = [value[:10] for value in (entry.get("createdAt") or "", entry.get("approvalDate") or "") if re.match(r"\d{4}-\d{2}-\d{2}", value)]
+    return max(days) if days else ""
+
+
 def judge(
     observed_fields: dict[str, Any], project: str, baseline_fields: dict[str, Any] | None,
-    *, observed_problem: str | None = None,
+    *, observed_problem: str | None = None, after_change: bool = False, package_day: str | None = None,
+    refresh_possible: bool = True,
 ) -> dict[str, Any]:
-    """一次目录回看的结论（纯函数）。
+    """一次目录回看的结论（纯函数）。``rawOutcome`` 是单纯比对的结果，``outcome`` 是登记的结论。
 
-    ``observed_problem``：调用方对观察读数的完整性判定（目录没读完整、没展开等）；有就记 INCOMPLETE，不下结论。
-    没有可用基线（包里没存目录）记 BASELINE_ONLY，只存底。基线目录未标明读全而比出“多了”，记 NEEDS_HUMAN（要人核一眼）。"""
+    - 观察读数不完整（``observed_problem`` 或没有唯一本案根）：INCOMPLETE，不下结论。
+    - 没有可用基线：只存底（BASELINE_ONLY）。但若取包之后已有迹象（``after_change``：清单见到新文书、结案或复查晚于取包，
+      或目录里有日期晚于取包日 ``package_day`` 的条目），这些文书会混进存底、以后再也比不出来，所以记 NEEDS_HUMAN（要人核）。
+    - 比出多了：基线目录读全才记 CHANGED；没标明读全记 NEEDS_HUMAN；包只登记在水位归档、程序换不了包（``refresh_possible``
+      为假）也记 NEEDS_HUMAN，不给走不通的换包提示。"""
     observed, problem = catalog_entries(observed_fields, project)
     if observed_problem or problem:
-        return {"outcome": "INCOMPLETE", "reason": observed_problem or problem}
+        return {"outcome": "INCOMPLETE", "rawOutcome": "INCOMPLETE", "reason": observed_problem or problem}
     result: dict[str, Any] = {"observedFormat": catalog_format(observed), "observedCount": len(observed),
                               "observedFingerprint": catalog_fingerprint(observed)}
+    dated_after = sorted({_entry_day(e) for e in observed if package_day and _entry_day(e) > package_day[:10]})
+    if dated_after:
+        result["datedAfterPackage"] = dated_after
     baseline, base_problem = catalog_entries(baseline_fields or {}, project) if baseline_fields else (None, "NO_BASELINE")
     if baseline is None:
+        result.update(rawOutcome="BASELINE_ONLY", storesBaseline=True, baselineProblem=base_problem)
+        if after_change or dated_after:
+            return {**result, "outcome": "NEEDS_HUMAN", "reason": "NO_BASELINE_AFTER_CHANGE"}
         return {**result, "outcome": "BASELINE_ONLY", "reason": base_problem}
     diff = compare(baseline, observed)
     result.update(diff, baselineFormat=catalog_format(baseline), baselineProven=integrity_proven(baseline_fields or {}))
     if not diff["added"]:
-        result["outcome"] = "UNCHANGED"
-    elif result["baselineProven"]:
-        result["outcome"] = "CHANGED"
+        result.update(rawOutcome="UNCHANGED", outcome="UNCHANGED")
+    elif not result["baselineProven"]:
+        result.update(rawOutcome="CHANGED", outcome="NEEDS_HUMAN", reason="BASELINE_COVERAGE_NOT_PROVEN")
+    elif not refresh_possible:
+        result.update(rawOutcome="CHANGED", outcome="NEEDS_HUMAN", reason="NO_CAPTURE_PACKAGE_TO_REFRESH")
     else:
-        result.update(outcome="NEEDS_HUMAN", reason="BASELINE_COVERAGE_NOT_PROVEN")
+        result.update(rawOutcome="CHANGED", outcome="CHANGED")
     return result
 
 
-def new_documents(documents: list[dict[str, Any]], baseline_fields: dict[str, Any] | None, project: str) -> list[dict[str, str]]:
-    """法律文书清单条目里不在取包时目录中的（按名称 + 创建时间；包没有存底目录时全部算新）。"""
-    baseline, _ = catalog_entries(baseline_fields or {}, project) if baseline_fields else (None, None)
-    known = {(e["title"], e["createdAt"]) for e in baseline or []}
-    titles = {_TRAILING_MARKS.sub("", e["title"]).strip() for e in baseline or []}
+def known_document_keys(catalogs: list[dict[str, Any] | None], project: str) -> list[tuple[str, str]]:
+    """已知文书（去尾注名称, 创建时间）：取各份目录里同一键的最多份数合起来（多份存底不重复累加）。"""
+    merged: Counter = Counter()
+    for fields in catalogs:
+        entries, _ = catalog_entries(fields or {}, project) if fields else (None, None)
+        merged |= Counter((bare_title(e["title"]), e["createdAt"]) for e in entries or [])
+    return sorted(merged.elements())
+
+
+def new_documents(
+    documents: list[dict[str, Any]], known: list[tuple[str, str]] | list[list[str]],
+) -> list[dict[str, str]]:
+    """法律文书清单条目里不在已知文书中的（已知 = 当前代包存底目录、此后比过的回看所见目录、已被回看消化的旧提醒）。
+
+    按去掉方括号尾注的名称配对、按份数消耗；创建时间两侧都有时按前缀须相同，一侧缺失就只比名称和份数
+    （真实存底大多没有创建时间：页面列名是“创建日期”）。暂存、审批中等条目不计。"""
+    pool = [(str(t), str(c or "")) for t, c in known]
     fresh = []
-    for item in documents:
-        title, created = _text(item.get("documentName") or item.get("title")), _text(item.get("createdAt"))
+    for item in sorted(documents, key=lambda x: (_text(x.get("documentName") or x.get("title")), _text(x.get("createdAt")))):
+        title, created = bare_title(item.get("documentName") or item.get("title") or ""), _text(item.get("createdAt"))
         status = _text(item.get("status"))
-        if any(mark in status for mark in DRAFT_MARKS):
+        if not title or any(mark in status for mark in DRAFT_MARKS):
             continue
-        if (title, created) in known or (not created and _TRAILING_MARKS.sub("", title).strip() in titles):
-            continue
-        fresh.append({"documentName": title, "createdAt": created, "status": status})
+        hit = next((i for i, (t, c) in enumerate(pool) if t == title and c and created and _same_time(c, created)), None)
+        if hit is None:
+            hit = next((i for i, (t, c) in enumerate(pool) if t == title and (not c or not created)), None)
+        if hit is None:
+            fresh.append({"documentName": _text(item.get("documentName") or item.get("title")), "createdAt": created, "status": status})
+        else:
+            pool.pop(hit)
     return fresh
 
 
 def review_facts(source: dict[str, Any], head_sha: str | None) -> dict[str, Any]:
-    """水位 source 里对当前代包（``head_sha``）的回看与新文书登记汇总（只读，不核证据文件）。"""
+    """水位 source 里对当前代包（``head_sha``）的回看与新文书登记汇总（只读，不核证据文件）。
+
+    - 回看本身的 7 天起点：最近一次“看过”（没变、有变化、只存底、要人核；没看成不算）。
+    - 新文书提醒只被“真的比过”的回看消化（只存底不算）。
+    - 停看与推后原到期更新只认“比过且没变”。
+    - 要人核一经登记就一直挂着（直到换了当前代，或之后比出有变化转入换包），不会被后来的“没变”悄悄盖掉。"""
     def bare(value: Any) -> str:
         return str(value or "").removeprefix("sha256:")
 
@@ -209,19 +295,29 @@ def review_facts(source: dict[str, Any], head_sha: str | None) -> dict[str, Any]
         key=lambda entry: _instant(entry["reviewedAt"]),
     )
     looked = [entry for entry in reviews if entry.get("outcome") in LOOKED_OUTCOMES]
+    compared = [entry for entry in reviews if entry.get("outcome") in COMPARED_OUTCOMES]
     calm = [entry for entry in reviews if entry.get("outcome") in CALM_OUTCOMES]
     last = looked[-1] if looked else None
+    last_compared = compared[-1] if compared else None
+    human = [entry for entry in reviews if entry.get("outcome") == "NEEDS_HUMAN"]
+    changed_after_human = bool(human) and any(
+        entry.get("outcome") == "CHANGED" and _instant(entry["reviewedAt"]) > _instant(human[-1]["reviewedAt"]) for entry in reviews
+    )
     notes = sorted(
         (entry for entry in (source.get("newDocumentNotes") or {}).values()
          if isinstance(entry, dict) and head and bare(entry.get("packageSha256")) == head
          and int(entry.get("newCount") or 0) > 0 and _instant(entry.get("notedAt"))),
         key=lambda entry: _instant(entry["notedAt"]),
     )
-    pending_notes = [n for n in notes if last is None or _instant(n["notedAt"]) > _instant(last["reviewedAt"])]
+    pending_notes = [n for n in notes if last_compared is None or _instant(n["notedAt"]) > _instant(last_compared["reviewedAt"])]
     return {
         "lastLookedAt": last["reviewedAt"] if last else None,
         "lastLookedOutcome": last.get("outcome") if last else None,
         "lastLookedReviewId": last.get("reviewId") if last else None,
+        "lastComparedOutcome": last_compared.get("outcome") if last_compared else None,
+        "lastComparedReviewId": last_compared.get("reviewId") if last_compared else None,
+        "needsHuman": bool(human) and not changed_after_human,
+        "needsHumanReviewId": human[-1].get("reviewId") if human else None,
         "lastCalmAt": calm[-1]["reviewedAt"] if calm else None,
         "closedObserved": any(entry.get("observedStatusClass") == "CLOSED" for entry in calm),
         "anyCalm": bool(calm),
@@ -234,7 +330,7 @@ def review_plan(facts: dict[str, Any], *, today: date, refresh_days: int) -> dic
     """本案的目录回看安排（纯函数）。返回 None 表示该案不在回看范围（无包、包有问题）。
 
     why：NEW_DOCUMENT（法律文书清单见到包里没有的新文书，合格案也看）> CATALOG_CHANGED（已比出变化，等换包）>
-    NEEDS_HUMAN（基线目录未读全，比出多了，要人核）> UNQUALIFIED_OPEN（已确认不合格、未结案、无复查结果，每 7 天看一次）>
+    NEEDS_HUMAN（要人核：基线目录未读全却比出多了、取包后已有迹象却只能存底、包只在水位归档换不了）> UNQUALIFIED_OPEN（已确认不合格、未结案、无复查结果，每 7 天看一次）>
     CLOSURE_AFTER_PACKAGE（不合格案已结案或复查有结果，但取包时还不是这个状态、之后也没有“没变”的回看：再看一次即停）。"""
     if not facts.get("hasPackage") or not facts.get("packageValid", True) or facts.get("packageIssue") not in {None, "OK", "NO_PACKAGE"}:
         return None
@@ -243,11 +339,11 @@ def review_plan(facts: dict[str, Any], *, today: date, refresh_days: int) -> dic
                             "lastLookedOutcome": review.get("lastLookedOutcome")}
     if review.get("pendingNewDocuments"):
         return {**plan, "due": True, "why": "NEW_DOCUMENT", "newDocuments": review["pendingNewDocuments"]}
-    if review.get("lastLookedOutcome") == "CHANGED":
+    if review.get("lastComparedOutcome") == "CHANGED":
         return {**plan, "why": "CATALOG_CHANGED", "refreshReason": "CATALOG_CHANGED",
-                "reviewId": review.get("lastLookedReviewId")}
-    if review.get("lastLookedOutcome") == "NEEDS_HUMAN":
-        return {**plan, "why": "NEEDS_HUMAN", "reviewId": review.get("lastLookedReviewId")}
+                "reviewId": review.get("lastComparedReviewId")}
+    if review.get("needsHuman"):
+        return {**plan, "why": "NEEDS_HUMAN", "reviewId": review.get("needsHumanReviewId")}
     if facts.get("initialResult") != "UNQUALIFIED":
         return plan  # 合格、未知：不设周期，只看新文书
     life = facts.get("lifecycle") or {}

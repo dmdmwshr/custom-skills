@@ -775,6 +775,8 @@ def record_download_baseline(
         _checked_refresh_target(
             layout, str(record.get("projectNo") or ""), record_key, refresh_of_sha, refresh_reason
         )
+    if refresh_reason == "CATALOG_CHANGED":
+        _catalog_changed_allowed(layout, batch_id, record_key, str(record.get("projectNo") or ""), refresh_of_sha)
     detail = record.get("collectionDetail") if collecting_annual else record.get("detail")
     if not detail:
         raise SourceIntakeError("必须先进入详情读取项目编号并保存完整截图，才能建立下载基线")
@@ -4752,49 +4754,68 @@ def registered_refresh_eligibility(layout: Any, batch_id: str, rwid: str, projec
         or request.get("sourceRecordFingerprint") != _record_equivalence(record)
     ):
         return None
+    if eligibility.get("reason") == "CATALOG_CHANGED" and not _registered_catalog_review_holds(_layout(layout), project_no, eligibility):
+        return None  # 手改过的登记或证据不认，调用方按被替换件本身的回看重新核
     return dict(eligibility)
 
 
-def _catalog_head_and_baseline(layout: Any, project_no: str) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
-    """目录回看的对象：本案当前代包摘要，和“取包时保存的目录”（只读）。
+def _catalog_target(layout: Any, project_no: str) -> dict[str, Any]:
+    """目录回看的对象（只读）：本案当前代包摘要、取包时间、包里保存的目录，以及能否由程序换包。
 
-    基线优先取当前代包所在批次记录保存的详情（材料采集详情，缺则身份详情）里的 ``文书目录``；包没有存底目录时
-    （历史归档包、早期批次）取本案对同一当前代最早一次“只存底”回看的观察。都没有返回 None（只存底）。
+    包里保存的目录：当前代包所在批次记录保存的详情（材料采集详情，缺则身份详情）里的 ``文书目录``，且其中有唯一的本案 [产] 根；
+    没有、或有目录却没有可用的本案根（真实资料里有），都改用本案对同一当前代第一份“存底”回看的读数。都没有返回 None。
+    包只登记在水位归档、采集批次里没有（真实资料里 13 个不合格案）时，程序换不了包：``refreshPossible`` 为假。
     当前代包读不回、代链不明照旧拒绝，不做回看。"""
     capture = _capture_module()
     try:
         head = capture.verified_package(layout, project_no)
     except capture.PackageUnreadable as error:
         raise SourceIntakeError(f"当前代包读不回，先处理原包再回看目录：{error}") from error
-    source = (((load_waterline(layout).get("cases") or {}).get(project_no) or {}).get("source") or {}) if load_waterline else {}
+    case = ((load_waterline(layout).get("cases") or {}).get(project_no) or {}) if load_waterline else {}
+    source = case.get("source") or {}
     fields: dict[str, Any] | None = None
     described: dict[str, Any] = {"kind": None}
     if head and head.get("package") and head.get("batchId"):
         sha = head["package"]["sha256"]
+        attached = head["package"].get("attachedAt")
+        refresh_possible = True
         _, state = _load_capture(layout, head["batchId"])
         record = (state.get("records") or {}).get(str(head["rwid"])) or {}
         for key in ("collectionDetail", "detail"):
             candidate = (record.get(key) or {}).get("fields") or {}
-            if candidate.get("文书目录"):
-                fields, described = candidate, {"kind": "PACKAGE_DETAIL", "batchId": head["batchId"],
-                                                "rwid": str(head["rwid"]), "field": key}
+            if not candidate.get("文书目录"):
+                continue
+            entries, problem = catalog_review.catalog_entries(candidate, project_no)
+            described = {"kind": "PACKAGE_DETAIL", "batchId": head["batchId"], "rwid": str(head["rwid"]), "field": key}
+            if entries is not None:
+                fields = candidate
                 break
+            described["unusable"] = problem
     else:
-        completions = [c for c in ((((load_waterline(layout).get("cases") or {}).get(project_no) or {}).get("history") or {}).get("completions") or [])
-                       if isinstance(c, dict) and c.get("packageSha256")] if load_waterline else []
+        completions = [c for c in ((case.get("history") or {}).get("completions") or [])
+                       if isinstance(c, dict) and c.get("packageSha256")]
         sha = source.get("packageSha256") or (completions[-1]["packageSha256"] if completions else None)
         if not sha:
             raise SourceIntakeError("该案还没有原包，不做目录回看（按首次取包办）")
+        attached = next((c.get("verifiedAt") for c in reversed(completions) if c.get("packageSha256") == sha), None)
+        refresh_possible = False
     if fields is None:
         stored = sorted(
             (entry for entry in (source.get("catalogReviews") or {}).values()
-             if isinstance(entry, dict) and entry.get("packageSha256") == sha and entry.get("outcome") == "BASELINE_ONLY"),
+             if isinstance(entry, dict) and entry.get("packageSha256") == sha and entry.get("storesBaseline")),
             key=lambda entry: str(entry.get("reviewedAt")),
         )
         if stored:
             evidence = _verified_catalog_evidence(layout, project_no, stored[0])
-            fields, described = evidence["fields"], {"kind": "REVIEW", "reviewId": stored[0]["reviewId"]}
-    return sha, fields, described
+            fields = evidence["fields"]
+            described = {**described, "kind": "REVIEW", "reviewId": stored[0]["reviewId"]}
+    return {"sha": sha, "attachedAt": attached, "baseline": fields, "baselineSource": described,
+            "refreshPossible": refresh_possible, "source": source}
+
+
+def _catalog_head_and_baseline(layout: Any, project_no: str) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
+    target = _catalog_target(layout, project_no)
+    return target["sha"], target["baseline"], target["baselineSource"]
 
 
 def _verified_catalog_evidence(layout: Any, project_no: str, entry: dict[str, Any]) -> dict[str, Any]:
@@ -4832,6 +4853,73 @@ def _catalog_evidence_write(layout: Any, project_no: str, name: str, evidence: d
     return path, _sha256(path)
 
 
+_CLOCK_SKEW = timedelta(minutes=10)
+
+
+def _now() -> datetime:
+    """回看与清单登记用的“现在”（测试可替换以模拟过了几天）。"""
+    return datetime.now(SHANGHAI)
+
+
+def _bounded_time(value: datetime | str, attached: Any, label: str) -> str:
+    """读取时间：格式须可解析；不得晚于现在（容 10 分钟钟差），也不得早于当前代取包——旧读数不能冒充新的一次观察，
+    未来时间也不能让“没变”长期盖住后来真实看到的变化。"""
+    try:
+        stamp = _timestamp(value)
+    except (TypeError, ValueError) as error:
+        raise SourceIntakeError(f"{label}格式不对（须 ISO 8601，例如 2026-12-25T21:00:00+08:00）") from error
+    moment = datetime.fromisoformat(stamp)
+    if moment > _now() + _CLOCK_SKEW:
+        raise SourceIntakeError(f"{label}晚于现在，拒绝登记")
+    if attached:
+        try:
+            floor = datetime.fromisoformat(str(attached).replace("Z", "+00:00"))
+        except ValueError:
+            floor = None
+        if floor is not None and floor.tzinfo is not None and moment < floor:
+            raise SourceIntakeError(f"{label}早于当前代取包，旧读数不能当作取包后的观察，拒绝登记")
+    return stamp
+
+
+def _after_change_context(layout: Any, project_no: str, target: dict[str, Any]) -> list[str]:
+    """取包之后已有变化的迹象（只读）：有未消化的新文书提醒；或案子已结案、复查有结果而取包时还不是。"""
+    facts = catalog_review.review_facts(target["source"], target["sha"])
+    signs = ["NEW_DOCUMENT_NOTED"] if facts["pendingNewDocuments"] else []
+    if __package__:
+        from . import ledger_views as views
+    else:
+        import ledger_views as views
+    try:
+        plan = views.package_decision_for_project(layout, project_no).get("catalogReview") or {}
+    except Exception:  # noqa: BLE001 - 判定读不出时不凭空加迹象，照“只存底”处理（不算没变，照旧到期）
+        plan = {}
+    if plan.get("why") == "CLOSURE_AFTER_PACKAGE":
+        signs.append("CLOSED_OR_RECHECKED_AFTER_PACKAGE")
+    return signs
+
+
+def _review_verdict(layout: Any, project_no: str, fields: dict[str, Any], target: dict[str, Any], *,
+                    after_change: bool) -> dict[str, Any]:
+    return catalog_review.judge(
+        fields, project_no, target["baseline"],
+        observed_problem=followup_integrity_problem(fields, project_no),
+        after_change=after_change, package_day=_shanghai_day(target["attachedAt"]),
+        refresh_possible=target["refreshPossible"],
+    )
+
+
+def _shanghai_day(value: Any) -> str | None:
+    if not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=SHANGHAI)
+    return moment.astimezone(SHANGHAI).date().isoformat()
+
+
 @_guarded_intake("catalog-review")
 def record_catalog_review(
     workspace: Any,
@@ -4843,39 +4931,68 @@ def record_catalog_review(
 ) -> dict[str, Any]:
     """登记一次目录回看（事项179）：只读详情、展开目录后的读数，与当前代包取包时保存的目录比，不点打包、不下载。
 
-    结果 UNCHANGED（没变，含只少不多）/ CHANGED（多了或换了）/ INCOMPLETE（目录没读完整，不下结论、不算看过）/
-    BASELINE_ONLY（包没有存底目录，只存底）/ NEEDS_HUMAN（存底目录未标明读全却比出多了，要人核）。
+    结论：UNCHANGED（比过且没变，含只少不多）/ CHANGED（多了或换了）/ INCOMPLETE（目录没读完整，不下结论、不算看过）/
+    BASELINE_ONLY（没有可比的存底，只存底：不算没变，不停看、不消化新文书提醒、不推后原到期更新）/
+    NEEDS_HUMAN（要人核：存底未读全却比出多了；取包后已有迹象却只能存底；包只在水位归档、程序换不了）。
     写一个不可变证据文件和水位 ``source.catalogReviews[编号]``；不写 changePending，不改分类、包、完成核验和归档。
-    CHANGED 是“目录有变化”换包理由（CATALOG_CHANGED）的唯一依据。"""
+    CHANGED 是“目录有变化”换包理由（CATALOG_CHANGED）的唯一依据。读取时间不得早于当前代取包，也不得晚于现在。"""
     layout = _layout(workspace)
     project = _require_project_no(project_no)
     value = _json_input(detail, "目录回看详情")
     fields = value.get("fields") if isinstance(value.get("fields"), dict) else value
     if str(fields.get("项目编号") or "").strip().upper() != project:
         raise SourceIntakeError("回看详情的项目编号与本案不符，拒绝登记")
-    observed = _timestamp(observed_at)
-    sha, baseline, described = _catalog_head_and_baseline(layout, project)
-    verdict = catalog_review.judge(fields, project, baseline,
-                                   observed_problem=followup_integrity_problem(fields, project))
+    target = _catalog_target(layout, project)
+    observed = _bounded_time(observed_at, target["attachedAt"], "回看读取时间")
+    signs = _after_change_context(layout, project, target) if target["baseline"] is None else []
+    verdict = _review_verdict(layout, project, fields, target, after_change=bool(signs))
+    if signs:
+        verdict["afterChangeSigns"] = signs
+    sha = target["sha"]
     review_id = hashlib.sha256(json.dumps([project, sha, observed, _fingerprint(fields)], ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
     status_text = str(fields.get("检查情况") or "").strip()
     evidence = {
         "schemaVersion": catalog_review.CATALOG_REVIEW_VERSION, "reviewId": review_id, "projectNo": project,
         "packageSha256": sha, "observedAt": observed, "sourceUrl": source_url, "fields": fields,
-        "baseline": {**described, "proven": catalog_review.integrity_proven(baseline or {})},
+        "baseline": {**target["baselineSource"], "proven": catalog_review.integrity_proven(target["baseline"] or {})},
+        "packageAttachedAt": target["attachedAt"], "refreshPossible": target["refreshPossible"],
         "verdict": verdict, "observedStatus": status_text, "recordedAt": _timestamp(),
     }
     path, digest = _catalog_evidence_write(layout, project, f"review-{review_id}.json", evidence,
                                            ["schemaVersion", "reviewId", "projectNo", "packageSha256", "observedAt", "fields", "verdict"])
     entry = {
         "reviewId": review_id, "packageSha256": sha, "reviewedAt": observed, "outcome": verdict["outcome"],
-        "method": verdict.get("method"), "addedCount": len(verdict.get("added") or []),
+        "rawOutcome": verdict.get("rawOutcome"), "method": verdict.get("method"),
+        "addedCount": len(verdict.get("added") or []),
         "removedCount": len(verdict.get("removed") or []), "reason": verdict.get("reason"),
+        "storesBaseline": bool(verdict.get("storesBaseline")),
         "observedStatusClass": catalog_review.status_class(status_text),
         "evidencePath": path.relative_to(layout.root).as_posix(), "evidenceSha256": digest,
     }
     _maybe_waterline(layout, project, source={"catalogReviews": {review_id: entry}})
     return {"projectNo": project, **entry, "added": verdict.get("added") or [], "removed": verdict.get("removed") or []}
+
+
+def _known_documents(layout: Any, project_no: str, target: dict[str, Any]) -> list[tuple[str, str]]:
+    """新文书登记的“已知”：包里保存的目录（或存底）、当前代此后最近一次比过的回看所见目录、
+    以及已被比过的回看消化掉的旧提醒里登记过的文书（同一条目登记过、也看过之后不再重复算新）。只读。"""
+    catalogs: list[dict[str, Any] | None] = [target["baseline"]]
+    source = target["source"]
+    facts = catalog_review.review_facts(source, target["sha"])
+    keys: list[tuple[str, str]] = []
+    if facts["lastComparedReviewId"]:
+        entry = (source.get("catalogReviews") or {}).get(facts["lastComparedReviewId"]) or {}
+        catalogs.append(_verified_catalog_evidence(layout, project_no, entry).get("fields"))
+        seen_at = catalog_review._instant(entry.get("reviewedAt"))
+        for note in (source.get("newDocumentNotes") or {}).values():
+            if (
+                isinstance(note, dict) and note.get("packageSha256") == target["sha"]
+                and catalog_review._instant(note.get("notedAt")) and seen_at
+                and catalog_review._instant(note.get("notedAt")) <= seen_at
+            ):
+                keys += [(str(t), str(c or "")) for t, c in note.get("newDocumentKeys") or []]
+    known = catalog_review.known_document_keys(catalogs, project_no)
+    return known + [k for k in keys if k not in known]
 
 
 @_guarded_intake("note-new-documents")
@@ -4887,10 +5004,11 @@ def note_new_documents(
     listed_at: datetime | str,
     query: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """登记法律文书清单里对到本案的文书（事项179）：先和当前代包取包时保存的目录比，包里已有的不算新。
+    """登记法律文书清单里对到本案的文书（事项179）：包里已有的、此后回看已看到的、旧提醒已消化的都不算新。
 
+    名称去掉方括号尾注后配对、按份数消耗；创建时间两侧都有才比（真实存底大多没有创建时间）。
     有新文书时该案（合格或不合格、结案与否、归档与否）列为目录回看到期（catalogReview.why=NEW_DOCUMENT），
-    下一次有效回看即消化。只写证据文件和水位 ``source.newDocumentNotes[编号]``；不写 changePending，不改其他登记。"""
+    下一次真的比过的回看即消化。只写证据文件和水位 ``source.newDocumentNotes[编号]``；不写 changePending，不改其他登记。"""
     layout = _layout(workspace)
     project = _require_project_no(project_no)
     if isinstance(documents, (str, Path)):
@@ -4904,39 +5022,95 @@ def note_new_documents(
     if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
         raise SourceIntakeError("法律文书清单条目必须是非空列表")
     query = query if query is not None else (value.get("query") if isinstance(value, dict) else None)
-    listed = _timestamp(listed_at)
-    sha, baseline, described = _catalog_head_and_baseline(layout, project)
-    fresh = catalog_review.new_documents(items, baseline, project)
+    target = _catalog_target(layout, project)
+    listed = _bounded_time(listed_at, None, "清单读取时间")
+    sha = target["sha"]
+    fresh = catalog_review.new_documents(items, _known_documents(layout, project, target))
     note_id = hashlib.sha256(json.dumps([project, sha, listed, items], ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     evidence = {
         "schemaVersion": catalog_review.NEW_DOCUMENT_NOTE_VERSION, "noteId": note_id, "projectNo": project,
         "packageSha256": sha, "listedAt": listed, "query": query, "documents": items, "newDocuments": fresh,
-        "baseline": described, "recordedAt": _timestamp(),
+        "baseline": target["baselineSource"], "recordedAt": _timestamp(),
     }
     path, digest = _catalog_evidence_write(layout, project, f"note-{note_id}.json", evidence,
                                            ["schemaVersion", "noteId", "projectNo", "packageSha256", "listedAt", "documents", "newDocuments"])
     entry = {"noteId": note_id, "packageSha256": sha, "notedAt": listed, "newCount": len(fresh),
+             "newDocumentKeys": [[catalog_review.bare_title(d["documentName"]), d["createdAt"]] for d in fresh],
              "evidencePath": path.relative_to(layout.root).as_posix(), "evidenceSha256": digest}
     _maybe_waterline(layout, project, source={"newDocumentNotes": {note_id: entry}})
     return {"projectNo": project, **entry, "newDocuments": fresh}
 
 
+def _recheck_review(layout: Any, project_no: str, entry: dict[str, Any]) -> dict[str, Any]:
+    """回头核一次登记的回看（只读）：证据文件摘要一致，并按证据里保存的读数和它记下的基线重算比对，结论须与登记一致。
+    手改水位或证据里的结论（连同摘要一起改）都过不了重算。返回证据。"""
+    evidence = _verified_catalog_evidence(layout, project_no, entry)
+    stored = evidence.get("verdict") or {}
+    described = evidence.get("baseline") or {}
+    baseline: dict[str, Any] | None = None
+    if described.get("kind") == "PACKAGE_DETAIL":
+        _, state = _load_capture(layout, str(described.get("batchId")))
+        record = (state.get("records") or {}).get(str(described.get("rwid"))) or {}
+        baseline = (record.get(str(described.get("field"))) or {}).get("fields") or None
+    elif described.get("kind") == "REVIEW":
+        source = (((load_waterline(layout).get("cases") or {}).get(project_no) or {}).get("source") or {}) if load_waterline else {}
+        base_entry = (source.get("catalogReviews") or {}).get(str(described.get("reviewId"))) or {}
+        baseline = _verified_catalog_evidence(layout, project_no, base_entry).get("fields")
+    redo = catalog_review.judge(
+        evidence.get("fields") or {}, project_no, baseline,
+        observed_problem=followup_integrity_problem(evidence.get("fields") or {}, project_no),
+        after_change=bool(stored.get("afterChangeSigns")), package_day=_shanghai_day(evidence.get("packageAttachedAt")),
+        refresh_possible=bool(evidence.get("refreshPossible", True)),
+    )
+    if (
+        redo.get("outcome") != stored.get("outcome") or redo.get("outcome") != entry.get("outcome")
+        or len(redo.get("added") or []) != len(stored.get("added") or [])
+        or evidence.get("observedAt") != entry.get("reviewedAt")
+    ):
+        raise SourceIntakeError("目录回看按保存的读数重算与登记不符，不作依据")
+    return evidence
+
+
 def catalog_refresh_basis(layout: Any, project_no: str, of_sha: str | None) -> dict[str, Any]:
-    """“目录有变化”换包（CATALOG_CHANGED）的依据（只读）：对被替换件 ``of_sha`` 本身的最近一次有效回看是 CHANGED，
-    且证据文件仍在、摘要一致。之后若有“没变”的回看、比的是别的包，或证据不符，一律拒绝。"""
+    """“目录有变化”换包（CATALOG_CHANGED）的依据（只读）：对被替换件 ``of_sha`` 本身最近一次真的比过的回看是 CHANGED，
+    证据文件仍在、摘要一致，且按保存的读数重算仍是 CHANGED。之后若有“没变”的回看、比的是别的包，或证据不符，一律拒绝。"""
     layout = _layout(layout)
     source = (((load_waterline(layout).get("cases") or {}).get(project_no) or {}).get("source") or {}) if load_waterline else {}
     facts = catalog_review.review_facts(source, of_sha)
-    if facts["lastLookedOutcome"] != "CHANGED":
+    if facts["lastComparedOutcome"] != "CHANGED":
         raise SourceIntakeError(
-            "被替换件没有比出“目录有变化”的回看（最近一次有效回看：" + str(facts["lastLookedOutcome"]) + "），CATALOG_CHANGED 不成立，拒绝"
+            "被替换件没有比出“目录有变化”的回看（最近一次比过的回看：" + str(facts["lastComparedOutcome"]) + "），CATALOG_CHANGED 不成立，拒绝"
         )
-    entry = (source.get("catalogReviews") or {}).get(facts["lastLookedReviewId"]) or {}
-    evidence = _verified_catalog_evidence(layout, project_no, entry)
+    entry = (source.get("catalogReviews") or {}).get(facts["lastComparedReviewId"]) or {}
+    evidence = _recheck_review(layout, project_no, entry)
     if (evidence.get("verdict") or {}).get("outcome") != "CHANGED":
         raise SourceIntakeError("回看证据不是“目录有变化”，CATALOG_CHANGED 不成立，拒绝")
     return {"reviewId": entry["reviewId"], "evidenceSha256": entry["evidenceSha256"], "reviewedAt": entry["reviewedAt"],
             "addedCount": entry.get("addedCount")}
+
+
+def _registered_catalog_review_holds(layout: Any, project_no: str, eligibility: dict[str, Any]) -> bool:
+    """采集请求里登记的“目录有变化”资格还站得住（只读）：登记的回看仍在水位、证据核得上、重算仍是 CHANGED、
+    比的正是登记的被替换件。不按之后的回看重算（之后再有“没变”也不取消登记），只防手改登记或证据。"""
+    review = eligibility.get("review") or {}
+    source = (((load_waterline(layout).get("cases") or {}).get(project_no) or {}).get("source") or {}) if load_waterline else {}
+    entry = (source.get("catalogReviews") or {}).get(str(review.get("reviewId"))) or {}
+    if not entry or entry.get("packageSha256") != eligibility.get("ofSha") or entry.get("evidenceSha256") != review.get("evidenceSha256"):
+        return False
+    try:
+        evidence = _recheck_review(layout, project_no, entry)
+    except SourceIntakeError:
+        return False
+    return (evidence.get("verdict") or {}).get("outcome") == "CHANGED"
+
+
+def _catalog_changed_allowed(layout: Any, batch_id: str, record_key: str, project_no: str, of_sha: str | None) -> None:
+    """建基线、接包遇到 CATALOG_CHANGED 一律核依据（直接调用函数也一样）：本批本 RWID 登记过、被替换件就是 ``of_sha``、
+    登记的回看仍站得住；否则按被替换件本身的回看重新核，不成立就拒绝（只读，在任何写入之前）。"""
+    registered = registered_refresh_eligibility(layout, batch_id, record_key, project_no)
+    if registered is not None and registered.get("reason") == "CATALOG_CHANGED" and registered.get("ofSha") == of_sha:
+        return
+    catalog_refresh_basis(layout, project_no, of_sha)
 
 
 def _catalog_refresh_eligibility(
@@ -5154,6 +5328,8 @@ def _new_package_generation(
                 supersedes_location = "ARCHIVED"
     if refresh_of_sha is not None and generation_prior is None:
         raise SourceIntakeError("显式更新找不到被更新的当前代包，拒绝")
+    if refresh_reason == "CATALOG_CHANGED":
+        _catalog_changed_allowed(layout, batch_id, record_key, project_no, refresh_of_sha)
     if generation_prior is not None and refresh_reason in REGISTERED_REFRESH_REASONS:
         _recent_registration_not_borrowed(layout, batch_id, record_key, project_no, refresh_of_sha, refresh_reason)
     return prior_package, generation_prior, supersedes_location
@@ -5169,8 +5345,7 @@ def _recent_registration_not_borrowed(
     if registered is None or (registered.get("ofSha") == refresh_of_sha and registered.get("reason") == refresh_reason):
         return
     if refresh_reason == "CATALOG_CHANGED":
-        catalog_refresh_basis(layout, project_no, refresh_of_sha)  # 要有比对被替换件本身的“目录有变化”回看，否则拒绝
-        return
+        return  # 接件前已由 _catalog_changed_allowed 核过（含本批登记与被替换件本身的回看）
     if __package__:
         from .ledger_views import refresh_eligibility
     else:
@@ -5357,43 +5532,62 @@ def _reparse_or_link(path: Path) -> bool:
     return stat.S_ISLNK(metadata.st_mode) or bool(getattr(metadata, "st_file_attributes", 0) & reparse_flag)
 
 
-def _refresh_residue_problem(
-    layout: Any, pending: Path, batch_id: str, record_key: str, project_no: str, record: dict[str, Any]
-) -> str | None:
-    """只读：已完成案的“待处理案卷/<案号>/”是否只装着本案本批这次换代采集留下的来源证据和详情截图。
+def _residue_scan(
+    layout: Any, pending: Path, batch_id: str, record_key: str, project_no: str
+) -> tuple[str | None, list[str], list[str]]:
+    """只读：已完成案的“待处理案卷/<案号>/”是否只装着本案几次换代采集留下的来源证据和详情截图。
 
-    要求：目录本身和其中每一项都不是联接/链接；只有一层普通文件；``source-evidence.json`` 属于本案、只登记本批、
-    只有本 RWID 一条记录且没有任何包登记；其余每个文件都是这条记录登记的详情截图（来源证据里的截图与截图观察，
-    或本批记录采集详情里登记的截图、截图观察、分段截图与覆盖索引）且摘要一致。不满足返回原因。"""
+    要求：目录本身和其中每一项都不是联接/链接；只有一层普通文件；``source-evidence.json`` 属于本案、只有本 RWID 一条记录、
+    没有任何包登记；它登记的每个批次都是本案的换代批次（采集请求带被替换件和理由、没接入新一代）；其余每个文件都是这些批次
+    这条记录登记的详情截图（来源证据里的截图与截图观察，或各批记录采集详情里登记的截图、截图观察、分段截图与覆盖索引）且摘要一致。
+    返回（问题, 所含批次, 其中还没收口的别的批次）。两晚都停在中途时，目录含两批证据：各批都收口后才整体移走。"""
     if _reparse_or_link(pending) or not pending.is_dir():
-        return "待处理目录是联接、链接或不是目录"
+        return "待处理目录是联接、链接或不是目录", [], []
     evidence_path = pending / EVIDENCE_FILE_NAME
     entries = sorted(pending.iterdir(), key=lambda item: item.name)
     if any(_reparse_or_link(item) or not item.is_file() for item in entries):
-        return "待处理目录里有联接、链接或子目录"
+        return "待处理目录里有联接、链接或子目录", [], []
     if not evidence_path.is_file():
-        return "待处理目录里没有来源证据"
+        return "待处理目录里没有来源证据", [], []
     try:
         evidence = _read_json(evidence_path, "来源证据")
     except SourceIntakeError as error:
-        return f"来源证据读不出：{error}"
+        return f"来源证据读不出：{error}", [], []
     records = evidence.get("records") or {}
+    batches = sorted({str(b) for b in evidence.get("batchIds") or []})
     if (
         evidence.get("schemaVersion") != SOURCE_EVIDENCE_VERSION
         or evidence.get("projectNo") != project_no
-        or set(evidence.get("batchIds") or []) != {batch_id}
+        or not batches
         or set(records) != {record_key}
     ):
-        return "来源证据不只属于本案本批这条记录"
+        return "来源证据不只属于本案这条记录", batches, []
     item = records[record_key] or {}
     if item.get("package") or item.get("previousPackages"):
-        return "来源证据里有包登记"
+        return "来源证据里有包登记", batches, []
+    shots = [item.get("screenshot"), *(item.get("screenshotObservations") or [])]
+    waiting = []
+    for batch in batches:
+        try:
+            _, batch_state = _load_capture(layout, batch)
+        except SourceIntakeError:
+            return f"来源证据登记的批次 {batch} 读不出", batches, []
+        batch_record = (batch_state.get("records") or {}).get(record_key) or {}
+        request = batch_record.get("materialCollection") or {}
+        bound = batch_record.get("package") or {}
+        if (
+            batch_record.get("projectNo") != project_no
+            or not request.get("refreshOfSha") or not request.get("refreshReason")
+            or (bound and bound.get("sha256") != request.get("refreshOfSha"))
+        ):
+            return f"来源证据登记的批次 {batch} 不是本案没接成的换代", batches, []
+        if batch != batch_id and not batch_record.get("refreshClosure"):
+            waiting.append(batch)
+        detail = batch_record.get("collectionDetail") or {}
+        shots += [detail.get("screenshot"), *(detail.get("screenshotObservations") or [])]
+        for segment_set in detail.get(SEGMENT_SET_KEY) or []:
+            shots += [segment_set.get("index"), *(segment_set.get("segments") or [])]
     allowed: dict[str, str] = {}
-    detail = record.get("collectionDetail") or {}
-    shots = [item.get("screenshot"), *(item.get("screenshotObservations") or []),
-             detail.get("screenshot"), *(detail.get("screenshotObservations") or [])]
-    for segment_set in detail.get(SEGMENT_SET_KEY) or []:
-        shots += [segment_set.get("index"), *(segment_set.get("segments") or [])]
     for shot in shots:
         if isinstance(shot, dict) and shot.get("relativePath") and shot.get("sha256"):
             target = (Path(layout.root) / str(shot["relativePath"]).replace("\\", "/")).resolve()
@@ -5403,10 +5597,29 @@ def _refresh_residue_problem(
             continue
         expected = allowed.get(str(entry.resolve()))
         if expected is None:
-            return f"待处理目录里有不属于这次换代采集的文件：{entry.name}"
+            return f"待处理目录里有不属于这几次换代采集的文件：{entry.name}", batches, []
         if _sha256(entry) != expected:
-            return f"详情截图摘要与登记不符：{entry.name}"
-    return None
+            return f"详情截图摘要与登记不符：{entry.name}", batches, []
+    return None, batches, waiting
+
+
+def _refresh_residue_problem(
+    layout: Any, pending: Path, batch_id: str, record_key: str, project_no: str, record: dict[str, Any]
+) -> str | None:
+    problem, _batches, _waiting = _residue_scan(layout, pending, batch_id, record_key, project_no)
+    return problem
+
+
+def _residue_target(layout: Any, material: Path, stamp: str) -> tuple[Path, str]:
+    compact = datetime.fromisoformat(stamp).astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    target = material / f"{REFRESH_RESIDUE_PREFIX}{compact}"
+    try:
+        relative = material.resolve().relative_to(Path(layout.root).resolve()).as_posix() + "/" + target.name
+    except ValueError as error:
+        raise SourceIntakeError("收口目标位置不在业务根内（上级目录是联接或链接），拒绝，原样不动") from error
+    if os.path.lexists(target):
+        raise SourceIntakeError("残留目录的目标位置已存在，拒绝覆盖")
+    return target, relative
 
 
 def _residue_references(value: Any, prefix: str) -> list[str]:
@@ -5490,20 +5703,19 @@ def close_refresh(
         residue = None
         pending = layout.pending_case_dir(project_no)
         if completed and os.path.lexists(pending):
-            problem = _refresh_residue_problem(layout, pending, batch_id, record_key, project_no, record)
+            problem, batches, waiting = _residue_scan(layout, pending, batch_id, record_key, project_no)
             if problem:
                 raise SourceIntakeError("待处理案卷目录不能按换代残留移走，收口拒绝、原样不动：" + problem)
-            compact = datetime.fromisoformat(stamp).astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            target = material / f"{REFRESH_RESIDUE_PREFIX}{compact}"
-            if os.path.lexists(target):
-                raise SourceIntakeError("残留目录的目标位置已存在，拒绝覆盖")
-            root = Path(layout.root).resolve()
-            residue = {
-                "status": "MOVING",
-                "fromRelativePath": pending.resolve().relative_to(root).as_posix(),
-                "toRelativePath": material.resolve().relative_to(root).as_posix() + "/" + target.name,
-                "reason": reason,
-            }
+            try:
+                from_relative = pending.resolve().relative_to(Path(layout.root).resolve()).as_posix()
+            except ValueError as error:
+                raise SourceIntakeError("待处理案卷目录不在业务根内（联接或链接），收口拒绝、原样不动") from error
+            residue = {"fromRelativePath": from_relative, "reason": reason, "batches": batches}
+            if waiting:
+                residue.update(status="WAITING_OTHER_BATCHES", waitingFor=waiting)
+            else:
+                _target, relative = _residue_target(layout, material, stamp)
+                residue.update(status="MOVING", toRelativePath=relative)
         closure = {
             "schemaVersion": REFRESH_CLOSURE_VERSION,
             "batchId": batch_id,
@@ -5521,6 +5733,25 @@ def close_refresh(
         record["refreshClosure"] = closure
         state["updatedAt"] = stamp
         _write_json(capture_path, state)
+    if residue and residue.get("status") == "WAITING_OTHER_BATCHES":
+        # 同一目录里还有别的批次没收口：等它们都收口；最后一个收口的批次负责整体移走
+        source_dir = Path(layout.root) / residue["fromRelativePath"]
+        if not os.path.lexists(source_dir):
+            residue = {**residue, "status": "NOT_PRESENT", "checkedAt": _timestamp()}
+        else:
+            problem, batches, waiting = _residue_scan(layout, source_dir, batch_id, record_key, project_no)
+            if problem:
+                raise SourceIntakeError("待处理案卷目录不能按换代残留移走，原样不动：" + problem)
+            if waiting:
+                residue = {**residue, "waitingFor": waiting, "batches": batches}
+            else:
+                _target, relative = _residue_target(layout, material, _timestamp(closed_at))
+                residue = {**residue, "status": "MOVING", "toRelativePath": relative, "batches": batches}
+                residue.pop("waitingFor", None)
+        if residue != record["refreshClosure"].get("residue"):
+            record["refreshClosure"]["residue"] = residue
+            state["updatedAt"] = _timestamp()
+            _write_json(capture_path, state)
     if residue and residue.get("status") == "MOVING":
         source_dir = Path(layout.root) / residue["fromRelativePath"]
         target_dir = Path(layout.root) / residue["toRelativePath"]
@@ -5528,9 +5759,18 @@ def close_refresh(
         if source_there and target_there:
             raise SourceIntakeError("残留目录原位置和目标位置同时存在，结果不明，拒绝继续，请人工核对")
         if source_there:
-            problem = _refresh_residue_problem(layout, source_dir, batch_id, record_key, project_no, record)
+            problem, batches, waiting = _residue_scan(layout, source_dir, batch_id, record_key, project_no)
             if problem:
                 raise SourceIntakeError("待处理案卷目录不能按换代残留移走，原样不动：" + problem)
+            if waiting:
+                # 移动前被杀、下一批又先采集：目录里多了一批没收口的证据，转为等它收口，不移走
+                residue = {**residue, "status": "WAITING_OTHER_BATCHES", "waitingFor": waiting, "batches": batches}
+                residue.pop("toRelativePath", None)
+                record["refreshClosure"]["residue"] = residue
+                state["updatedAt"] = _timestamp()
+                _write_json(capture_path, state)
+                return {"status": "CLOSED", "batchId": batch_id, "rwid": record_key, "projectNo": project_no,
+                        "refreshClosure": record["refreshClosure"]}
             target_dir.parent.mkdir(parents=True, exist_ok=True)
             write_guard.note_moved(source_dir, target_dir)
             os.rename(source_dir, target_dir)
