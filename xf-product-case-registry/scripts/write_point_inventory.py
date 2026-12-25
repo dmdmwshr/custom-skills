@@ -126,6 +126,7 @@ WRITE_POINTS = {
     "source_intake.py:attach_package": "G:guarded_call source.*（_guarded_intake）",
     "source_intake.py:begin_capture": "G:guarded_call source.*（_guarded_intake）",
     "source_intake.py:close_refresh": "G:guarded_call source.*（_guarded_intake）",
+    "source_intake.py:_catalog_evidence_write": "H:record_catalog_review / note_new_documents（source.catalog-review / source.note-new-documents）",
     "source_intake.py:derive_material_batch": "G:guarded_call source.*（_guarded_intake）",
     "source_intake.py:extend_material_batch": "G:guarded_call source.*（_guarded_intake）",
     "source_intake.py:finalize_capture": "G:guarded_call source.*（_guarded_intake）",

@@ -2079,6 +2079,30 @@ def source_close_refresh_command(args: argparse.Namespace) -> None:
     print(json.dumps(result, ensure_ascii=False))
 
 
+def source_catalog_review_command(args: argparse.Namespace) -> None:
+    source = source_intake_api()
+    workspace = workspace_api()
+    try:
+        _, layout = workspace.resolve_workspace(**workspace_kwargs(args), create_layout=False)
+        result = source.record_catalog_review(
+            layout, args.project, Path(args.detail), observed_at=args.observed_at, source_url=args.source_url
+        )
+    except (source.SourceIntakeError, workspace.WorkspaceStateError) as error:
+        raise RegistryError(str(error)) from error
+    print(json.dumps(result, ensure_ascii=False))
+
+
+def source_note_new_documents_command(args: argparse.Namespace) -> None:
+    source = source_intake_api()
+    workspace = workspace_api()
+    try:
+        _, layout = workspace.resolve_workspace(**workspace_kwargs(args), create_layout=False)
+        result = source.note_new_documents(layout, args.project, Path(args.documents), listed_at=args.listed_at)
+    except (source.SourceIntakeError, workspace.WorkspaceStateError) as error:
+        raise RegistryError(str(error)) from error
+    print(json.dumps(result, ensure_ascii=False))
+
+
 def source_await_download_command(args: argparse.Namespace) -> None:
     source = source_intake_api()
     workspace = workspace_api()
@@ -2496,7 +2520,7 @@ def build_parser() -> argparse.ArgumentParser:
     source_snapshot.add_argument("--rwid", "--record-key", dest="rwid", required=True)
     source_snapshot.add_argument(
         "--refresh-reason",
-        choices=("RECENT_UNQUALIFIED", "BAD_LOCAL", "SPECIAL_ISSUE", "USER_REQUEST"),
+        choices=("RECENT_UNQUALIFIED", "BAD_LOCAL", "SPECIAL_ISSUE", "USER_REQUEST", "CATALOG_CHANGED"),
         help="受审计换代：已完成并归档的案按此理由建基线，被替换件须是本案已核实的当前代",
     )
     source_snapshot.set_defaults(func=source_snapshot_downloads_command)
@@ -2538,7 +2562,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     source_await.add_argument(
         "--refresh-reason",
-        choices=("RECENT_UNQUALIFIED", "BAD_LOCAL", "SPECIAL_ISSUE", "USER_REQUEST"),
+        choices=("RECENT_UNQUALIFIED", "BAD_LOCAL", "SPECIAL_ISSUE", "USER_REQUEST", "CATALOG_CHANGED"),
         help="受审计的显式更新：新包作为新一代接入，旧代原件保留；须同时 --attach",
     )
     source_await.set_defaults(func=source_await_download_command)
@@ -2563,6 +2587,28 @@ def build_parser() -> argparse.ArgumentParser:
     source_close_refresh.add_argument("--outcome", choices=("UNCHANGED_SAME_BYTES", "NO_NEW_PACKAGE", "ABANDONED"), required=True)
     source_close_refresh.add_argument("--reason", required=True)
     source_close_refresh.set_defaults(func=source_close_refresh_command)
+
+    source_catalog = source_sub.add_parser(
+        "catalog-review",
+        help="登记一次目录回看（事项179）：只读详情目录与当前代包取包时的目录比，记没变/有变化/没看成/只存底/要人核；"
+        "不点打包、不下载，不改分类、包、完成核验和归档；有变化是 CATALOG_CHANGED 换包的唯一依据",
+    )
+    add_workspace_resolution_options(source_catalog)
+    source_catalog.add_argument("--project", required=True)
+    source_catalog.add_argument("--detail", required=True, help="详情读数 JSON（fields 含 项目编号、文书目录、文书目录完整性、检查情况）")
+    source_catalog.add_argument("--observed-at", required=True, help="读取时间（ISO 8601，带时区；无时区按北京时间）")
+    source_catalog.add_argument("--source-url")
+    source_catalog.set_defaults(func=source_catalog_review_command)
+
+    source_notes = source_sub.add_parser(
+        "note-new-documents",
+        help="登记法律文书清单里对到本案的文书（事项179）：包里已有的不算新；有新文书时该案列为目录回看到期（合格案也看）",
+    )
+    add_workspace_resolution_options(source_notes)
+    source_notes.add_argument("--project", required=True)
+    source_notes.add_argument("--documents", required=True, help="JSON：{documents:[{documentName, createdAt, status}], query:{...}} 或条目列表")
+    source_notes.add_argument("--listed-at", required=True, help="清单读取时间（ISO 8601）")
+    source_notes.set_defaults(func=source_note_new_documents_command)
 
     source_package = source_sub.add_parser("attach-package", help="校验、规范命名并绑定已下载 ZIP")
     add_workspace_resolution_options(source_package)

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 if __package__:
     from . import case_lifecycle
+    from . import catalog_review
     from . import initial_scope
     from . import local_validity
     from . import product_links
@@ -23,6 +24,7 @@ if __package__:
     from . import workspace_state as ws
 else:
     import case_lifecycle
+    import catalog_review
     import initial_scope
     import local_validity
     import product_links
@@ -1715,6 +1717,8 @@ def package_decision(
     status = facts.get("sourceStatus")
     out: dict[str, Any] = {"window": window, "refreshDays": refresh_days, "reasons": [],
                             "localComplete": bool(facts.get("localComplete"))}
+    # 事项179 目录回看：只增子项，不改原判定码与 action（旧夜间按原口径不受影响）
+    out["catalogReview"] = catalog_review.review_plan(facts, today=today, refresh_days=refresh_days)
 
     def done(code: str, action: str, *reasons: str) -> dict[str, Any]:
         out.update(code=code, action=action)
@@ -1731,15 +1735,17 @@ def package_decision(
         causes.append("SOURCE_MATERIAL_GAP")   # 来源缺件未收口：与待结果同样按到期间隔回看，不因缺件立即重下
 
     def paced(code: str) -> dict[str, Any]:
-        """到期间隔(默认 7 天)自上次取包起算；等待多久都不降频、不转人工。"""
+        """到期间隔(默认 7 天)自上次取包或上次“没变”的目录回看起算（取较晚者）；等待多久都不降频、不转人工。"""
         out["causes"] = causes
-        attached = facts.get("attachedAt")
         last = None
-        if attached:
+        for value in (facts.get("attachedAt"), (facts.get("catalog") or {}).get("lastCalmAt")):
+            if not value:
+                continue
             try:
-                last = datetime.fromisoformat(str(attached)).astimezone(ZoneInfo("Asia/Shanghai")).date()
+                day = datetime.fromisoformat(str(value)).astimezone(ZoneInfo("Asia/Shanghai")).date()
             except ValueError:
-                last = None
+                continue
+            last = day if last is None or day > last else last
         if last is not None and (today - last).days < refresh_days:
             out["nextEligibleAt"] = date.fromordinal(last.toordinal() + refresh_days).isoformat()
             return done("PKG_REUSE_EXISTING", "REUSE", "WITHIN_REFRESH_INTERVAL")
@@ -1791,6 +1797,11 @@ def _package_capture_index(layout: Any, *, exclude_batch: str | None = None) -> 
                 continue
             entry = index.setdefault(project, {"status": None, "statusAt": "", "packages": {}})
             detail = (record.get("detail") or {}).get("fields") or {}
+            live = record.get("package")
+            if isinstance(live, dict) and live.get("sha256"):
+                # 取包时的检查情况（同一记录保存的详情），供目录回看判断“终态是否已在包里”
+                packed = ((record.get("collectionDetail") or {}).get("fields") or {}).get("检查情况") or detail.get("检查情况")
+                entry.setdefault("packageStatus", {})[live["sha256"]] = _status_class(packed)
             klass = _status_class((record.get("fields") or {}).get("taskStatus")) or _status_class(
                 detail.get("检查情况")
             )
@@ -1898,6 +1909,8 @@ def package_facts(layout: Any, index: dict[str, Any], project: str, row: dict[st
         "localComplete": bool(row.get("complete")),
         "lifecycle": row.get("lifecycle"),
         "materialGapOpen": bool(row.get("materialGapOpen")),
+        "packageStatusClass": (entry.get("packageStatus") or {}).get((head or {}).get("sha256")),
+        "catalog": catalog_review.review_facts(((record or {}).get("source") or {}), (head or {}).get("sha256")),
     }
 
 
@@ -2148,6 +2161,22 @@ def scan_plan(
         "packageDecisionCounts": dict(Counter(d["code"] for d in package_decisions)),
         "packageDecisions": [d for d in package_decisions if d["action"] in {"REFRESH_CANDIDATE"}][:limit],
         "packageAcquireFirst": [d for d in package_decisions if d["action"] == "ACQUIRE_FIRST"][:limit],   # 尚无原包的在册案：逐案列出，夜间按同一规则取包
+        # 事项179 目录回看（只增不改）：到期回看的案、已比出变化等换包的案、待人核的案；原有判定码与列表不变
+        "catalogReviewCounts": dict(Counter(
+            f"{plan['why']}:{'DUE' if plan['due'] else 'WAIT'}"
+            for plan in (d.get("catalogReview") for d in package_decisions) if plan and plan.get("why")
+        )),
+        "catalogReviewDue": [
+            {"projectNo": d["projectNo"], **d["catalogReview"]}
+            for d in sorted(package_decisions, key=lambda d: (
+                ["NEW_DOCUMENT", "UNQUALIFIED_OPEN", "CLOSURE_AFTER_PACKAGE"].index(d["catalogReview"]["why"])
+                if (d.get("catalogReview") or {}).get("due") else 9, d["projectNo"]))
+            if (d.get("catalogReview") or {}).get("due")
+        ][:limit],
+        "catalogChanged": [
+            {"projectNo": d["projectNo"], **d["catalogReview"]}
+            for d in package_decisions if (d.get("catalogReview") or {}).get("why") in {"CATALOG_CHANGED", "NEEDS_HUMAN"}
+        ][:limit],
         "sourceActionCount": len(actions),
         "sourceActionCounts": dict(Counter(a["action"] for a in actions)),
         "sourceActions": actions[:limit],

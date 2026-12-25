@@ -247,7 +247,7 @@ EXPECTED_GUARDED_CALLS = sorted([
     "amendment.abandon", "amendment.amend", "local.confirm-documents", "local.verify-and-archive", "manual.accept", "manual.acknowledge-gaps",
     "manual.rebind-evidence", "manual.resolve-pending", "source.add-detail", "source.add-followup-observation", "source.add-page",
     "source.admit-observed-material-case", "source.attach-detail-segments", "source.attach-package", "source.await-download-record", "source.begin-capture",
-    "source.capture-known-case", "source.close-refresh", "source.derive-material-batch", "source.extend-material-batch", "source.finalize-capture", "source.package-known-case",
+    "source.capture-known-case", "source.catalog-review", "source.close-refresh", "source.derive-material-batch", "source.extend-material-batch", "source.finalize-capture", "source.note-new-documents", "source.package-known-case",
     "source.record-download-baseline", "source.request-case-material-collection", "source.resolve-refreshed-package-conflicts", "supplements.attach",
     "workspace.configure"])
 

@@ -84,6 +84,12 @@
 
 换代中途停下（申请了、可能采了详情或点了打包，但没接成新一代，例如重取的包与当前代字节相同被拒、来源仍无新材料、决定放弃）用显式收口：`source close-refresh --batch-id <批次> --rwid <RWID> --outcome UNCHANGED_SAME_BYTES|NO_NEW_PACKAGE|ABANDONED --reason <原因>`。只对本批里登记过换代申请的这条记录，且本批没接入新一代、待处理来源证据里本 RWID 也没登记新包；收口登记进本批记录 `refreshClosure`（`RefreshClosureV1`：结果、原因、时间、被替换件、本批本案的下载请求及动作状态）。之后本批不再为本案采集、建基线、接包；这些未接件的下载请求不再挡后续批次（不再返回“续看原下载”），下一批可重新申请换代。已完成案若因这次采集留下 `待处理案卷/<项目编号>/`，且目录里只有本案本批这次换代的来源证据（无任何包登记）和登记过的详情截图（含分段截图与覆盖索引），收口时把它整体改名移到 `采集批次/<批次>/material-capture/<项目编号>/已收口换代残留-<UTC时间>/`：不删除；目标已存在不覆盖；目录或其中任何一项是包、其他文件、子目录、联接或不明项，一律拒绝、原样不动；原路径、新路径和原因登记在收口记录里，水位里指向它的分类证据路径改指新位置；中途中断（移动前或移动后）重跑同一命令可续，原位置与目标同时存在或都不存在则拒绝待人工核对。归档件、归档登记、完成态都不动；移走后该案可照常开修订（`amend-archived`）。未归档案的待处理目录是活动目录，收口从不移动。
 
+目录回看与新文书（事项179，主人 2026-12-25 定）：不做每夜全量逐案扫描。共享程序提供两条登记和一种换包理由，项目侧按夜间手册调用：
+- `source note-new-documents --project <项目编号> --documents <JSON> --listed-at <时间>`：登记法律文书清单里已对到本案的条目（文书名称、创建时间、状态，及查询范围）。先和当前代包取包时保存的目录比，包里已有的、暂存和审批中的不算新；有新文书时该案（合格或不合格、结案与否、归档与否）列为目录回看到期（`catalogReview.why=NEW_DOCUMENT`），下一次有效回看即消化。
+- `source catalog-review --project <项目编号> --detail <详情读数JSON> --observed-at <时间>`：只读详情、展开目录后登记一次回看，不点打包、不下载。只比本案 [产] 树下的文书，键为分组、名称、创建时间、审批日期和状态（多重集），暂存、待审批、审批中、待发送、已退回不计；两边目录读数种类不同（数字状态码带创建时间 / 方括号状态带审批日期）时只比分组和去掉末尾方括号标注的名称。结果：UNCHANGED 没变（只少不多也算没变）；CHANGED 多了或换了；INCOMPLETE 目录没读完整，不下结论、不算看过；BASELINE_ONLY 包里没存目录，只存底，以后按这份存底比；NEEDS_HUMAN 包里存的目录没标明读全却比出多了，要人核一眼，不开“目录有变化”换包（人核后可用 USER_REQUEST）。证据存 `工作区/目录回看/<项目编号>/`，水位只加 `source.catalogReviews` / `source.newDocumentNotes`；两条登记都不写 changePending，不改分类、包、完成核验和归档。
+- 换包理由 `CATALOG_CHANGED`（目录有变化）：依据是对当前代本身、结论为 CHANGED 的最近一次有效回看（证据文件摘要须一致）；申请采集时核一次并登记进本批采集请求（与近期不合格同一登记机制），之后不按新详情重算；同批接下一代不借用。旧包和旧归档保留，取包仍走系统打包整包下载。放行清单仍逐案列入。
+- 到期判定只增不改：原判定码与 action 不变，另加 `catalogReview{due, why, lastLookedAt, nextReviewOn}`，`scan-plan` 增列 `catalogReviewDue`、`catalogChanged` 与 `catalogReviewCounts`。why：NEW_DOCUMENT；UNQUALIFIED_OPEN（已确认不合格、未结案、无复查结果，每 7 天看一次）；CLOSURE_AFTER_PACKAGE（不合格案已结案或复查有结果，但取包时还不是这个状态、其后也没有“没变”的回看：再看一次，没变即停，变了换包后停）；CATALOG_CHANGED（等换包）；NEEDS_HUMAN（等人核）。合格、未知案不设周期，只因新文书回看；原来按待结果、来源缺件到期回看的沿原口径。7 天从取包与最近一次有效回看两者较晚者算；“没变”的回看也把原到期更新（近期不合格、跟进）的 7 天起点推后。
+
 ## 观察队列与 7 天到期
 
 - 来源里未检查、检查中、抽样待结果、复查待结果、来源缺件的任务用 `nightly observe --items <文件> --entry <入口>` 登记（`items` 为 `[{rwid,state,unitName?,brigade?,projectNo?,inspectionDate?,productEvidence?,awaitingProduct?}]`），每 7 天到期一次；等待多久都不降频。

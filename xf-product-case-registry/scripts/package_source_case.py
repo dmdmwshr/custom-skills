@@ -269,7 +269,8 @@ def _request_already_attached(layout, batch_id: str, rwid: str, request: dict) -
 
 def _validated_refresh(layout, project: str, refresh_reason, today, *, batch_id: str | None = None,
                        rwid: str | None = None) -> dict:
-    """显式更新：必须有合法理由和当前代包；近期不合格周期更新还须是到期更新候选。
+    """显式更新：必须有合法理由和当前代包；近期不合格周期更新还须是到期更新候选；目录有变化（CATALOG_CHANGED）
+    还须有比对当前代本身、结论为“多了或换了”的目录回看（事项179）。
 
     到期资格（RECENT_UNQUALIFIED）只在申请采集时核一次并登记进本批本案的采集请求（绑定批次、RWID、案号和被替换件）；
     之后本批的打包、建基线、接包凭这份登记放行，不再按新采到的详情重算——来源有了进展正是要重取包的原因。
@@ -293,8 +294,10 @@ def _validated_refresh(layout, project: str, refresh_reason, today, *, batch_id:
     if not head:
         raise source.SourceIntakeError("该案没有已验证的原包，无需也不能按更新处理")
     head_sha = head["package"]["sha256"]
-    if refresh_reason == "RECENT_UNQUALIFIED":
+    if refresh_reason in source.REGISTERED_REFRESH_REASONS:
         registered = source.registered_refresh_eligibility(layout, batch_id, rwid, project) if batch_id and rwid else None
+        if registered is not None and registered.get("reason") != refresh_reason:
+            registered = None  # 本批登记的是别的理由：不借用，按这次理由自己的依据判定
         if registered is not None:
             of_sha = registered["ofSha"]
             if of_sha == head_sha:
@@ -307,6 +310,10 @@ def _validated_refresh(layout, project: str, refresh_reason, today, *, batch_id:
             ):
                 # 本批已按这次登记接入新一代（尚未归档）：续办沿用登记，当前代就是新接入的这一代
                 return {"ofSha": head_sha, "reason": refresh_reason, "eligibility": registered}
+        if refresh_reason == "CATALOG_CHANGED":
+            # 依据是比对当前代本身的“目录有变化”回看（事项179）；不成立时抛出拒绝
+            return {"ofSha": head_sha, "reason": refresh_reason,
+                    "review": source.catalog_refresh_basis(layout, project, head_sha)}
         if __package__:
             from . import ledger_views as views
         else:

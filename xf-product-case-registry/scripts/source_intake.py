@@ -41,8 +41,9 @@ else:
     from office_package_guard import is_safe_office_package
 
 if __package__:
-    from . import local_validity, write_guard
+    from . import catalog_review, local_validity, write_guard
 else:
+    import catalog_review
     import local_validity
     import write_guard
 
@@ -66,7 +67,9 @@ SOURCE_EVIDENCE_VERSION = "SourceEvidenceV1"
 DOWNLOAD_BASELINE_VERSION = "DownloadBaselineV1"
 TAIL_CURSOR_VERSION = "TailCursorV1"
 DOWNLOAD_WAIT_VERSION = "DownloadWaitV1"
-REFRESH_REASONS = frozenset({"RECENT_UNQUALIFIED", "BAD_LOCAL", "SPECIAL_ISSUE", "USER_REQUEST"})
+REFRESH_REASONS = frozenset({"RECENT_UNQUALIFIED", "BAD_LOCAL", "SPECIAL_ISSUE", "USER_REQUEST", "CATALOG_CHANGED"})
+# 申请采集时核一次资格并登记、之后不重算的理由（事项163 必改1；事项179 目录有变化同一机制）
+REGISTERED_REFRESH_REASONS = frozenset({"RECENT_UNQUALIFIED", "CATALOG_CHANGED"})
 REFRESH_ELIGIBILITY_VERSION = "RefreshEligibilityV1"
 REFRESH_CLOSURE_VERSION = "RefreshClosureV1"
 REFRESH_CLOSURE_OUTCOMES = frozenset({"UNCHANGED_SAME_BYTES", "NO_NEW_PACKAGE", "ABANDONED"})
@@ -1605,6 +1608,10 @@ def request_case_material_collection(
         record["materialCollection"].update(refreshOfSha=refresh_of_sha, refreshReason=refresh_reason)
     if refresh_reason == "RECENT_UNQUALIFIED":
         record["materialCollection"]["refreshEligibility"] = _recent_refresh_eligibility(
+            layout, batch_id, key, project, refresh_of_sha, today, requested
+        )
+    elif refresh_reason == "CATALOG_CHANGED":
+        record["materialCollection"]["refreshEligibility"] = _catalog_refresh_eligibility(
             layout, batch_id, key, project, refresh_of_sha, today, requested
         )
     state["materialRwids"] = list(dict.fromkeys([*state.get("materialRwids", []), key]))
@@ -4738,14 +4745,218 @@ def registered_refresh_eligibility(layout: Any, batch_id: str, rwid: str, projec
         or any(request.get(k) != v for k, v in binding.items())
         or any(eligibility.get(k) != v for k, v in binding.items())
         or eligibility.get("schemaVersion") != REFRESH_ELIGIBILITY_VERSION
-        or request.get("refreshReason") != "RECENT_UNQUALIFIED"
-        or eligibility.get("reason") != "RECENT_UNQUALIFIED"
+        or request.get("refreshReason") not in REGISTERED_REFRESH_REASONS
+        or eligibility.get("reason") != request.get("refreshReason")
         or not request.get("refreshOfSha")
         or eligibility.get("ofSha") != request.get("refreshOfSha")
         or request.get("sourceRecordFingerprint") != _record_equivalence(record)
     ):
         return None
     return dict(eligibility)
+
+
+def _catalog_head_and_baseline(layout: Any, project_no: str) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
+    """目录回看的对象：本案当前代包摘要，和“取包时保存的目录”（只读）。
+
+    基线优先取当前代包所在批次记录保存的详情（材料采集详情，缺则身份详情）里的 ``文书目录``；包没有存底目录时
+    （历史归档包、早期批次）取本案对同一当前代最早一次“只存底”回看的观察。都没有返回 None（只存底）。
+    当前代包读不回、代链不明照旧拒绝，不做回看。"""
+    capture = _capture_module()
+    try:
+        head = capture.verified_package(layout, project_no)
+    except capture.PackageUnreadable as error:
+        raise SourceIntakeError(f"当前代包读不回，先处理原包再回看目录：{error}") from error
+    source = (((load_waterline(layout).get("cases") or {}).get(project_no) or {}).get("source") or {}) if load_waterline else {}
+    fields: dict[str, Any] | None = None
+    described: dict[str, Any] = {"kind": None}
+    if head and head.get("package") and head.get("batchId"):
+        sha = head["package"]["sha256"]
+        _, state = _load_capture(layout, head["batchId"])
+        record = (state.get("records") or {}).get(str(head["rwid"])) or {}
+        for key in ("collectionDetail", "detail"):
+            candidate = (record.get(key) or {}).get("fields") or {}
+            if candidate.get("文书目录"):
+                fields, described = candidate, {"kind": "PACKAGE_DETAIL", "batchId": head["batchId"],
+                                                "rwid": str(head["rwid"]), "field": key}
+                break
+    else:
+        completions = [c for c in ((((load_waterline(layout).get("cases") or {}).get(project_no) or {}).get("history") or {}).get("completions") or [])
+                       if isinstance(c, dict) and c.get("packageSha256")] if load_waterline else []
+        sha = source.get("packageSha256") or (completions[-1]["packageSha256"] if completions else None)
+        if not sha:
+            raise SourceIntakeError("该案还没有原包，不做目录回看（按首次取包办）")
+    if fields is None:
+        stored = sorted(
+            (entry for entry in (source.get("catalogReviews") or {}).values()
+             if isinstance(entry, dict) and entry.get("packageSha256") == sha and entry.get("outcome") == "BASELINE_ONLY"),
+            key=lambda entry: str(entry.get("reviewedAt")),
+        )
+        if stored:
+            evidence = _verified_catalog_evidence(layout, project_no, stored[0])
+            fields, described = evidence["fields"], {"kind": "REVIEW", "reviewId": stored[0]["reviewId"]}
+    return sha, fields, described
+
+
+def _verified_catalog_evidence(layout: Any, project_no: str, entry: dict[str, Any]) -> dict[str, Any]:
+    """水位登记的回看/新文书证据：文件仍在、摘要一致、案号与包摘要一致，否则拒绝（不据此放行）。"""
+    try:
+        relative = PurePosixPath(str(entry["evidencePath"]).replace("\\", "/"))
+        if relative.is_absolute() or ".." in relative.parts or relative.parts[:2] != ("工作区", "目录回看"):
+            raise ValueError("evidence path outside 工作区/目录回看")
+        ws_path = layout.root.joinpath(*relative.parts)
+        if not ws_path.is_file() or ws_path.is_symlink():
+            raise OSError("evidence file missing")
+        digest = _sha256(ws_path)
+        evidence = json.loads(ws_path.read_text(encoding="utf-8"))
+    except (OSError, KeyError, ValueError) as error:
+        raise SourceIntakeError(f"目录回看证据读不出，不作依据：{type(error).__name__}") from error
+    if (
+        digest != entry.get("evidenceSha256")
+        or evidence.get("projectNo") != project_no
+        or evidence.get("packageSha256") != entry.get("packageSha256")
+        or evidence.get(("reviewId" if "reviewId" in entry else "noteId")) != entry.get("reviewId", entry.get("noteId"))
+    ):
+        raise SourceIntakeError("目录回看证据与水位登记不一致，不作依据")
+    return evidence
+
+
+def _catalog_evidence_write(layout: Any, project_no: str, name: str, evidence: dict[str, Any], identity: list[str]) -> tuple[Path, str]:
+    """回看/新文书证据：只建新文件；同名已存在时内容（除登记时间）一致即幂等，不同则拒绝覆盖。"""
+    path = layout.root / "工作区" / "目录回看" / project_no / name
+    if path.exists():
+        prior = _read_json(path, "目录回看证据")
+        if {k: prior.get(k) for k in identity} != {k: evidence.get(k) for k in identity}:
+            raise SourceIntakeError("同一回看编号的证据内容不同，拒绝覆盖")
+        return path, _sha256(path)
+    _write_json_exclusive(path, evidence)
+    return path, _sha256(path)
+
+
+@_guarded_intake("catalog-review")
+def record_catalog_review(
+    workspace: Any,
+    project_no: str,
+    detail: dict[str, Any] | str | Path,
+    *,
+    observed_at: datetime | str,
+    source_url: str | None = None,
+) -> dict[str, Any]:
+    """登记一次目录回看（事项179）：只读详情、展开目录后的读数，与当前代包取包时保存的目录比，不点打包、不下载。
+
+    结果 UNCHANGED（没变，含只少不多）/ CHANGED（多了或换了）/ INCOMPLETE（目录没读完整，不下结论、不算看过）/
+    BASELINE_ONLY（包没有存底目录，只存底）/ NEEDS_HUMAN（存底目录未标明读全却比出多了，要人核）。
+    写一个不可变证据文件和水位 ``source.catalogReviews[编号]``；不写 changePending，不改分类、包、完成核验和归档。
+    CHANGED 是“目录有变化”换包理由（CATALOG_CHANGED）的唯一依据。"""
+    layout = _layout(workspace)
+    project = _require_project_no(project_no)
+    value = _json_input(detail, "目录回看详情")
+    fields = value.get("fields") if isinstance(value.get("fields"), dict) else value
+    if str(fields.get("项目编号") or "").strip().upper() != project:
+        raise SourceIntakeError("回看详情的项目编号与本案不符，拒绝登记")
+    observed = _timestamp(observed_at)
+    sha, baseline, described = _catalog_head_and_baseline(layout, project)
+    verdict = catalog_review.judge(fields, project, baseline,
+                                   observed_problem=followup_integrity_problem(fields, project))
+    review_id = hashlib.sha256(json.dumps([project, sha, observed, _fingerprint(fields)], ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+    status_text = str(fields.get("检查情况") or "").strip()
+    evidence = {
+        "schemaVersion": catalog_review.CATALOG_REVIEW_VERSION, "reviewId": review_id, "projectNo": project,
+        "packageSha256": sha, "observedAt": observed, "sourceUrl": source_url, "fields": fields,
+        "baseline": {**described, "proven": catalog_review.integrity_proven(baseline or {})},
+        "verdict": verdict, "observedStatus": status_text, "recordedAt": _timestamp(),
+    }
+    path, digest = _catalog_evidence_write(layout, project, f"review-{review_id}.json", evidence,
+                                           ["schemaVersion", "reviewId", "projectNo", "packageSha256", "observedAt", "fields", "verdict"])
+    entry = {
+        "reviewId": review_id, "packageSha256": sha, "reviewedAt": observed, "outcome": verdict["outcome"],
+        "method": verdict.get("method"), "addedCount": len(verdict.get("added") or []),
+        "removedCount": len(verdict.get("removed") or []), "reason": verdict.get("reason"),
+        "observedStatusClass": catalog_review.status_class(status_text),
+        "evidencePath": path.relative_to(layout.root).as_posix(), "evidenceSha256": digest,
+    }
+    _maybe_waterline(layout, project, source={"catalogReviews": {review_id: entry}})
+    return {"projectNo": project, **entry, "added": verdict.get("added") or [], "removed": verdict.get("removed") or []}
+
+
+@_guarded_intake("note-new-documents")
+def note_new_documents(
+    workspace: Any,
+    project_no: str,
+    documents: list[dict[str, Any]] | dict[str, Any] | str | Path,
+    *,
+    listed_at: datetime | str,
+    query: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """登记法律文书清单里对到本案的文书（事项179）：先和当前代包取包时保存的目录比，包里已有的不算新。
+
+    有新文书时该案（合格或不合格、结案与否、归档与否）列为目录回看到期（catalogReview.why=NEW_DOCUMENT），
+    下一次有效回看即消化。只写证据文件和水位 ``source.newDocumentNotes[编号]``；不写 changePending，不改其他登记。"""
+    layout = _layout(workspace)
+    project = _require_project_no(project_no)
+    if isinstance(documents, (str, Path)):
+        try:
+            value = json.loads(Path(documents).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise SourceIntakeError(f"读不出法律文书清单条目：{type(error).__name__}") from error
+    else:
+        value = documents
+    items = value if isinstance(value, list) else value.get("documents")
+    if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
+        raise SourceIntakeError("法律文书清单条目必须是非空列表")
+    query = query if query is not None else (value.get("query") if isinstance(value, dict) else None)
+    listed = _timestamp(listed_at)
+    sha, baseline, described = _catalog_head_and_baseline(layout, project)
+    fresh = catalog_review.new_documents(items, baseline, project)
+    note_id = hashlib.sha256(json.dumps([project, sha, listed, items], ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    evidence = {
+        "schemaVersion": catalog_review.NEW_DOCUMENT_NOTE_VERSION, "noteId": note_id, "projectNo": project,
+        "packageSha256": sha, "listedAt": listed, "query": query, "documents": items, "newDocuments": fresh,
+        "baseline": described, "recordedAt": _timestamp(),
+    }
+    path, digest = _catalog_evidence_write(layout, project, f"note-{note_id}.json", evidence,
+                                           ["schemaVersion", "noteId", "projectNo", "packageSha256", "listedAt", "documents", "newDocuments"])
+    entry = {"noteId": note_id, "packageSha256": sha, "notedAt": listed, "newCount": len(fresh),
+             "evidencePath": path.relative_to(layout.root).as_posix(), "evidenceSha256": digest}
+    _maybe_waterline(layout, project, source={"newDocumentNotes": {note_id: entry}})
+    return {"projectNo": project, **entry, "newDocuments": fresh}
+
+
+def catalog_refresh_basis(layout: Any, project_no: str, of_sha: str | None) -> dict[str, Any]:
+    """“目录有变化”换包（CATALOG_CHANGED）的依据（只读）：对被替换件 ``of_sha`` 本身的最近一次有效回看是 CHANGED，
+    且证据文件仍在、摘要一致。之后若有“没变”的回看、比的是别的包，或证据不符，一律拒绝。"""
+    layout = _layout(layout)
+    source = (((load_waterline(layout).get("cases") or {}).get(project_no) or {}).get("source") or {}) if load_waterline else {}
+    facts = catalog_review.review_facts(source, of_sha)
+    if facts["lastLookedOutcome"] != "CHANGED":
+        raise SourceIntakeError(
+            "被替换件没有比出“目录有变化”的回看（最近一次有效回看：" + str(facts["lastLookedOutcome"]) + "），CATALOG_CHANGED 不成立，拒绝"
+        )
+    entry = (source.get("catalogReviews") or {}).get(facts["lastLookedReviewId"]) or {}
+    evidence = _verified_catalog_evidence(layout, project_no, entry)
+    if (evidence.get("verdict") or {}).get("outcome") != "CHANGED":
+        raise SourceIntakeError("回看证据不是“目录有变化”，CATALOG_CHANGED 不成立，拒绝")
+    return {"reviewId": entry["reviewId"], "evidenceSha256": entry["evidenceSha256"], "reviewedAt": entry["reviewedAt"],
+            "addedCount": entry.get("addedCount")}
+
+
+def _catalog_refresh_eligibility(
+    layout: Any, batch_id: str, record_key: str, project_no: str, refresh_of_sha: str | None,
+    today: date | None, requested: str,
+) -> dict[str, Any]:
+    """申请采集时核一次“目录有变化”的依据并登记（与近期不合格同一登记结构）；不成立就拒绝（调用方尚未写任何东西）。"""
+    basis = catalog_refresh_basis(layout, project_no, refresh_of_sha)
+    return {
+        "schemaVersion": REFRESH_ELIGIBILITY_VERSION,
+        "reason": "CATALOG_CHANGED",
+        "batchId": batch_id,
+        "rwid": record_key,
+        "projectNo": project_no,
+        "ofSha": refresh_of_sha,
+        "basis": "CATALOG_REVIEW",
+        "review": basis,
+        "checkedOn": (today or datetime.now(SHANGHAI).date()).isoformat(),
+        "checkedAt": requested,
+    }
 
 
 def _project_package_shas(layout: Any, project_no: str) -> set[str]:
@@ -4943,18 +5154,22 @@ def _new_package_generation(
                 supersedes_location = "ARCHIVED"
     if refresh_of_sha is not None and generation_prior is None:
         raise SourceIntakeError("显式更新找不到被更新的当前代包，拒绝")
-    if generation_prior is not None and refresh_reason == "RECENT_UNQUALIFIED":
-        _recent_registration_not_borrowed(layout, batch_id, record_key, project_no, refresh_of_sha)
+    if generation_prior is not None and refresh_reason in REGISTERED_REFRESH_REASONS:
+        _recent_registration_not_borrowed(layout, batch_id, record_key, project_no, refresh_of_sha, refresh_reason)
     return prior_package, generation_prior, supersedes_location
 
 
 def _recent_registration_not_borrowed(
-    layout: Any, batch_id: str, record_key: str, project_no: str, refresh_of_sha: str | None
+    layout: Any, batch_id: str, record_key: str, project_no: str, refresh_of_sha: str | None,
+    refresh_reason: str = "RECENT_UNQUALIFIED",
 ) -> None:
     """本批登记的近期不合格到期资格只覆盖它登记的那个被替换件：本批接下一代（替换的是本批刚接入的新一代）时
     不借用这份登记，改按当前证据重新判定，不是到期更新候选就拒绝（只读，在任何写入之前）。本批没有登记的照原判定。"""
     registered = registered_refresh_eligibility(layout, batch_id, record_key, project_no)
-    if registered is None or registered.get("ofSha") == refresh_of_sha:
+    if registered is None or (registered.get("ofSha") == refresh_of_sha and registered.get("reason") == refresh_reason):
+        return
+    if refresh_reason == "CATALOG_CHANGED":
+        catalog_refresh_basis(layout, project_no, refresh_of_sha)  # 要有比对被替换件本身的“目录有变化”回看，否则拒绝
         return
     if __package__:
         from .ledger_views import refresh_eligibility
@@ -5588,7 +5803,10 @@ __all__ = [
     "add_page",
     "attach_package",
     "await_download",
+    "catalog_refresh_basis",
     "close_refresh",
+    "note_new_documents",
+    "record_catalog_review",
     "begin",
     "begin_capture",
     "capture_download_baseline",
